@@ -52,7 +52,7 @@ pub use custom_completions::completion_source_is_active;
 pub use custom_completions::flush_completion_warnings;
 pub(crate) use custom_completions::{
     LegacyInputs, Returned, SpanClamp, bind_declared_inputs, catch_completion_panic,
-    map_value_completions, panic_to_shell_error, report,
+    map_menu_completions, panic_to_shell_error, report,
 };
 pub(crate) use data::{evaluate_text, failure_of};
 pub(crate) use flag_completions::TAKES;
