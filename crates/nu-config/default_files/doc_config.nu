@@ -372,14 +372,31 @@ $env.config.completions.partial = true
 # typing "ls " and pressing Tab will partially complete the first matching letters.
 # If the directory also includes "faster", only "f" would be partially completed.
 
-# completions.persistent_menus (bool): Controls whether active menus stay open while editing.
-# true: Erasing characters (or emptying the commandline) refilters the menu instead of
-# closing it; the menu closes on Esc, Ctrl-C, or when a value is accepted.
-# Applies to all menus, including the history menu.
-# false: A backspace closes the menu when completions.quick is enabled, and any edit
-# that empties the commandline closes it.
-# Default: false
-$env.config.completions.persistent_menus = false
+# completions.passive (bool): Show completions as you type, before any Tab.
+# true: The best candidates for the word being typed show under the word, with
+# nothing selected, so Enter still runs the line. Tab selects; Esc hides them
+# until the next word. A single candidate is drawn in the line, underlined.
+# false: Completions show only after Tab.
+# Default: true
+$env.config.completions.passive = true
+
+# completions.opening (bool): Put in what the line can only go on with once a space
+# is typed, with the cursor where the writing goes on: the closure of `each `, the
+# `= ` of `let x `, the `in ` of `for x `, the parameters of `def foo `. Backspace
+# takes it back, and typing a `-` or what it starts with goes where it was.
+# Default: true
+$env.config.completions.opening = true
+
+# completions.examples (string): How the examples of a command's help show in its preview.
+# "folded": Behind the preview, a `▸ 5 examples` label on its frame; the key that cycles
+#           previews unfolds them, and Alt+Down walks through them to take one.
+# "shown":  Unfolded from the start, under the rest of the preview.
+# "off":    Never. A preview holds no examples, and nothing in it can be taken.
+# Default: "folded"
+$env.config.completions.examples = "folded"
+
+# completions.persistent_menus: no longer has any effect. Completions stay
+# open while the line is edited.
 
 # completions.use_ls_colors (bool): Apply LS_COLORS to file/path completions.
 # true: Use LS_COLORS for styling file completions.
@@ -1153,6 +1170,13 @@ $env.config.abbreviations = {}
 # menus (list): Menu configurations for Reedline.
 # Menus are typically activated via keybindings.
 # See https://www.nushell.sh/book/line_editor.html#menus for details.
+#
+# The completion panel is a framed list at the word being completed, with a preview of the
+# selected item flowing out of its right edge. Tab types what the matches share, then moves a
+# highlight over the first one without touching the line; Enter takes the highlighted item, Esc
+# drops the highlight and then closes the panel. While it is open the mouse selects (a click on
+# the highlighted row takes it), the wheel moves the highlight, and a click elsewhere closes it.
+# A menu's `marker` is kept for old configs and no longer shown.
 #
 # Each menu must declare its input behavior with one of:
 #   input_mode: "diff", "cursor_prefix", or "full_buffer" -- what text the
