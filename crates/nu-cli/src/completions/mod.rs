@@ -13,7 +13,6 @@ mod delegation;
 mod dotnu_completions;
 pub(crate) mod host;
 mod operator_completions;
-mod placeholder;
 mod preview;
 pub mod quote;
 pub mod rank;
