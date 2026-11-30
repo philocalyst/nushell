@@ -11,7 +11,7 @@ mod custom_completions;
 mod data;
 mod delegation;
 mod dotnu_completions;
-mod examples;
+pub(crate) mod host;
 mod operator_completions;
 mod piped;
 mod placeholder;

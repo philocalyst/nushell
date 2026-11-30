@@ -1,0 +1,72 @@
+//! Where completion runs work off the calling thread: one evaluation with a timeout, or a queue
+//! that runs one task after another on a single 32 MiB-stack thread.
+
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
+
+use crate::completions::EVALUATION_STACK_SIZE;
+
+/// Run a one-shot closure on a 32 MiB-stack thread with a hard wait timeout.
+///
+/// Used when a call needs a fresh thread (e.g. arbitrary `FnOnce` capturing non-reusable state)
+/// without duplicating `thread::Builder` + `mpsc` boilerplate.
+pub(crate) fn run_with_timeout<T: Send + 'static>(
+    name: &str,
+    timeout: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name(name.to_owned())
+        .stack_size(EVALUATION_STACK_SIZE)
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .ok()?;
+    rx.recv_timeout(timeout).ok()
+}
+
+type BgTask = Box<dyn FnOnce() + Send>;
+
+/// A persistent FIFO background queue backed by a single 32 MiB-stack thread, spawned lazily on
+/// first submission. Replaces per-request `thread::Builder::spawn` for async cache fills.
+pub(crate) struct BgQueue {
+    name: &'static str,
+    tx: Mutex<Option<std::sync::mpsc::Sender<BgTask>>>,
+}
+
+impl BgQueue {
+    pub(crate) const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            tx: Mutex::new(None),
+        }
+    }
+
+    fn spawn_worker(&self) -> std::sync::mpsc::Sender<BgTask> {
+        let (tx, rx) = std::sync::mpsc::channel::<BgTask>();
+        let _ = thread::Builder::new()
+            .name(self.name.to_owned())
+            .stack_size(EVALUATION_STACK_SIZE)
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                }
+            });
+        tx
+    }
+
+    /// Enqueue a task on the worker thread (spawning or respawning it if needed).
+    pub(crate) fn push(&self, job: impl FnOnce() + Send + 'static) {
+        let Ok(mut slot) = self.tx.lock() else {
+            return;
+        };
+        let tx = slot.get_or_insert_with(|| self.spawn_worker());
+        if let Err(std::sync::mpsc::SendError(job)) = tx.send(Box::new(job)) {
+            let fresh = self.spawn_worker();
+            let _ = fresh.send(job);
+            *slot = Some(fresh);
+        }
+    }
+}
