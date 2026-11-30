@@ -1,5 +1,4 @@
 mod arg_value_completion;
-mod attribute_completions;
 mod base;
 mod cache;
 mod cell_path_completions;
@@ -8,15 +7,11 @@ mod completer;
 mod completion_common;
 mod completion_options;
 pub(crate) mod condition;
-mod config_docs;
 mod custom_completions;
 mod data;
 mod delegation;
 mod dotnu_completions;
-mod env_var_completions;
 mod examples;
-mod exportable_completions;
-mod flag_completions;
 mod operator_completions;
 mod piped;
 mod placeholder;
@@ -24,12 +19,11 @@ mod preview;
 pub mod quote;
 pub mod rank;
 mod records;
-mod static_completions;
+mod sources;
 mod system;
 mod taking;
 mod trace;
 mod usage;
-mod variable_completions;
 
 /// The stack of a thread that parses or evaluates a line. Reading and evaluating recurse for each
 /// level of nesting, and a line deep enough to overflow the default 2 MiB stack aborts the
@@ -55,7 +49,6 @@ pub(crate) use custom_completions::{
     map_menu_completions, panic_to_shell_error, report,
 };
 pub(crate) use data::{evaluate_text, failure_of};
-pub(crate) use flag_completions::TAKES;
 pub use nu_protocol::SuggestionKind;
 pub use preview::preview_path;
 pub(crate) use system::System;
