@@ -67,6 +67,7 @@ extern doas [
 
 # Run a command in a modified environment.
 extern env [
+    ("-")?                                  # Start with an empty environment, as -i does
     ...env: [name: string@none "=" text]    # Variables to set, NAME=value (offered as NAME=)
     --unset(-u): string@env                 # Remove a variable from the environment
     --chdir(-C): directory@cwd              # Change the working directory

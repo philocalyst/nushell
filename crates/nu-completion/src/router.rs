@@ -926,8 +926,8 @@ impl<'a> Router<'a> {
     /// A word written like an option that the next positional may also take, answered beside
     /// the options: where a provider handed the token answers it (it reads what is typed itself,
     /// so it may know options the spec doesn't, the flags of the command an alias stands for),
-    /// or where the word begins with other punctuation than `-` (`/` of a path where `/MIR` is
-    /// an option).
+    /// where the positional is a literal spelled with a dash (`env -`), or where the word begins
+    /// with other punctuation than `-` (`/` of a path where `/MIR` is an option).
     #[allow(clippy::too_many_arguments)]
     fn answer_option_word_as_value(
         &self,
@@ -952,12 +952,17 @@ impl<'a> Router<'a> {
         let Some(slot) = positionals.get(taken).copied().or(rest) else {
             return;
         };
-        let narrows = matches!(
-            spec.domain(slot),
-            Some(Domain::Table(TableDomain { source: TableSource::Provider(name), .. }))
-                if self.catalog.narrows(name)
-        );
-        if narrows || !words[hole].is_some_and(|w| w.starts_with('-')) {
+        // A word that begins like an option reaches a positional only if the positional can
+        // take it: a provider handed the token, or a literal spelled with a dash (`env -`).
+        let takes_dashes = match spec.domain(slot) {
+            Some(Domain::Table(TableDomain {
+                source: TableSource::Provider(name),
+                ..
+            })) => self.catalog.narrows(name),
+            Some(Domain::Words(items)) => items.iter().any(|item| item.value.starts_with('-')),
+            _ => false,
+        };
+        if takes_dashes || !words[hole].is_some_and(|w| w.starts_with('-')) {
             let whole = 0..words[hole].map_or(0, str::len);
             self.answer_value(
                 spec,

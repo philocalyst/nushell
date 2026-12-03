@@ -115,6 +115,8 @@ const PREFIXES: &[&str] = &[
     "env",
     "env A=1 B=2",
     "env -i -u A",
+    "env -i - A=1",
+    "env -",
     "env -S 'a b' A=1",
     "nice",
     "nice -n 5",
@@ -146,6 +148,7 @@ const PREFIXES: &[&str] = &[
 #[case::doas("doas -u root gi")]
 #[case::env_assignments("env A=1 B=2 gi")]
 #[case::env_unset("env -u A gi")]
+#[case::env_dash("env -i - A=1 gi")]
 #[case::timeout_duration("timeout 5 sudo gi")]
 #[case::timeout_options("timeout -s KILL 5 gi")]
 #[case::nice("nice -n 5 gi")]
@@ -791,4 +794,18 @@ mod ssh {
 
         assert!(!log.exists(), "{line:?} ran ssh");
     }
+}
+
+/// `env -` starts with an empty environment, like `-i`: a lone `-` is offered once a dash is
+/// typed, never in place of the command.
+#[test]
+fn env_offers_a_lone_dash_only_after_a_dash() {
+    let fixture = Fixture::new("");
+
+    let empty = values(&fixture.complete("env "));
+    assert!(!empty.iter().any(|value| value == "-"), "{empty:?}");
+    let dashed = values(&fixture.complete("env -"));
+    assert!(dashed.iter().any(|value| value == "-"), "{dashed:?}");
+    let after = values(&fixture.complete("env - gi"));
+    assert_eq!(after, [program("git"), program("gitk")]);
 }
