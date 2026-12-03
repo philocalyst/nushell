@@ -77,8 +77,16 @@ impl DeclaredExterns {
                 return;
             };
             match meta.route.first() {
+                // A module's `main` is the command it is used as (`use ps.nu`).
                 Some(RoutePart::Word(word)) => {
-                    let family = word.item.clone();
+                    let family = match word.item.as_str() {
+                        "main" => String::from_utf8_lossy(name)
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("main")
+                            .to_owned(),
+                        _ => word.item.clone(),
+                    };
                     families.entry(family).or_default().push(signature)
                 }
                 Some(RoutePart::Type(alias)) => {
@@ -100,7 +108,7 @@ impl DeclaredExterns {
             if !declared {
                 continue;
             }
-            let lowered = lower_family(working_set, family, &scoped);
+            let lowered = lower_family(working_set, name, family, &scoped);
             out.specs.extend(lowered.specs.into_iter().map(Arc::new));
             out.providers.extend(lowered.providers);
         }
@@ -122,14 +130,17 @@ pub struct LoweredFamily {
     pub providers: Vec<(String, DeclId)>,
 }
 
-/// Lower every reading of the `extern` signatures of one command family, with the sections
-/// `scoped` to the types they use.
+/// Lower every reading of the `extern` signatures of the command family `head`, with the
+/// sections `scoped` to the types they use. Each route begins with `head`, which a module's
+/// `main` is used as.
 pub fn lower_family(
     working_set: &StateWorkingSet,
+    head: &str,
     family: &[Signature],
     scoped: &HashMap<TypeAliasId, Vec<Signature>>,
 ) -> LoweredFamily {
     let mut lowerer = Lowerer {
+        head,
         working_set,
         grammar: SeqGrammar::default(),
         rules: HashMap::new(),
@@ -191,7 +202,8 @@ pub fn uses_completion_language(working_set: &StateWorkingSet, meta: &ExternMeta
         || (meta.body.iter()).any(|element| element_uses_language(working_set, element))
 }
 
-fn element_uses_language(working_set: &StateWorkingSet, element: &Element) -> bool {
+/// Whether an element of an `extern` body uses the completion language.
+pub(crate) fn element_uses_language(working_set: &StateWorkingSet, element: &Element) -> bool {
     match &element.kind {
         ElementKind::Hole(hole) => type_uses_language(working_set, &hole.ty),
         ElementKind::Flag(flag) => {
@@ -389,6 +401,8 @@ impl Scope {
 }
 
 struct Lowerer<'a> {
+    /// The command the family's routes begin with.
+    head: &'a str,
     working_set: &'a StateWorkingSet<'a>,
     grammar: SeqGrammar,
     /// The rule each `type` reached is lowered to.
@@ -430,6 +444,9 @@ impl Lowerer<'_> {
         let mut body = BodyWalk::default();
         for part in &meta.route {
             match part {
+                RoutePart::Word(_) if reading.route.is_empty() => {
+                    reading.route.push(self.head.to_owned())
+                }
                 RoutePart::Word(word) => reading.route.push(word.item.clone()),
                 RoutePart::Type(_) => {}
                 RoutePart::Flag { flag, value } => reading.meta.keys.push(RouteKey::Flag {

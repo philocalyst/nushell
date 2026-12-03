@@ -382,7 +382,7 @@ const TMUX: &str = r##"
                    | ["#{" tmux-expr "}"]
                    | ["?" tmux-expr "," tmux-format "," tmux-format]
                    | [("==" | "!=") ":" tmux-expr "," tmux-expr]
-    def tmux-panes [--socket(-L): string] { [] }
+    def tmux-panes [-L: string] { [] }
     type tmux-target = [session: string@tmux-panes.session (":" window: string@tmux-panes.window ("." pane: string@tmux-panes.pane)?)?]
     @prefix
     extern tmux [-L: string, ...commands: string@(command --until [";"] --repeat)]
@@ -553,4 +553,22 @@ fn only_families_in_the_language_are_lowered() {
     );
     let routes: Vec<String> = (shelf.specs.iter()).map(|s| s.route().join(" ")).collect();
     assert_eq!(routes, ["tool", "tool sub"]);
+}
+
+/// The readings of a module's `export extern main` are those of the command it is used as.
+#[test]
+fn module_main_readings() {
+    let shelf = Shelf::of(
+        r#"
+        module ps {
+            export def procs [] { [] }
+            export extern main [-e, -u: list<string@procs.user>]
+            export extern main [bundle: [(string@[a u x])+]]
+        }
+        use ps
+        "#,
+    );
+    assert_eq!(shelf.readings("ps").len(), 2);
+    assert!(shelf.offered("ps au⌶").contains(&"x".to_owned()));
+    assert!(shelf.offered("ps -⌶").contains(&"-u".to_owned()));
 }
