@@ -570,6 +570,7 @@ impl Lowerer<'_> {
                     None => Arity::Value,
                 };
                 domain = self.slot_domain(ty, None, Some(&key), scope);
+                slot.cwd = self.names_cwd(ty);
             }
             FlagValue::Variadic(ty) => {
                 slot.arity = Arity::Value;
@@ -640,6 +641,7 @@ impl Lowerer<'_> {
         let domain = self.word_domain(&hole.ty, Some(&name), scope);
         let slot = Slot {
             post_terminator: after_terminator,
+            cwd: self.names_cwd(&hole.ty),
             ..Slot::valued(name, kind)
         };
         reading.push(slot, domain)
@@ -1199,6 +1201,15 @@ impl Lowerer<'_> {
             .collect()
     }
 
+    /// Whether a value of `ty` names the directory the rest of the call works in
+    /// (`-C: directory@cwd`).
+    fn names_cwd(&self, ty: &TypeExpr) -> bool {
+        matches!(
+            self.shape_and_completion(ty).1,
+            Some(Completion::Table(source)) if matches!(source.table, TableRef::Builtin(BuiltinTable::Cwd))
+        )
+    }
+
     /// The source text at `span`.
     fn text(&self, span: Span) -> String {
         String::from_utf8_lossy(self.working_set.get_span_contents(span)).into_owned()
@@ -1251,7 +1262,7 @@ fn builtin_domain(builtin: BuiltinTable) -> Domain {
         BuiltinTable::Groups => Domain::System("groups".into()),
         BuiltinTable::Signals => Domain::System("signals".into()),
         BuiltinTable::Env => Domain::System("env".into()),
-        BuiltinTable::Cwd => Domain::Path,
+        BuiltinTable::Cwd => Domain::Dir,
         BuiltinTable::None => Domain::Text,
     }
 }

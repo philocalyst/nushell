@@ -2,8 +2,8 @@
 //! answered at the cursor (`⌶`) by the completion router, providers answering from tables.
 
 use nu_completion::{
-    Admission, Answer, Asked, Atom, Catalog, Found, Freshness, Provided, Router, RuleKind, Spec,
-    Table, World,
+    Admission, Answer, Asked, Atom, Catalog, Deferred, Found, Freshness, Provided, Router,
+    RuleKind, Spec, Table, Verdict, World,
 };
 use nu_parser::{extern_spec::DeclaredExterns, parse};
 use nu_protocol::engine::StateWorkingSet;
@@ -571,4 +571,31 @@ fn module_main_readings() {
     assert_eq!(shelf.readings("ps").len(), 2);
     assert!(shelf.offered("ps au⌶").contains(&"x".to_owned()));
     assert!(shelf.offered("ps -⌶").contains(&"-u".to_owned()));
+}
+
+/// The directory of the paths a call completes: the one its `@cwd` option or positional names,
+/// in the call or in a route above it.
+fn paths_in(shelf: &Shelf, line: &str) -> Option<Option<String>> {
+    (shelf.answer(line).0.sections.iter()).find_map(|section| match &section.verdict {
+        Verdict::Deferred(Deferred::Paths { cwd, .. }) => Some(cwd.clone()),
+        _ => None,
+    })
+}
+
+/// `directory@cwd` rebases the paths after it, in its call and in subcommands.
+#[test]
+fn cwd_options_rebase_paths() {
+    let shelf = Shelf::of(
+        r#"
+        extern tar [-C: directory@cwd, -f: path, ...files: path]
+        extern git [-C: directory@cwd]
+        extern "git add" [...paths: path]
+        "#,
+    );
+    assert_eq!(paths_in(&shelf, "tar -C sub ⌶"), Some(Some("sub".into())));
+    assert_eq!(paths_in(&shelf, "tar ⌶"), Some(None));
+    assert_eq!(paths_in(&shelf, "git -C sub add ⌶"), Some(Some("sub".into())));
+    // The option's own value is a directory.
+    let why = shelf.why("tar -C ⌶");
+    assert!(why.iter().any(|l| l.contains("defer=dir")), "{why:?}");
 }
