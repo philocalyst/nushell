@@ -2527,7 +2527,14 @@ fn open_sections<'s>(
                         let given = given_to(&spec, words, &scan, name, hole);
                         match value {
                             None => !given.is_empty(),
-                            Some(value) if reading.meta().last_wins.contains(name) => {
+                            // `@last-wins [-m]` names the option however it is spelled.
+                            Some(value)
+                                if (reading.meta().last_wins.iter()).any(|w| {
+                                    reading
+                                        .option(w)
+                                        .is_some_and(|s| reading.option(name) == Some(s))
+                                }) =>
+                            {
                                 given.last() == Some(&value.as_str())
                             }
                             Some(value) => given.contains(&value.as_str()),
@@ -2547,7 +2554,8 @@ fn open_sections<'s>(
 }
 
 /// Why the line rules a reading out, if it does: a word it cannot read (an unknown option, a
-/// word past its positionals, a value its sequence cannot read), the word at `hole` aside.
+/// word past its positionals, a value its sequence cannot read whole) or options its rules
+/// forbid together, the word at `hole` aside.
 fn ruled_out(
     spec: &Spec,
     words: &[Option<&str>],
@@ -2574,12 +2582,19 @@ fn ruled_out(
             && !(spec
                 .sequences()
                 .parse(*id, crate::grammar::Input::Chars(text), None))
-            .is_ok_and(|p| p.viable)
+            .is_ok_and(|p| p.complete)
         {
             return Some("unreadable-value");
         }
     }
-    None
+    let written: Vec<usize> = (scan.events.iter())
+        .filter(|ev| ev.atom != hole)
+        .filter_map(|ev| match ev.kind {
+            Kind::Option { slot } => Some(slot),
+            _ => None,
+        })
+        .collect();
+    (!spec.standing(&written).broken.is_empty()).then_some("broken-rule")
 }
 
 /// Offer the values sections key a flag by where that flag's value is at the cursor (`-m ⌶`

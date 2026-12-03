@@ -1346,7 +1346,8 @@ mod tests {
         let g = Arc::new(SeqGrammar::default());
         let mut parent_meta = ExternMeta::default();
         if last_wins {
-            parent_meta.last_wins.push("-m".into());
+            // Named by its long spelling; the sections key it by its short one.
+            parent_meta.last_wins.push("--match".into());
         }
         let parent = extern_(
             "iptables",
@@ -1409,6 +1410,51 @@ mod tests {
         assert!(
             !offered.contains(&"--state".to_owned()) && offered.contains(&"--comment".to_owned())
         );
+    }
+
+    /// A reading whose rules the line breaks, or whose sequence a finished word only begins,
+    /// is ruled out.
+    #[test]
+    fn readings_are_ruled_out_by_rules_and_unfinished_values() {
+        let mut g = SeqGrammar::default();
+        let host = hole(&mut g, Some("host"), Lexeme::Free, None);
+        let port = hole(&mut g, Some("port"), Lexeme::Int, None);
+        let target = g.anonymous(SeqAtom::Group(vec![host, SeqAtom::lit(":"), port]));
+        let g = Arc::new(g);
+        let mut strict = extern_(
+            "net",
+            vec![
+                flag("-a", None, false),
+                flag("-b", None, false),
+                flag("-x", None, false),
+                Slot::valued("file", SlotKind::Optional),
+            ],
+            vec![(3, Domain::Path)],
+            ExternMeta::default(),
+            &g,
+        );
+        strict.add_rule(Rule::new(RuleKind::AtMostOne, vec![0, 1]));
+        let target_reading = extern_(
+            "net",
+            vec![
+                flag("-a", None, false),
+                flag("-b", None, false),
+                Slot::valued("target", SlotKind::Optional),
+                flag("-y", None, false),
+            ],
+            vec![(2, chars(target))],
+            ExternMeta::default(),
+            &g,
+        );
+        let shelf = Shelf {
+            specs: vec![strict, target_reading],
+            ..Shelf::default()
+        };
+        // `-a -b` breaks the first reading's rule: only the second's options remain.
+        assert_eq!(shelf.offered("net -a -b -⌶"), ["-y"]);
+        // `host:` only begins a target: the second reading is out; the first offers `-x`, its
+        // rule blocking `-b`.
+        assert_eq!(shelf.offered("net -a -⌶ host:"), ["-x"]);
     }
 
     /// Routes bind by alias and by a unique prefix, and an alias provider expands a word.
