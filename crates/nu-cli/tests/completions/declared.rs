@@ -61,14 +61,14 @@ fn providers_are_handed_the_token_and_the_line() {
 /// against what is typed.
 #[test]
 fn a_provider_handed_the_token_narrows_its_answer() {
-    let source = r#"
+    let source = "
         def tool-fruit [token: record] {
             [apple banana cherry] | where $it =~ $token.text
         }
         extern tool [
             fruit: string@tool-fruit.value
         ]
-    "#;
+    ";
     assert_eq!(offered(source, "tool ba"), ["banana"]);
     assert!(offered(source, "tool an").is_empty());
 }
@@ -110,10 +110,10 @@ fn a_list_item_with_a_space_requotes_the_word() {
 /// A provider named alone may answer as a custom completer does.
 #[test]
 fn a_bare_provider_answers_beside_listed_words() {
-    let source = r#"
+    let source = "
         def tool-any [] { [from-provider] }
         extern tool [target?: string@[from-list], --mode: string@tool-any, --[no-]color]
-    "#;
+    ";
     assert_eq!(offered(source, "tool "), ["from-list"]);
     assert_eq!(offered(source, "tool --mode "), ["from-provider"]);
 }
@@ -132,11 +132,11 @@ fn a_program_with_an_extern_is_not_corrected() {
 /// A provider may answer as a custom completer does, with its completions in a record.
 #[test]
 fn a_provider_answers_as_a_custom_completer_does() {
-    let source = r#"
+    let source = "
         def tool-refs [] { {options: {sort: false}, completions: [main {value: other}]} }
         extern tool [
             target: string@tool-refs.value
         ]
-    "#;
+    ";
     assert_eq!(offered(source, "tool "), ["main", "other"]);
 }

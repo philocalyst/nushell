@@ -311,7 +311,7 @@ enum Timely {
 }
 
 impl Timely {
-    fn is_fresh(self) -> bool {
+    fn fresh(self) -> bool {
         match self {
             Self::Fresh => true,
             Self::Stale => false,
@@ -505,7 +505,7 @@ impl<V: Clone> TableCache<V> {
             entry.timely(request),
         );
         drop(inner);
-        match timely.is_fresh() {
+        match timely.fresh() {
             true => Kept::Fresh(value),
             false if live => Kept::Missing,
             false => Kept::Stale(value),
@@ -781,7 +781,7 @@ fn freshness(running: bool, live: bool, timely: Timely) -> Freshness {
     match () {
         _ if running => Freshness::Refreshing,
         _ if live => Freshness::Live,
-        _ if timely.is_fresh() => Freshness::Fresh,
+        _ if timely.fresh() => Freshness::Fresh,
         _ => Freshness::Stale,
     }
 }

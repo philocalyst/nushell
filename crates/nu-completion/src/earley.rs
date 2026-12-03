@@ -15,12 +15,8 @@
 //! under the cursor is read as a wildcard that the rest of the input must still be able to
 //! follow, so a value right of the cursor (an output file name, a data file) still binds.
 //!
-//! [`crate::grammar::Grammar`] stays the fast path for bounded, non-recursive character grammars.
 
-use crate::{
-    grammar::Input,
-    spec::{Code, Diagnostic, Domain, unescape_string},
-};
+use crate::spec::{Code, Diagnostic, Domain, unescape_string};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt,
@@ -33,6 +29,26 @@ pub const MAX_INPUT: usize = 4096;
 pub const MAX_ITEMS: usize = 200_000;
 /// The most distinct readings reported for a parse or for one candidate.
 pub const MAX_READINGS: usize = 32;
+
+/// What a sequence reads: the characters of one word, or the words of a line (`None` for a
+/// word whose text is not known, such as a spread or an expression).
+#[derive(Debug, Clone, Copy)]
+pub enum Input<'a> {
+    Chars(&'a str),
+    Words(&'a [Option<&'a str>]),
+}
+
+impl<'a> From<&'a str> for Input<'a> {
+    fn from(s: &'a str) -> Self {
+        Self::Chars(s)
+    }
+}
+
+impl<'a> From<&'a [Option<&'a str>]> for Input<'a> {
+    fn from(w: &'a [Option<&'a str>]) -> Self {
+        Self::Words(w)
+    }
+}
 
 /// A rule of a [`SeqGrammar`]: a named `type` or an anonymous body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

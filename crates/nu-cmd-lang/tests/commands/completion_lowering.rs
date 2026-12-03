@@ -805,3 +805,27 @@ fn assignments_before_a_command_read_each_word() {
     assert_eq!(command_starts(&shelf, "env HOME=⌶"), None);
     assert_eq!(command_starts(&shelf, "env HOME=1⌶"), None);
 }
+
+/// A lone dash offers long and short options; options of the parent route to a subcommand,
+/// written before it; a flag typed bare offers its values.
+#[test]
+fn options_route_around_subcommands() {
+    let shelf = Shelf::of(
+        "
+        extern tool [--verbose(-v), --color: string@[auto never], -C: directory, --[no-]pager]
+        extern \"tool sub\" [--all(-a), target?: string@[one two]]
+        extern \"tool sub deep\" [--force(-f), name?: string@[x]]
+        ",
+    );
+    assert_eq!(
+        shelf.offered("tool -⌶"),
+        ["--color", "--no-pager", "--pager", "--verbose", "-C", "-v"]
+    );
+    assert_eq!(shelf.offered("tool --color ⌶"), ["auto", "never"]);
+    assert_eq!(
+        shelf.offered("tool -v -C dir sub ⌶"),
+        ["deep", "one", "two"]
+    );
+    assert_eq!(shelf.offered("tool -v sub -a deep ⌶"), ["x"]);
+    assert_eq!(shelf.offered("tool sub deep -⌶"), ["--force", "-f"]);
+}

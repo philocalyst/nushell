@@ -7,10 +7,9 @@
 
 use crate::{
     earley::{
-        Binding, Candidate, Cursor, Expect, Granularity, HoleId, Lexeme, Parse, Reading,
+        Binding, Candidate, Cursor, Expect, Granularity, HoleId, Input, Lexeme, Parse, Reading,
         SeqGrammar, SeqId,
     },
-    grammar::Input,
     router::{
         Asked, Atom, Deferred, Freshness, Inherited, Note, Owner, Part, Router, Section, Verdict,
         Witness, call_cwd, push_offer, sub_range,
@@ -739,6 +738,7 @@ impl Router<'_> {
     }
 
     /// Offer values of hole `hole` where `at` places it in the word at the cursor.
+    #[allow(clippy::too_many_arguments)]
     fn answer_hole(
         &self,
         cx: &Call<'_, '_>,
@@ -848,17 +848,6 @@ impl Router<'_> {
                     .map(|l| (l, None))
                     .collect(),
             ),
-            Some(Domain::Provider(provider)) => {
-                let asked = Asked::at(cx.atoms, cx.hole, range.clone(), typed);
-                match self.catalog.provide(&provider.command, &[], &asked) {
-                    Some(items) => Some(items),
-                    None => {
-                        section.verdict =
-                            Verdict::Opaque(format!("provider-unavailable:{}", provider.command));
-                        None
-                    }
-                }
-            }
             Some(_) => {
                 section.verdict = Verdict::Opaque("unsupported-hole-domain".into());
                 None

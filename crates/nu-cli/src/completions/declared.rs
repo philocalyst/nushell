@@ -355,35 +355,6 @@ impl Catalog for NuCatalog<'_> {
             .unwrap_or(Admission::Unresolved)
     }
 
-    fn provide(
-        &self,
-        command: &str,
-        inputs: &[(String, String)],
-        asked: &Asked<'_>,
-    ) -> Option<Vec<(String, Option<String>)>> {
-        // A provider a spec names runs, as a custom completer does; only the user's own line is
-        // held to being read-only before it is run unasked.
-        let decl_id = self.working_set.find_decl(command.as_bytes())?;
-        let mut params: Vec<(String, Vec<String>)> = (inputs.iter())
-            .map(|(name, value)| (name.clone(), vec![value.clone()]))
-            .collect();
-        params.extend(self.asked_key(decl_id, asked));
-        let inputs = inputs.to_vec();
-        let inputs_asked = asked_inputs(asked, self.buffer);
-        let fetched = self.fetch(
-            command,
-            params,
-            self.cwd_for(asked),
-            move |call, stack, sig, span| {
-                bind_inputs(call, stack, sig, &inputs, &inputs_asked, span)
-            },
-        )?;
-        match fetched.rows? {
-            Ok(value) => Some(extract_items(Value::clone(&value))),
-            Err(_) => None,
-        }
-    }
-
     fn provide_table(
         &self,
         name: &str,
@@ -445,18 +416,6 @@ impl Catalog for NuCatalog<'_> {
         }
     }
 
-    /// A provider handed the token, by declaring `token`, narrows its answer itself.
-    fn narrows(&self, command: &str) -> bool {
-        self.working_set
-            .find_decl(command.as_bytes())
-            .map(|decl_id| self.working_set.get_decl(decl_id).signature())
-            .is_some_and(|signature| {
-                (signature.required_positional.iter())
-                    .chain(&signature.optional_positional)
-                    .any(|positional| positional.name == "token")
-            })
-    }
-
     fn system(&self, kind: &str, world: &World) -> Option<Vec<(String, Option<String>)>> {
         if *world != World::Local {
             return None;
@@ -509,67 +468,6 @@ fn asked_inputs(asked: &Asked<'_>, buffer: &str) -> Vec<(&'static str, Value)> {
         ),
         ("buffer", Value::string(buffer, span)),
     ]
-}
-
-/// Hand a provider the inputs the call gives, each to the parameter of its name: a positional,
-/// or a flag, which a switch input (`true`) sets. What it is `asked` goes to the parameters
-/// `token`, `place` and `buffer` it declares. A provider whose parameters name none of these
-/// takes the inputs in order, as positionals.
-fn bind_inputs(
-    call: &mut ir::CallBuilder,
-    stack: &mut Stack,
-    signature: &nu_protocol::Signature,
-    inputs: &[(String, String)],
-    asked: &[(&'static str, Value)],
-    span: Span,
-) {
-    let positionals: Vec<&nu_protocol::PositionalArg> = (signature.required_positional.iter())
-        .chain(&signature.optional_positional)
-        .collect();
-    let value_for = |shape: &nu_protocol::SyntaxShape, val: &str| match shape {
-        nu_protocol::SyntaxShape::Boolean => Value::bool(val == "true", span),
-        _ => Value::string(val, span),
-    };
-    let named = |key: &str| {
-        positionals.iter().any(|p| p.name == key) || signature.named.iter().any(|f| f.long == key)
-    };
-    let is_asked = |name: &str| asked.iter().any(|(key, _)| *key == name);
-    if !inputs.iter().any(|(key, _)| named(key)) && !positionals.iter().any(|p| is_asked(&p.name)) {
-        for (_, val) in inputs {
-            call.add_positional(stack, span, Value::string(val, span));
-        }
-        return;
-    }
-    let given = |positional: &nu_protocol::PositionalArg| {
-        let input = inputs.iter().find(|(key, _)| *key == positional.name);
-        match input {
-            Some((_, val)) => Some(value_for(&positional.shape, val)),
-            None => (asked.iter())
-                .find(|(key, _)| *key == positional.name)
-                .map(|(_, val)| val.clone()),
-        }
-    };
-    // A missing input before a given one is `null`; none is passed after the last given one.
-    let last = positionals.iter().rposition(|p| given(p).is_some());
-    for positional in positionals.iter().take(last.map_or(0, |last| last + 1)) {
-        let val = given(positional).unwrap_or_else(|| Value::nothing(span));
-        call.add_positional(stack, span, val);
-    }
-    for flag in &signature.named {
-        let Some((_, val)) = inputs.iter().find(|(key, _)| *key == flag.long) else {
-            continue;
-        };
-        let short = flag.short.map(String::from).unwrap_or_default();
-        match &flag.arg {
-            None if val == "true" => {
-                call.add_flag(stack, &flag.long, &short, span);
-            }
-            None => {}
-            Some(shape) => {
-                call.add_named(stack, &flag.long, &short, span, value_for(shape, val));
-            }
-        }
-    }
 }
 
 /// Hand a provider the values the line gives its parameters, by name: a list parameter takes
@@ -680,35 +578,6 @@ fn expansion_of(value: Value, word: &str) -> Option<Vec<String>> {
             let row = (table.rows().iter()).find(|row| table.cell(row, &name) == Some(word))?;
             Some(words(table.cell(row, &expansion)?))
         }
-    }
-}
-
-fn extract_items(val: Value) -> Vec<(String, Option<String>)> {
-    match val {
-        Value::List { vals, .. } => vals.into_iter().filter_map(extract_one).collect(),
-        // A custom completer's answer, `{options: ..., completions: [...]}`.
-        Value::Record { val, .. } if val.contains("completions") && !val.contains("value") => val
-            .into_owned()
-            .remove("completions")
-            .map(extract_items)
-            .unwrap_or_default(),
-        other => extract_one(other).into_iter().collect(),
-    }
-}
-
-fn extract_one(val: Value) -> Option<(String, Option<String>)> {
-    match val {
-        Value::String { val, .. } => Some((val, None)),
-        Value::Int { val, .. } => Some((val.to_string(), None)),
-        Value::Record { val, .. } => {
-            let value = val.get("value")?.coerce_str().ok()?.into_owned();
-            let desc = val
-                .get("description")
-                .and_then(|v| v.coerce_str().ok())
-                .map(|s| s.into_owned());
-            Some((value, desc))
-        }
-        _ => None,
     }
 }
 

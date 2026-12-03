@@ -45,20 +45,6 @@ impl Spec {
                             .push((group, self.slots()[winner].name.as_str()));
                     }
                 }
-                RuleKind::Terminal if !hits.is_empty() => {
-                    let mut others: Vec<&str> = written
-                        .iter()
-                        .copied()
-                        .filter(|s| !hits.contains(s))
-                        .map(|s| self.slots()[s].name.as_str())
-                        .collect();
-                    others.sort_unstable();
-                    others.dedup();
-                    if hits.len() > 1 || !others.is_empty() {
-                        out.broken
-                            .insert((rule.kind, there.into_iter().chain(others).collect()));
-                    }
-                }
                 _ => {}
             }
         }
