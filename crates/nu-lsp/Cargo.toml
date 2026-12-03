@@ -10,6 +10,7 @@ license.workspace = true
 
 [dependencies]
 nu-cli.workspace = true
+nu-completion.workspace = true
 nu-glob.workspace = true
 nu-parser.workspace = true
 nu-path.workspace = true

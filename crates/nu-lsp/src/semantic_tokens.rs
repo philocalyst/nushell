@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use lsp_textdocument::FullTextDocument;
 use lsp_types::{SemanticToken, SemanticTokenType, SemanticTokens, SemanticTokensParams};
+use nu_cli::highlight_declared_calls;
+use nu_completion::{Role, highlight::Value};
 use nu_parser::{FlatShape, flatten_expression};
 use nu_protocol::{
     Span,
@@ -12,13 +14,14 @@ use nu_protocol::{
 use crate::{LanguageServer, span_to_range};
 
 /// The token types of the legend, by index.
-pub(crate) const TOKEN_TYPES: [SemanticTokenType; 6] = [
+pub(crate) const TOKEN_TYPES: [SemanticTokenType; 7] = [
     SemanticTokenType::FUNCTION,
     SemanticTokenType::PARAMETER,
     SemanticTokenType::STRING,
     SemanticTokenType::OPERATOR,
     SemanticTokenType::KEYWORD,
     SemanticTokenType::VARIABLE,
+    SemanticTokenType::NUMBER,
 ];
 
 /// The index in [`TOKEN_TYPES`] of `token_type`.
@@ -37,6 +40,9 @@ fn token_type(token_type: SemanticTokenType) -> u32 {
 /// 1. internal command names with space
 /// 2. the parts of the completion language in an `extern` or a `type`: flags, literals,
 ///    operators, sources and back-references
+///
+/// The pieces of the arguments of calls whose externs are written in the completion language
+/// come from [`declared_tokens`].
 fn extract_semantic_tokens_from_expression(
     expr: &Expression,
     working_set: &StateWorkingSet,
@@ -92,6 +98,28 @@ fn language_tokens(
         .collect()
 }
 
+/// The tokens inside the arguments of calls of declared externs (`ssh bob@host:22`, find's
+/// `( ! -name x )`): commands they run, flags, literals, operators and typed values.
+fn declared_tokens(working_set: &StateWorkingSet, block: &Block) -> Vec<(Span, u32)> {
+    let highlights = highlight_declared_calls(working_set, block, 0);
+    (highlights.spans.into_iter())
+        .map(|piece| {
+            let kind = match piece.role {
+                Role::Command | Role::Subcommand => SemanticTokenType::FUNCTION,
+                Role::Flag => SemanticTokenType::PARAMETER,
+                Role::Keyword => SemanticTokenType::KEYWORD,
+                Role::Operator => SemanticTokenType::OPERATOR,
+                Role::Value(Value::Int) => SemanticTokenType::NUMBER,
+                Role::Value(_) => SemanticTokenType::STRING,
+            };
+            (
+                Span::new(piece.span.start, piece.span.end),
+                token_type(kind),
+            )
+        })
+        .collect()
+}
+
 impl LanguageServer {
     pub(crate) fn get_semantic_tokens(
         &mut self,
@@ -114,6 +142,15 @@ impl LanguageServer {
         let mut results = Vec::new();
         let closure = |e| extract_semantic_tokens_from_expression(e, working_set);
         block.flat_map(working_set, &closure, &mut results);
+        results.extend(declared_tokens(working_set, block));
+        // In order, and one token for a piece of text: the first found.
+        results.sort_by_key(|(span, _)| span.start);
+        let mut seen_to = 0;
+        results.retain(|(span, _)| {
+            let fresh = span.start >= seen_to;
+            seen_to = seen_to.max(span.end);
+            fresh
+        });
         let mut last_token_line = 0;
         let mut last_token_char = 0;
         let mut last_span = Span::unknown();
@@ -200,6 +237,37 @@ mod tests {
                 0, 11, 1, 3, 0,
                 0, 1, 5, 4, 0
             ]})
+        );
+    }
+
+    /// The arguments of a call of a declared extern are tokenized by their pieces: `ssh
+    /// bob@host:22` gives a user, `@`, a host, `:` and a port.
+    #[test]
+    fn semantic_token_declared_arguments() {
+        let (client_connection, _recv) = initialize_language_server(None, None);
+
+        let mut script = FIXTURES.clone();
+        script.push("lsp/semantic_tokens/declared.nu");
+        let script = path_to_uri(&script);
+
+        open_unchecked(&client_connection, script.clone());
+        let resp = send_semantic_token_request(&client_connection, script);
+        let data: Vec<u64> =
+            serde_json::from_value(result_from_message(resp)["data"].clone()).expect("token data");
+        let tokens: Vec<&[u64]> = data.chunks(5).collect();
+        // From the call's line on: delta_line, delta_start, length, token_type, modifiers.
+        let call = (tokens.iter())
+            .position(|token| token[0] > 0 && token[1] == 4)
+            .expect("the call's tokens");
+        assert_eq!(
+            tokens[call..],
+            [
+                &[2, 4, 3, 2, 0][..],
+                &[0, 3, 1, 3, 0],
+                &[0, 1, 4, 2, 0],
+                &[0, 4, 1, 3, 0],
+                &[0, 1, 2, 6, 0],
+            ]
         );
     }
 

@@ -5086,6 +5086,7 @@ dependencies = [
  "nu-cli",
  "nu-cmd-lang",
  "nu-command",
+ "nu-completion",
  "nu-engine",
  "nu-experimental",
  "nu-glob",
