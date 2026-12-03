@@ -974,3 +974,40 @@ fn no_false_diagnostics_for_bound_parameters_and_routes() {
         "{reported:#?}"
     );
 }
+
+/// Commands defined further down the same block can be named: `list<ld>`, `(argv-of ld)`,
+/// `@expand`, `@provider.column`, `@completer`.
+#[test]
+fn sources_and_commands_may_be_defined_later() {
+    let source = r#"
+        @expand git-aliases
+        extern git []
+        extern cc ["-Wl,<args>": list<ld>, -X: string@(argv-of ld), -r: string@git-refs.name, -c: string@complete-me]
+        extern ld [...args: string]
+        def git-aliases [] { [] }
+        def git-refs [] { [] }
+        def complete-me [] { [] }
+    "#;
+    let engine_state = parse_ok(source);
+    let cc = signature(&engine_state, "cc");
+    let wl = flag(&meta(&cc).body[0]);
+    let TypeKind::List(inner) = &wl.value_hole().expect("glued").ty.kind else {
+        panic!("expected list<ld>");
+    };
+    assert_eq!(inner.kind, TypeKind::Command("ld".into()));
+    assert!(meta(&signature(&engine_state, "git")).expand.is_some());
+    let FlagValue::Value(provider) = &flag(&meta(&cc).body[2]).value else {
+        panic!("expected a value");
+    };
+    assert!(matches!(&provider.completion, Some(Completion::Table(_))));
+
+    // The same in a module, with its exports.
+    let module = format!(
+        "module m {{ {} }}",
+        source
+            .replace("extern ", "export extern ")
+            .replace("def ", "export def ")
+    );
+    let reported = errors(&module);
+    assert!(reported.is_empty(), "in a module: {reported:#?}");
+}
