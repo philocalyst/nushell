@@ -1,4 +1,4 @@
-//! World-scoped relations, inventory, and the unified declarative completion router.
+//! The declarative completion router.
 //!
 //! One router produces a structured [`Answer`] used both for live completions and for
 //! `completion why` / `completion preview` / `completion check`.
@@ -11,114 +11,13 @@ use crate::{
     table::Table,
     values::{Call, Given, slot_given, superseded_switches, switch_given, values_of},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    fmt,
-    ops::Range,
-    sync::{Arc, PoisonError, RwLock},
-};
+use std::{collections::BTreeSet, fmt, ops::Range, sync::Arc};
 
-pub const MAX_ROWS: usize = 4096;
-pub const MAX_VALUES: usize = 1024;
-pub const MAX_WORD: usize = 256;
 /// The most options a typed name may mean for their values to be offered with it.
 const MAX_JOINED_OPTIONS: usize = 3;
 pub(crate) const MAX_DEPTH: usize = 8;
 
-// --- Relations, Worlds & Inventory ---
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RelationError {
-    Revision,
-    Keys,
-    Rows,
-    Row(usize),
-    Duplicate(usize),
-}
-
-impl fmt::Display for RelationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Revision => f.write_str("relation revision must be a non-empty word"),
-            Self::Keys => f.write_str("relation keys must be distinct non-empty words"),
-            Self::Rows => write!(f, "relation exceeds {MAX_ROWS} rows"),
-            Self::Row(r) => write!(f, "invalid row {r}"),
-            Self::Duplicate(r) => write!(f, "duplicate key at row {r}"),
-        }
-    }
-}
-
-impl std::error::Error for RelationError {}
-
-fn is_word(s: &str) -> bool {
-    !s.is_empty() && s.len() <= MAX_WORD && !s.chars().any(char::is_control)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Relation {
-    revision: String,
-    keys: Vec<String>,
-    rows: BTreeMap<Vec<String>, Vec<String>>,
-}
-
-impl Relation {
-    pub fn new(
-        revision: impl Into<String>,
-        keys: Vec<String>,
-        rows: impl IntoIterator<Item = (Vec<String>, Vec<String>)>,
-    ) -> Result<Self, RelationError> {
-        let revision = revision.into();
-        if !is_word(&revision) {
-            return Err(RelationError::Revision);
-        }
-        let distinct = keys
-            .iter()
-            .enumerate()
-            .all(|(i, k)| is_word(k) && !keys[..i].contains(k));
-        if keys.len() > crate::spec::MAX_INPUTS || !distinct {
-            return Err(RelationError::Keys);
-        }
-        let mut map = BTreeMap::new();
-        for (i, (k, vs)) in rows.into_iter().enumerate() {
-            if i == MAX_ROWS {
-                return Err(RelationError::Rows);
-            }
-            if k.len() != keys.len()
-                || vs.len() > MAX_VALUES
-                || !k.iter().all(|s| is_word(s))
-                || !vs.iter().all(|s| is_word(s))
-            {
-                return Err(RelationError::Row(i));
-            }
-            if map.insert(k, vs).is_some() {
-                return Err(RelationError::Duplicate(i));
-            }
-        }
-        Ok(Self {
-            revision,
-            keys,
-            rows: map,
-        })
-    }
-
-    pub fn revision(&self) -> &str {
-        &self.revision
-    }
-
-    pub fn keys(&self) -> &[String] {
-        &self.keys
-    }
-
-    pub fn row(&self, key: &[&str]) -> Option<&[String]> {
-        let k: Vec<String> = key.iter().map(|s| (*s).to_owned()).collect();
-        self.rows.get(&k).map(Vec::as_slice)
-    }
-
-    pub fn rows(&self) -> impl Iterator<Item = (&[String], &[String])> {
-        self.rows.iter().map(|(k, v)| (k.as_slice(), v.as_slice()))
-    }
-}
-
+/// Where a command runs: here, or the remote world a destination was admitted as.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum World {
     #[default]
@@ -135,14 +34,7 @@ impl fmt::Display for World {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Found<'a> {
-    Known(&'a Relation),
-    Missing,
-    Denied,
-    Unavailable,
-}
-
+/// What a remote destination (`ssh prod`) was admitted as (`completion admit`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admission {
     Known(World),
@@ -151,69 +43,12 @@ pub enum Admission {
     Ambiguous(Vec<World>),
 }
 
-#[derive(Debug, Default, Clone)]
-pub struct Published {
-    pub generation: u64,
-    pub relations: HashMap<(World, String), Arc<Relation>>,
-    pub admissions: HashMap<String, Admission>,
-}
-
-/// Thread-safe shared inventory of published relations and admitted worlds.
-#[derive(Default, Clone)]
-pub struct Inventory(Arc<RwLock<Published>>);
-
-impl fmt::Debug for Inventory {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Inventory").finish_non_exhaustive()
-    }
-}
-
-impl Inventory {
-    pub fn publish(&self, world: World, name: String, relation: Relation) -> u64 {
-        let mut guard = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        guard.relations.insert((world, name), Arc::new(relation));
-        guard.generation += 1;
-        guard.generation
-    }
-
-    pub fn admit(&self, destination: String, admission: Admission) -> u64 {
-        let mut guard = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        guard.admissions.insert(destination, admission);
-        guard.generation += 1;
-        guard.generation
-    }
-
-    pub fn withdraw(&self, world: &World, name: &str) -> bool {
-        let mut guard = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        let removed = guard
-            .relations
-            .remove(&(world.clone(), name.to_owned()))
-            .is_some();
-        if removed {
-            guard.generation += 1;
-        }
-        removed
-    }
-
-    pub fn snapshot(&self) -> Published {
-        self.0
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.0
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .generation
-    }
-}
-
 pub trait Catalog {
     fn family(&self, head: &str) -> Vec<&Spec>;
-    fn relation(&self, world: &World, name: &str) -> Found<'_>;
-    fn world(&self, destination: &str) -> Admission;
+    /// The world a remote destination was admitted as.
+    fn world(&self, _destination: &str) -> Admission {
+        Admission::Unresolved
+    }
     /// Supply built-in host system values (`users`, `groups`, `processes`, `pids`, `signals`,
     /// `env`, `env-assign`, `hosts`) without adding OS dependencies to `nu-completion`.
     fn system(&self, _kind: &str, _world: &World) -> Option<Vec<(String, Option<String>)>> {
@@ -307,21 +142,6 @@ impl<'a> Asked<'a> {
             span: sub_range(&atoms[hole], range),
             cwd: None,
         }
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Unpublished;
-
-impl Catalog for Unpublished {
-    fn family(&self, _: &str) -> Vec<&Spec> {
-        Vec::new()
-    }
-    fn relation(&self, _: &World, _: &str) -> Found<'_> {
-        Found::Missing
-    }
-    fn world(&self, _: &str) -> Admission {
-        Admission::Unresolved
     }
 }
 

@@ -24,7 +24,6 @@ harness = false
 workspace = true
 
 [dependencies]
-nu-completion.workspace = true
 nu-derive-value.workspace = true
 nu-glob.workspace = true
 nu-path.workspace = true

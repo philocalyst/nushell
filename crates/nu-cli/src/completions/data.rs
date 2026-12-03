@@ -41,7 +41,7 @@ use nu_protocol::{
     DateTime, PipelineData, Signals, Span, SuggestionKind, Type, Value,
     ast::{Block, Call, Comparison, Expr, PathMember},
     debugger::WithoutDebug,
-    engine::{CommandType, EngineState, SourceRows, Stack, StateDelta, StateWorkingSet},
+    engine::{CommandType, EngineState, Stack, StateDelta, StateWorkingSet},
 };
 use nu_utils::time::Instant;
 use reedline::Suggestion;
@@ -306,7 +306,7 @@ fn evaluation(
     delta: StateDelta,
     stack: Stack,
     block: Arc<Block>,
-) -> impl FnOnce(Arc<AtomicBool>, FileReads) -> Option<SourceRows> + Send + 'static {
+) -> impl FnOnce(Arc<AtomicBool>, FileReads) -> Option<tables::SourceRows> + Send + 'static {
     let mut state = engine_state.clone();
     let merged = state.merge_delta(delta).map_err(|error| error.to_string());
     move |cancel: Arc<AtomicBool>, reads: FileReads| {
@@ -319,7 +319,7 @@ fn evaluation(
         }
         let _running = Running;
         state.set_signals(Signals::new(Arc::clone(&cancel)));
-        state.watch_file_reads(reads);
+        state.watch_file_reads(Arc::new(move |path, deep| reads.record(path, deep)));
         let given = give(&state, stack, &block);
         if cancel.load(Ordering::Relaxed) {
             return None;
@@ -744,7 +744,7 @@ mod tests {
         config.completions.cache_size = 0;
         engine.set_config(config);
         let stack = Stack::new();
-        let tables = &engine.completion.tables;
+        let tables = super::tables::table_cache(&engine);
         let editor = tables.begin_request(nu_completion::RequestKind::Editor);
         std::thread::scope(|scope| {
             let preview = scope.spawn(|| evaluate_text(&engine, &stack, "[1 2 3] | length"));

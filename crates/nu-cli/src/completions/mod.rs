@@ -21,7 +21,7 @@ pub mod rank;
 mod records;
 mod sources;
 mod system;
-mod tables;
+pub(crate) mod tables;
 mod taking;
 mod trace;
 mod usage;

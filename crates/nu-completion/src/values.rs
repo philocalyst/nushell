@@ -1074,7 +1074,7 @@ impl Router<'_> {
 mod tests {
     use crate::{
         earley::{Granularity, Hole, Lexeme, SeqAtom, SeqFlag, SeqGrammar, SeqId},
-        router::{Admission, Asked, Atom, Catalog, Found, Freshness, Provided, Router, World},
+        router::{Asked, Atom, Catalog, Freshness, Provided, Router, World},
         spec::{
             Domain, ExternMeta, Join, LedgerOp, RouteKey, Rule, RuleKind, Slot, SlotKind, Spec,
             TableDomain, TableSource, WordItem,
@@ -1096,12 +1096,6 @@ mod tests {
             (self.specs.iter())
                 .filter(|s| s.route().first().is_some_and(|w| w == head))
                 .collect()
-        }
-        fn relation(&self, _: &World, _: &str) -> Found<'_> {
-            Found::Missing
-        }
-        fn world(&self, _: &str) -> Admission {
-            Admission::Unresolved
         }
         fn provide_table(
             &self,

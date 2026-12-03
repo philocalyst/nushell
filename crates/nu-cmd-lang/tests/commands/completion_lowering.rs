@@ -2,8 +2,8 @@
 //! answered at the cursor (`⌶`) by the completion router, providers answering from tables.
 
 use nu_completion::{
-    Admission, Answer, Asked, Atom, Catalog, Deferred, Found, Freshness, Provided, Router,
-    RuleKind, Spec, Table, Verdict, World,
+    Admission, Answer, Asked, Atom, Catalog, Deferred, Freshness, Provided, Router, RuleKind, Spec,
+    Table, Verdict, World,
 };
 use nu_parser::{extern_spec::DeclaredExterns, parse};
 use nu_protocol::engine::StateWorkingSet;
@@ -27,9 +27,6 @@ impl Catalog for Shelf {
             .filter(|spec| spec.route().first().is_some_and(|w| w == head))
             .map(Arc::as_ref)
             .collect()
-    }
-    fn relation(&self, _: &World, _: &str) -> Found<'_> {
-        Found::Missing
     }
     fn world(&self, destination: &str) -> Admission {
         match self.worlds.iter().any(|world| world == destination) {

@@ -151,17 +151,9 @@ struct Reads {
 pub struct FileReads(Arc<Mutex<Reads>>);
 
 impl FileReads {
-    /// Note that `path` was read: a file, or what a directory holds.
-    pub fn record(&self, path: &Path) {
-        self.note(path, false);
-    }
-
-    /// Note that the tree below `path` was read.
-    pub fn record_tree(&self, path: &Path) {
-        self.note(path, true);
-    }
-
-    fn note(&self, path: &Path, deep: bool) {
+    /// Note that `path` was read: a file or what a directory holds, or with `deep` the whole
+    /// tree below it.
+    pub fn record(&self, path: &Path, deep: bool) {
         let mut reads = lock(&self.0);
         if reads.overflowed {
             return;
@@ -968,7 +960,7 @@ mod tests {
     fn a_run_that_reads_too_much_is_not_traced() {
         let reads = FileReads::default();
         for i in 0..=TRACED_READS {
-            reads.record(Path::new(&format!("/nowhere/{i}")));
+            reads.record(Path::new(&format!("/nowhere/{i}")), false);
         }
         assert_eq!(reads.traced(), None);
         let cache = TableCache::default();

@@ -26,7 +26,6 @@ pub fn add_cli_context(mut engine_state: EngineState) -> EngineState {
             CompletionCmd,
             CompletionInspect,
             CompletionPreview,
-            CompletionRelationSet,
             CompletionWhy,
             DebugComplete,
             History,

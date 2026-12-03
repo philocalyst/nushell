@@ -16,10 +16,7 @@ use crate::{
         Derivation, Granularity, Input, Lexeme, Read, SeqGrammar, SeqId, closing_bracket,
         opening_bracket,
     },
-    router::{
-        Admission, Atom, Catalog, Found, Inherited, MAX_DEPTH, Route, Routed, World, route,
-        ruled_out, sub_range,
-    },
+    router::{Atom, Catalog, Inherited, MAX_DEPTH, Route, Routed, route, ruled_out, sub_range},
     scan::{Event, Kind},
     spec::{Domain, Spec},
     values::Call,
@@ -104,12 +101,6 @@ struct Families<'c>(&'c dyn Catalog);
 impl Catalog for Families<'_> {
     fn family(&self, head: &str) -> Vec<&Spec> {
         self.0.family(head)
-    }
-    fn relation(&self, _: &World, _: &str) -> Found<'_> {
-        Found::Missing
-    }
-    fn world(&self, _: &str) -> Admission {
-        Admission::Unresolved
     }
 }
 

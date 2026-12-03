@@ -1,15 +1,15 @@
 //! Bridge between `nu-completion` (`extern`s written in the completion language, the shipped
-//! wrappers, world inventory, and the Nu commands that provide values) and Nushell's
+//! wrappers, the worlds destinations were admitted as, and the Nu commands that provide values) and Nushell's
 //! completion engine + `completion` CLI commands.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, atomic::AtomicBool};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, atomic::AtomicBool};
 
 use nu_completion::{
-    Admission, Answer, Asked, Atom, Catalog, FileReads, Found, Highlights, Inventory, Provided,
-    Relation, RequestKind, Router, SourceKey, Spec, Table, World,
+    Admission, Answer, Asked, Atom, Catalog, FileReads, Highlights, Provided, RequestKind, Router,
+    SourceKey, Spec, Table, World,
 };
 use nu_engine::eval_ir_call;
 use nu_parser::{
@@ -19,7 +19,7 @@ use nu_parser::{
 use nu_protocol::{
     DeclId, PipelineData, Signals, Span, Value,
     ast::{Block, Expr, Expression, Traverse},
-    engine::{EngineState, SourceRows, Stack, StateWorkingSet},
+    engine::{EngineState, Stack, StateWorkingSet},
     ir,
 };
 
@@ -88,7 +88,7 @@ impl Drop for ProviderSlot {
 }
 
 /// A [`Catalog`] implementation backed by the live [`EngineState`], [`StateWorkingSet`],
-/// [`Inventory`], shipped wrapper specs, `extern`s written in the completion language, and the
+/// [`Admissions`], shipped wrapper specs, `extern`s written in the completion language, and the
 /// Nu commands that provide their values.
 pub(crate) struct NuCatalog<'a> {
     engine_state: &'a EngineState,
@@ -97,7 +97,6 @@ pub(crate) struct NuCatalog<'a> {
     families: Families,
     /// The providers the lowered `extern`s name, by the name they name them.
     providers: HashMap<String, DeclId>,
-    published: nu_completion::Published,
     /// The commandline up to the cursor, which a provider that declares `buffer` is handed.
     buffer: &'a str,
     /// The signature of the environment providers run in, worked out once it is needed.
@@ -151,12 +150,6 @@ impl Families {
 impl Catalog for Families {
     fn family(&self, head: &str) -> Vec<&Spec> {
         self.of_head(head)
-    }
-    fn relation(&self, _: &World, _: &str) -> Found<'_> {
-        Found::Missing
-    }
-    fn world(&self, _: &str) -> Admission {
-        Admission::Unresolved
     }
 }
 
@@ -232,14 +225,12 @@ impl<'a> NuCatalog<'a> {
         stack: &'a Stack,
     ) -> Self {
         let declared = declared_externs(working_set);
-        let published = engine_state.inventory.snapshot();
         Self {
             engine_state,
             working_set,
             stack,
             families: Families::of(&declared),
             providers: declared.providers.clone(),
-            published,
             buffer: "",
             env: OnceLock::new(),
         }
@@ -297,7 +288,8 @@ impl<'a> NuCatalog<'a> {
         bind: impl FnOnce(&mut ir::CallBuilder, &mut Stack, &nu_protocol::Signature, Span)
         + Send
         + 'static,
-    ) -> impl FnOnce(Arc<AtomicBool>, FileReads) -> Option<SourceRows> + Send + 'static {
+    ) -> impl FnOnce(Arc<AtomicBool>, FileReads) -> Option<tables::SourceRows> + Send + 'static
+    {
         let signature = self.working_set.get_decl(decl_id).signature();
         let mut engine = self.engine_state.clone();
         let _ = engine.merge_delta(self.working_set.delta.clone());
@@ -316,7 +308,7 @@ impl<'a> NuCatalog<'a> {
             }
             let _slot = ProviderSlot;
             engine.set_signals(Signals::new(Arc::clone(&cancel)));
-            engine.watch_file_reads(reads);
+            engine.watch_file_reads(Arc::new(move |path, deep| reads.record(path, deep)));
             let span = Span::unknown();
             let mut call = ir::Call::build(decl_id, span);
             bind(&mut call, &mut stack, &signature, span);
@@ -396,23 +388,11 @@ impl Catalog for NuCatalog<'_> {
         self.families.of_head(head)
     }
 
-    fn relation(&self, world: &World, name: &str) -> Found<'_> {
-        match self
-            .published
-            .relations
-            .get(&(world.clone(), name.to_owned()))
-        {
-            Some(rel) => Found::Known(rel.as_ref()),
-            None => Found::Missing,
-        }
-    }
-
     fn world(&self, destination: &str) -> Admission {
-        self.published
-            .admissions
+        self.engine_state
+            .completion
+            .shared::<Admissions>()
             .get(destination)
-            .cloned()
-            .unwrap_or(Admission::Unresolved)
     }
 
     fn provide_table(
@@ -481,7 +461,7 @@ impl Catalog for NuCatalog<'_> {
             cwd: self.cwd_for(&asked),
             env: *(self.env).get_or_init(|| tables::env_signature(self.engine_state, self.stack)),
         };
-        match self.engine_state.completion.tables.peek(&key)? {
+        match tables::table_cache(self.engine_state).peek(&key)? {
             Ok(value) => table_of_answer(&value).map(Arc::new),
             Err(_) => None,
         }
@@ -662,7 +642,7 @@ pub(crate) fn answer_line(
 ) -> Option<Answer> {
     // A script asked: it waits for the providers it needs, whatever the line editor would, and
     // its request is its own, so live sources run again and the line editor's runs go on.
-    let _request = (engine_state.completion.tables).begin_request(RequestKind::Script);
+    let _request = tables::table_cache(engine_state).begin_request(RequestKind::Script);
     crate::completions::host::patiently(|| answer_line_now(engine_state, stack, line, cursor_pos))
 }
 
@@ -759,57 +739,6 @@ pub(crate) fn has_delegation(answer: &Answer) -> bool {
     })
 }
 
-/// Helper to build a [`Relation`] from piped Nushell values (list of strings or table).
-pub(crate) fn relation_from_value(
-    val: Value,
-    keys: Vec<String>,
-    version: String,
-) -> Result<Relation, String> {
-    let mut rows: HashMap<Vec<String>, Vec<String>> = HashMap::new();
-    match val {
-        Value::List { vals, .. } => {
-            for item in vals {
-                match item {
-                    Value::String { val, .. } if keys.is_empty() => {
-                        rows.entry(Vec::new()).or_default().push(val);
-                    }
-                    Value::Record { val: rec, .. } => {
-                        let mut k = Vec::with_capacity(keys.len());
-                        for key_col in &keys {
-                            let kv = rec
-                                .get(key_col)
-                                .and_then(|v| v.coerce_str().ok())
-                                .map(|s| s.into_owned())
-                                .ok_or_else(|| format!("missing key column `{key_col}`"))?;
-                            k.push(kv);
-                        }
-                        let v_col = rec
-                            .get("value")
-                            .or_else(|| rec.values().next_back())
-                            .and_then(|v| v.coerce_str().ok())
-                            .map(|s| s.into_owned())
-                            .ok_or_else(|| "missing value column".to_owned())?;
-                        rows.entry(k).or_default().push(v_col);
-                    }
-                    other if keys.is_empty() => {
-                        if let Ok(s) = other.coerce_str() {
-                            rows.entry(Vec::new()).or_default().push(s.into_owned());
-                        }
-                    }
-                    _ => return Err("expected list of strings or table with key columns".into()),
-                }
-            }
-        }
-        other => {
-            return Err(format!(
-                "expected list or table to populate relation, got {}",
-                other.get_type()
-            ));
-        }
-    }
-    Relation::new(version, keys, rows).map_err(|e| format!("{e:?}"))
-}
-
 /// Helper to parse an optional `--world` flag into a [`World`].
 pub(crate) fn parse_world(name: Option<String>) -> World {
     match name {
@@ -819,9 +748,23 @@ pub(crate) fn parse_world(name: Option<String>) -> World {
     }
 }
 
-/// Helper to insert a relation into the engine's live [`Inventory`].
-pub(crate) fn publish_relation(inventory: &Inventory, world: World, name: String, rel: Relation) {
-    inventory.publish(world, name, rel);
+/// The worlds remote destinations were admitted as in this session (`completion admit`).
+#[derive(Default)]
+pub(crate) struct Admissions(RwLock<HashMap<String, Admission>>);
+
+impl Admissions {
+    pub(crate) fn admit(&self, destination: String, admission: Admission) {
+        let mut admissions = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        admissions.insert(destination, admission);
+    }
+
+    fn get(&self, destination: &str) -> Admission {
+        let admissions = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        admissions
+            .get(destination)
+            .cloned()
+            .unwrap_or(Admission::Unresolved)
+    }
 }
 
 /// Convert a [`nu_completion::Answer`] into [`crate::completions::SemanticSuggestion`]s,
@@ -953,12 +896,6 @@ mod tests {
                 .filter(|s| s.route().first().is_some_and(|r| r == stem))
                 .map(Arc::as_ref)
                 .collect()
-        }
-        fn relation(&self, _: &World, _: &str) -> Found<'_> {
-            Found::Missing
-        }
-        fn world(&self, _: &str) -> Admission {
-            Admission::Unresolved
         }
     }
 

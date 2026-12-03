@@ -6,6 +6,7 @@ use crate::completions::{
     command_completions::{self, executable_files},
     condition, declared,
     delegation::{self, Delegation},
+    tables::table_cache,
     trace::Trace,
     usage::{HistoryReader, UsageIndex},
 };
@@ -1527,7 +1528,7 @@ impl<'engine> CompletionEngine<'engine> {
 
     /// Answer `query` as a request of `kind`, once: the line editor's supersedes its last one.
     fn answer_once(&self, query: &CompletionQuery, kind: RequestKind) -> Answer {
-        let _request = self.engine_state.completion.tables.begin_request(kind);
+        let _request = table_cache(self.engine_state).begin_request(kind);
         self.answer(query)
     }
 
@@ -1545,7 +1546,7 @@ impl<'engine> CompletionEngine<'engine> {
         mut answered: impl FnMut(Answer, bool) -> bool,
         superseded: impl Fn() -> bool,
     ) {
-        let cache = &self.engine_state.completion.tables;
+        let cache = table_cache(self.engine_state);
         let request = cache.begin_request(kind);
         let mut seen = cache.runs_finished();
         let mut answer = self.answer(query);

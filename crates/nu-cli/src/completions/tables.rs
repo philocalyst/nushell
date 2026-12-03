@@ -19,7 +19,7 @@ use nu_completion::{
 use nu_protocol::{
     DeclId, Purity, RefreshPolicy, Value,
     ast::{Block, Expr, Traverse},
-    engine::{EngineState, SourceRows, Stack, StateWorkingSet},
+    engine::{EngineState, Stack, StateWorkingSet},
 };
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
@@ -46,6 +46,15 @@ const TRACED: [&str; 3] = ["open", "ls", "glob"];
 /// Environment variables that change at every prompt without changing what a source gives.
 const VOLATILE: [&str; 4] = ["PWD", "OLDPWD", "CMD_DURATION_MS", "LAST_EXIT_CODE"];
 
+/// What a completion source gave: its data, or why it failed.
+pub(crate) type SourceRows = Result<Arc<Value>, String>;
+
+/// The rows completion's sources gave in this session (the providers externs name, and the
+/// pipelines whose data value completions read), shared by every clone of the engine state.
+pub(crate) fn table_cache(engine_state: &EngineState) -> Arc<TableCache<SourceRows>> {
+    engine_state.completion.shared()
+}
+
 /// What a source gave, if anything yet, and how fresh it is.
 pub(crate) struct Fetched {
     pub rows: Option<SourceRows>,
@@ -69,7 +78,7 @@ pub(crate) fn fetch<R>(
 where
     R: FnOnce(Arc<AtomicBool>, FileReads) -> Option<SourceRows> + Send + 'static,
 {
-    let cache = &engine_state.completion.tables;
+    let cache = &*table_cache(engine_state);
     // A lookup outside any completion request (the status line's previews) is a request of its
     // own, as a script's: the line editor's keystrokes do not cancel its run, and live rows
     // serve it.

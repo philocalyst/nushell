@@ -2,7 +2,7 @@
 //! line, as `text:role`, and the brackets that pair.
 
 use nu_completion::{
-    Admission, Asked, Atom, Catalog, Found, Provided, Role, Spec, Table, World,
+    Admission, Asked, Atom, Catalog, Provided, Role, Spec, Table, World,
     highlight::{BUDGET, Value},
     script::Quoting,
 };
@@ -21,9 +21,6 @@ impl Catalog for Shelf {
             .filter(|spec| spec.route().first().is_some_and(|w| w == head))
             .map(Arc::as_ref)
             .collect()
-    }
-    fn relation(&self, _: &World, _: &str) -> Found<'_> {
-        panic!("highlighting looked up a relation")
     }
     fn world(&self, _: &str) -> Admission {
         panic!("highlighting looked up a world")

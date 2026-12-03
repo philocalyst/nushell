@@ -20,7 +20,7 @@ pub use commandline::{
 };
 pub use completion::{
     CompletionAdmit, CompletionCheck, CompletionCmd, CompletionInspect, CompletionPreview,
-    CompletionRelationSet, CompletionWhy,
+    CompletionWhy,
 };
 pub use debug_complete::DebugComplete;
 pub use history::*;

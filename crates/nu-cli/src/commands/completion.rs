@@ -1,12 +1,12 @@
-//! `completion` command family: `inspect`, `why`, `preview`, `relation set|list`, `admit`,
+//! `completion` command family: `inspect`, `why`, `preview`, `admit`,
 //! `check`, and `diff` — first-class CLI tooling for Nushell's declarative completion language.
 
 use nu_completion::{Admission, CacheEntry, Deferred, Note, Section, Verdict};
 use nu_engine::command_prelude::*;
-use nu_protocol::shell_error::generic::GenericError;
 
-use crate::completions::declared::{
-    answer_line, parse_world, publish_relation, relation_from_value,
+use crate::completions::{
+    declared::{Admissions, answer_line, parse_world},
+    tables::table_cache,
 };
 
 #[derive(Clone)]
@@ -18,7 +18,7 @@ impl Command for CompletionCmd {
     }
 
     fn description(&self) -> &str {
-        "Inspect, explain, test, and manage declarative completions and world relations."
+        "Inspect, explain and test declarative completions, and admit remote worlds."
     }
 
     fn signature(&self) -> Signature {
@@ -289,75 +289,6 @@ impl Command for CompletionPreview {
 }
 
 #[derive(Clone)]
-pub struct CompletionRelationSet;
-
-impl Command for CompletionRelationSet {
-    fn name(&self) -> &str {
-        "completion relation set"
-    }
-
-    fn description(&self) -> &str {
-        "Publish a relation into the completion world inventory from piped values."
-    }
-
-    fn signature(&self) -> Signature {
-        Signature::build("completion relation set")
-            .required(
-                "name",
-                SyntaxShape::String,
-                "Relation name (e.g. `tmux.sessions`).",
-            )
-            .named(
-                "world",
-                SyntaxShape::String,
-                "Target world name (defaults to `local`).",
-                Some('w'),
-            )
-            .named(
-                "keys",
-                SyntaxShape::List(Box::new(SyntaxShape::String)),
-                "Key column names for keyed relations.",
-                Some('k'),
-            )
-            .named(
-                "version",
-                SyntaxShape::String,
-                "Version tag for this snapshot.",
-                Some('v'),
-            )
-            .input_output_types(vec![(Type::Any, Type::Nothing)])
-            .category(Category::Core)
-    }
-
-    fn run(
-        &self,
-        engine_state: &EngineState,
-        stack: &mut Stack,
-        call: &Call,
-        input: PipelineData,
-    ) -> Result<PipelineData, ShellError> {
-        let name: String = call.req(engine_state, stack, 0)?;
-        let world = parse_world(call.get_flag(engine_state, stack, "world")?);
-        let keys: Vec<String> = call
-            .get_flag(engine_state, stack, "keys")?
-            .unwrap_or_default();
-        let version: String = call
-            .get_flag(engine_state, stack, "version")?
-            .unwrap_or_else(|| "1".into());
-        let val = input.into_value(call.head)?;
-        let rel = relation_from_value(val, keys, version).map_err(|msg| {
-            ShellError::Generic(GenericError::new(
-                "Invalid completion relation",
-                msg,
-                call.head,
-            ))
-        })?;
-        publish_relation(&engine_state.inventory, world, name, rel);
-        Ok(PipelineData::empty())
-    }
-}
-
-#[derive(Clone)]
 pub struct CompletionAdmit;
 
 impl Command for CompletionAdmit {
@@ -405,7 +336,10 @@ impl Command for CompletionAdmit {
             let w: Option<String> = call.opt(engine_state, stack, 1)?;
             Admission::Known(parse_world(Some(w.unwrap_or_else(|| dest.clone()))))
         };
-        engine_state.inventory.admit(dest, admission);
+        engine_state
+            .completion
+            .shared::<Admissions>()
+            .admit(dest, admission);
         Ok(PipelineData::empty())
     }
 }
@@ -451,7 +385,7 @@ impl Command for CompletionCheck {
             ));
         }
         // What completion's sources gave, and how fresh it is.
-        for entry in engine_state.completion.tables.entries() {
+        for entry in table_cache(engine_state).entries() {
             rows.push(Value::record(
                 record! {
                     "name" => Value::string(entry.key.to_string(), span),
@@ -490,7 +424,7 @@ fn summary_of(entry: &CacheEntry) -> String {
 /// The sources completion keeps, as a table: what each is asked with, how fresh it is, how it
 /// refreshes, how old it is and what it watches.
 fn cache_table(engine_state: &EngineState, span: Span) -> Value {
-    let rows = (engine_state.completion.tables.entries().into_iter())
+    let rows = (table_cache(engine_state).entries().into_iter())
         .map(|entry| {
             let watched = (entry.watched.iter())
                 .map(|path| Value::string(path.display().to_string(), span))

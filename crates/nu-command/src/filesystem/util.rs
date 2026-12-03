@@ -129,7 +129,7 @@ fn get_interactive_confirmation(prompt: String) -> Result<bool, Box<dyn Error>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nu_protocol::engine::{FileRead, FileReads};
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn a_glob_read_is_noted_only_while_watched_and_deep_only_when_it_descends() {
@@ -137,22 +137,21 @@ mod tests {
         let cwd = Path::new("/work");
         record_glob_read(&engine_state, cwd, "*.rs");
         assert!(!engine_state.is_watching_file_reads());
-        let reads = FileReads::default();
-        engine_state.watch_file_reads(reads.clone());
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let noted = Arc::clone(&reads);
+        engine_state.watch_file_reads(Arc::new(move |path, deep| {
+            noted
+                .lock()
+                .expect("unpoisoned")
+                .push((path.to_owned(), deep));
+        }));
         record_glob_read(&engine_state, cwd, "src/*.rs");
         record_glob_read(&engine_state, cwd, "crates/**/*.toml");
         record_glob_read(&engine_state, cwd, "docs/*/index.md");
-        let read = |path: &str, deep| FileRead {
-            path: cwd.join(path),
-            deep,
-        };
+        let read = |path: &str, deep| (cwd.join(path), deep);
         assert_eq!(
-            reads.traced(),
-            Some(vec![
-                read("src", false),
-                read("crates", true),
-                read("docs", true)
-            ])
+            *reads.lock().expect("unpoisoned"),
+            vec![read("src", false), read("crates", true), read("docs", true)]
         );
     }
 }
