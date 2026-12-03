@@ -1,7 +1,8 @@
 # Completion helpers.
 #
-# `ssh-hosts` lists the hosts ssh knows about, and an `ssh` extern uses it for its destination
-# and completes the remote command on the remote host. `delegate` builds the record a
+# `ssh-hosts` lists the hosts ssh knows about, and an `ssh` extern written in the completion
+# language uses it for the host of its destination (`ssh-target`) and completes the remote
+# command on the remote host. `delegate` builds the record a
 # completer returns to have part of the line completed as a command line of its own, which is
 # how a command that runs other commands gets its completions.
 #
@@ -68,65 +69,67 @@ export def delegate [
     {delegate: $delegation}
 }
 
-# The remote command of ssh completes on the remote host, and the destination from ssh-hosts.
-# Flags are listed as ssh(1) has them so the line parses around them.
+# Where ssh connects: `[user@]host[:port]`. The host comes from ssh-hosts.
+export type ssh-target = [(user: string "@")? host: string@ssh-host-names (":" port: int)?]
+
+# The remote command of ssh runs on the host its destination names: in the completion world
+# admitted for that host (`completion world admit`), or else completed over ssh by listing the
+# remote paths and commands. Flags are listed as ssh(1) has them so the line parses around them.
 @complete ssh-remote
 export extern ssh [
-    destination?: string@ssh-host   # [user@]hostname or ssh:// URI
-    ...command: string              # The command to run on the remote host
-    -4                              # Use IPv4 addresses only
-    -6                              # Use IPv6 addresses only
-    -A                              # Forward the authentication agent connection
-    -a                              # Do not forward the authentication agent connection
-    -B: string                      # Bind to the address of this interface
-    -b: string                      # Source address on the local machine
-    -C                              # Compress data
-    -c: string                      # Cipher specification
-    -D: string                      # Dynamic application-level port forwarding
-    -E: path                        # Append debug logs to this file
-    -e: string                      # Escape character
-    -F: path                        # Use this per-user configuration file
-    -f                              # Go to the background before running the command
-    -G                              # Print the configuration and exit
-    -g                              # Allow remote hosts to connect to forwarded ports
-    -I: string                      # PKCS#11 shared library
-    -i: path                        # Identity file
-    -J: string                      # Connect through this jump host
-    -K                              # Enable GSSAPI authentication
-    -k                              # Disable GSSAPI credential forwarding
-    -L: string                      # Local port forwarding
-    -l: string                      # Login name
-    -M                              # Place the client in master mode
-    -m: string                      # MAC algorithms
-    -N                              # Do not run a remote command
-    -n                              # Redirect stdin from /dev/null
-    -O: string                      # Control a running connection master
-    -o: string                      # Option in the format of the configuration file
-    -P: string                      # Tag for the session
-    -p: int                         # Port to connect to
-    -Q: string                      # Query supported algorithms
-    -q                              # Quiet mode
-    -R: string                      # Remote port forwarding
-    -S: path                        # Control socket
-    -s                              # Request a subsystem
-    -T                              # Disable pseudo-terminal allocation
-    -t                              # Force pseudo-terminal allocation
-    -V                              # Show the version
-    -v                              # Verbose mode
-    -W: string                      # Forward stdin and stdout to this host and port
-    -w: string                      # Tunnel device forwarding
-    -X                              # Enable X11 forwarding
-    -x                              # Disable X11 forwarding
-    -Y                              # Enable trusted X11 forwarding
-    -y                              # Send logs to syslog
-    -Z                              # See ssh(1)
+    destination?: ssh-target                # [user@]hostname[:port]
+    ...command: string@(remote destination) # The command to run on the remote host
+    -4                                      # Use IPv4 addresses only
+    -6                                      # Use IPv6 addresses only
+    -A                                      # Forward the authentication agent connection
+    -a                                      # Do not forward the authentication agent connection
+    -B: string@none                         # Bind to the address of this interface
+    -b: string@none                         # Source address on the local machine
+    -C                                      # Compress data
+    -c: string@none                         # Cipher specification
+    -D: string@none                         # Dynamic application-level port forwarding
+    -E: path                                # Append debug logs to this file
+    -e: string@none                         # Escape character
+    -F: path                                # Use this per-user configuration file
+    -f                                      # Go to the background before running the command
+    -G                                      # Print the configuration and exit
+    -g                                      # Allow remote hosts to connect to forwarded ports
+    -I: string@none                         # PKCS#11 shared library
+    -i*: path                               # Identity file
+    -J: list<ssh-target>                    # Connect through these jump hosts
+    -K                                      # Enable GSSAPI authentication
+    -k                                      # Disable GSSAPI credential forwarding
+    -L*: string@none                        # Local port forwarding
+    -l: string@users                        # Login name
+    -M                                      # Place the client in master mode
+    -m: string@none                         # MAC algorithms
+    -N                                      # Do not run a remote command
+    -n                                      # Redirect stdin from /dev/null
+    -O: string@[check forward cancel exit stop] # Control a running connection master
+    -o*: string@none                        # Option in the format of the configuration file
+    -P: string@none                         # Tag for the session
+    -p: int@none                            # Port to connect to
+    -Q: string@none                         # Query supported algorithms
+    -q                                      # Quiet mode
+    -R*: string@none                        # Remote port forwarding
+    -S: path                                # Control socket
+    -s                                      # Request a subsystem
+    -T                                      # Disable pseudo-terminal allocation
+    -t                                      # Force pseudo-terminal allocation
+    -V                                      # Show the version
+    -v*                                     # Verbose mode
+    -W: string@none                         # Forward stdin and stdout to this host and port
+    -w: string@none                         # Tunnel device forwarding
+    -X                                      # Enable X11 forwarding
+    -x                                      # Disable X11 forwarding
+    -Y                                      # Enable trusted X11 forwarding
+    -y                                      # Send logs to syslog
+    -Z: string@none                         # See ssh(1)
 ]
 
-# The destination completer: hosts, keeping a `user@` the token already has.
-def ssh-host [token: record]: nothing -> list<string> {
-    let at = $token.text | str index-of '@' --end
-    let user = if $at >= 0 { $token.text | str substring 0..$at } else { '' }
-    ssh-hosts | each {|host| $user + $host }
+# The hosts a destination may name, as ssh-hosts finds them.
+def ssh-host-names []: nothing -> list<string> {
+    ssh-hosts
 }
 
 # The `ssh` options that take a value, per ssh(1).
