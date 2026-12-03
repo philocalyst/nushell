@@ -856,3 +856,28 @@ fn a_remote_world_is_keyed_by_the_host() {
         "{why:?}"
     );
 }
+
+/// The letters of a first-word bundle that take values take the next words, in order.
+#[test]
+fn a_bundle_queues_the_values_of_its_letters() {
+    let shelf = Shelf::of(
+        "
+        @bundle
+        extern tar [-x, -c, -b: int@[10 20], -f: path, ...files: path]
+        ",
+    );
+    let owner = |line: &str| {
+        let why = shelf.why(line);
+        why.into_iter()
+            .find_map(|line| line.strip_prefix("owner=").map(str::to_owned))
+            .unwrap_or_default()
+    };
+    assert_eq!(shelf.offered("tar xbf ⌶"), ["10", "20"]);
+    assert!(
+        owner("tar xbf 20 ⌶").starts_with("tar/-f/"),
+        "{}",
+        owner("tar xbf 20 ⌶")
+    );
+    assert!(owner("tar xbf 20 a.tar ⌶").starts_with("tar/files/"));
+    assert!(owner("tar xfb a.tar ⌶").starts_with("tar/-b/"));
+}

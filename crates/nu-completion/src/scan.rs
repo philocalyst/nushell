@@ -10,7 +10,7 @@ use crate::{
     earley::{Granularity, Input},
     spec::{Arity, Domain, SlotKind, Spec, Values},
 };
-use std::ops::Range;
+use std::{collections::VecDeque, ops::Range};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -66,6 +66,9 @@ impl Scan {
         // Words still owed to an option's value: a number of them, or (`None`) every word up to
         // the next option.
         let mut owed: Option<(usize, Option<usize>)> = None;
+        // The options of a first-word bundle still owed their values, which the next words give
+        // in order (`tar xbf 20 archive.tar`: `b` takes 20, `f` archive.tar).
+        let mut queued: VecDeque<usize> = VecDeque::new();
         let owe = |slot: usize| match spec.slots()[slot].values {
             Values::One => (slot, Some(1)),
             Values::Words(n) => (slot, Some(n.max(1))),
@@ -136,7 +139,9 @@ impl Scan {
                     continue;
                 }
                 Some((slot, Some(left))) => {
-                    owed = (left > 1).then_some((slot, Some(left - 1)));
+                    owed = (left > 1)
+                        .then_some((slot, Some(left - 1)))
+                        .or_else(|| queued.pop_front().map(owe));
                     if matches!(spec.domain(slot), Some(Domain::Command { until, .. }) if !until.is_empty())
                     {
                         body = Some((slot, atom));
@@ -214,9 +219,10 @@ impl Scan {
                         && !typing
                         && !word.is_empty()
                         && !word.starts_with('-')
-                        && let Some((parts, pend)) = spelled_cluster(spec, word, 0) =>
+                        && let Some((parts, waiting)) = spelled_bundle(spec, word) =>
                 {
-                    owed = pend.map(owe);
+                    queued = waiting.into();
+                    owed = queued.pop_front().map(owe);
                     for (k, sub) in parts {
                         push(k, sub);
                     }
@@ -444,6 +450,21 @@ fn spelled_cluster(spec: &Spec, s: &str, skip_bytes: usize) -> Option<Spelled> {
         return Some((out, waits));
     }
     (!out.is_empty()).then_some((out, None))
+}
+
+/// A first word of option letters (`@bundle`: `tar xbf`), every letter one of `spec`'s short
+/// options; those that take a value take the next words, in the order they are written.
+fn spelled_bundle(spec: &Spec, word: &str) -> Option<(Vec<(Kind, Range<usize>)>, Vec<usize>)> {
+    let mut parts = Vec::new();
+    let mut waiting = Vec::new();
+    for (at, ch) in word.char_indices() {
+        let slot = spec.option(&format!("-{ch}"))?;
+        parts.push((Kind::Option { slot }, at..at + ch.len_utf8()));
+        if spec.slots()[slot].arity == Arity::Value {
+            waiting.push(slot);
+        }
+    }
+    Some((parts, waiting))
 }
 
 fn reads_words(spec: &Spec, slot: usize) -> bool {
