@@ -689,3 +689,30 @@ fn text_reads_to_the_last_dot_only() {
     assert_eq!(shelf.offered("tool -p host:⌶"), ["22", "80"]);
     assert!(shelf.offered("tool -p a:b:⌶").is_empty());
 }
+
+/// Every flag of a branch excludes those of the other branches, and a group alternating a
+/// flag with a positional is two readings.
+#[test]
+fn cardinality_counts_every_flag_of_a_branch() {
+    let shelf = Shelf::of(
+        r#"
+        extern t [((--a --b) | --c)?, --d]
+        extern jq [(--from-file(-f): path | filter: string@[.name .version]), file?: path]
+        "#,
+    );
+    let after_a = shelf.offered("t --a --⌶");
+    assert!(after_a.contains(&"--b".to_owned()) && !after_a.contains(&"--c".to_owned()));
+    let after_b = shelf.offered("t --b --⌶");
+    assert!(!after_b.contains(&"--c".to_owned()) && after_b.contains(&"--d".to_owned()));
+    let after_c = shelf.offered("t --c --⌶");
+    assert!(!after_c.contains(&"--a".to_owned()) && !after_c.contains(&"--b".to_owned()));
+    // `-f` stands for the filter: what follows it is the file, not a filter.
+    assert_eq!(shelf.readings("jq").len(), 2);
+    assert_eq!(shelf.offered("jq .⌶"), [".name", ".version"]);
+    assert_eq!(paths_in(&shelf, "jq -f prog.jq ⌶"), Some(None));
+    assert!(
+        !shelf
+            .offered("jq -f prog.jq ⌶")
+            .contains(&".name".to_owned())
+    );
+}

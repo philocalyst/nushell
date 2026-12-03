@@ -155,10 +155,10 @@ pub fn lower_family(
         };
         for earlier in &meta.readings {
             if let Some(meta) = earlier.extern_meta.as_deref() {
-                readings.extend(lowerer.reading(meta));
+                readings.extend(lowerer.readings(meta));
             }
         }
-        readings.extend(lowerer.reading(meta));
+        readings.extend(lowerer.readings(meta));
     }
     lowerer.define_pending();
     let grammar = Arc::new(lowerer.grammar);
@@ -415,11 +415,20 @@ struct Lowerer<'a> {
 }
 
 impl Lowerer<'_> {
-    /// One reading of an extern. A section scoped to a type is lowered with the type instead.
-    fn reading(&mut self, meta: &ExternMeta) -> Option<Reading> {
+    /// The readings of an extern: one, or one per branch of a group that alternates flags with
+    /// positionals (`(--from-file(-f): path | filter: jq-expr)`). A section scoped to a type is
+    /// lowered with the type instead.
+    fn readings(&mut self, meta: &ExternMeta) -> Vec<Reading> {
         if matches!(meta.route.first(), Some(RoutePart::Type(_))) {
-            return None;
+            return Vec::new();
         }
+        (body_variants(&meta.body).iter())
+            .map(|body| self.reading(meta, body))
+            .collect()
+    }
+
+    /// One reading of an extern, whose body is `body`.
+    fn reading(&mut self, meta: &ExternMeta, body_elements: &[Element]) -> Reading {
         let expand = meta.expand.as_ref().map(|decl| self.provider(decl.item));
         let mut reading = Reading {
             route: Vec::new(),
@@ -436,7 +445,7 @@ impl Lowerer<'_> {
                 ..SpecMeta::default()
             },
         };
-        let mut scope = Scope::of(&meta.body);
+        let mut scope = Scope::of(body_elements);
         for part in &meta.route {
             if let RoutePart::Hole(hole) = part {
                 scope.hole(hole);
@@ -461,7 +470,7 @@ impl Lowerer<'_> {
                 RoutePart::Terminator(_) => body.after_terminator = true,
             }
         }
-        self.elements(&mut reading, &meta.body, &scope, &mut body, None);
+        self.elements(&mut reading, body_elements, &scope, &mut body, None);
         self.rests(&mut reading, &body.rests, false, &scope);
         self.rests(&mut reading, &body.rests_after_terminator, true, &scope);
         for group in &meta.at_most_one {
@@ -472,12 +481,11 @@ impl Lowerer<'_> {
             let rule = Rule::new(RuleKind::AtMostOne, slots).labelled(label);
             reading.rules.push(rule);
         }
-        Some(reading)
+        reading
     }
 
     /// Lower `elements` of an extern body; `group` is the cardinality of the group they are
-    /// in. Returns the first option slot they lowered, which stands for them in the group's
-    /// rule.
+    /// in. Returns the option slots they lowered, which stand for them in the group's rules.
     fn elements(
         &mut self,
         reading: &mut Reading,
@@ -485,15 +493,15 @@ impl Lowerer<'_> {
         scope: &Scope,
         body: &mut BodyWalk,
         group: Option<Repeat>,
-    ) -> Option<usize> {
-        let mut first = None;
+    ) -> Vec<usize> {
+        let mut options = Vec::new();
         let optional = matches!(group, Some(Repeat::Optional | Repeat::ZeroOrMore));
         let repeated = matches!(group, Some(Repeat::ZeroOrMore | Repeat::OneOrMore));
         for element in elements {
             match &element.kind {
                 ElementKind::Flag(flag) => {
                     let slot = self.flag(reading, flag, &element.description, scope, repeated);
-                    first.get_or_insert(slot);
+                    options.push(slot);
                 }
                 ElementKind::Hole(hole) if hole.rest => {
                     let rests = match body.after_terminator {
@@ -521,34 +529,25 @@ impl Lowerer<'_> {
                     reading.push(slot, Some(Domain::Words(vec![WordItem::plain(word)])));
                 }
                 ElementKind::Group(inner) => {
-                    let mut firsts = Vec::new();
-                    for branch in &inner.body.branches {
-                        let repeat = Some(inner.repeat);
-                        if let Some(slot) =
+                    let branches: Vec<Vec<usize>> = (inner.body.branches.iter())
+                        .map(|branch| {
+                            let repeat = Some(inner.repeat);
                             self.elements(reading, &branch.elements, scope, body, repeat)
-                        {
-                            firsts.push(slot);
-                        }
-                    }
-                    first = first.or(firsts.first().copied());
-                    let kind = match inner.repeat {
-                        Repeat::Once if firsts.len() > 1 => Some(RuleKind::ExactlyOne),
-                        Repeat::Optional if firsts.len() > 1 => Some(RuleKind::AtMostOne),
-                        Repeat::OneOrMore if !firsts.is_empty() => Some(RuleKind::AtLeastOne),
-                        Repeat::ZeroOrMore if firsts.len() > 1 => Some(RuleKind::Overrides),
-                        _ => None,
-                    };
-                    if let Some(kind) = kind {
-                        let rule = Rule::new(kind, firsts).labelled(self.text(element.span));
-                        reading.rules.push(rule);
-                    }
+                        })
+                        .filter(|options| !options.is_empty())
+                        .collect();
+                    options.extend(branches.iter().flatten());
+                    let label = self.text(element.span);
+                    reading
+                        .rules
+                        .extend(cardinality(inner.repeat, &branches, &label));
                 }
                 ElementKind::Terminator => body.after_terminator = true,
                 // A back-reference at the top of an extern repeats a word; nothing offers it.
                 ElementKind::BackRef(_) => {}
             }
         }
-        first
+        options
     }
 
     /// An option slot (and its negation) for `flag`, returning the slot.
@@ -1257,6 +1256,92 @@ fn remote(domain: Domain, ty: &TypeExpr, reading: &Reading) -> Domain {
         },
         (_, domain) => domain,
     }
+}
+
+/// The rules a group's cardinality makes of the option slots of its branches. A branch of one
+/// flag stands for itself; when a branch has several, each of its flags excludes those of the
+/// other branches, and the group's requirement counts any of them.
+fn cardinality(repeat: Repeat, branches: &[Vec<usize>], label: &str) -> Vec<Rule> {
+    let rule = |kind, slots: Vec<usize>| Rule::new(kind, slots).labelled(label);
+    let all: Vec<usize> = branches.iter().flatten().copied().collect();
+    // A group of one branch only groups, unless it repeats at least once.
+    if branches.len() < 2 && repeat != Repeat::OneOrMore {
+        return Vec::new();
+    }
+    if branches.iter().all(|branch| branch.len() == 1) {
+        let kind = match repeat {
+            Repeat::Once if all.len() > 1 => RuleKind::ExactlyOne,
+            Repeat::Optional if all.len() > 1 => RuleKind::AtMostOne,
+            Repeat::OneOrMore if !all.is_empty() => RuleKind::AtLeastOne,
+            Repeat::ZeroOrMore if all.len() > 1 => RuleKind::Overrides,
+            _ => return Vec::new(),
+        };
+        return vec![rule(kind, all)];
+    }
+    let mut rules = Vec::new();
+    if matches!(repeat, Repeat::Once | Repeat::Optional) {
+        for (i, branch) in branches.iter().enumerate() {
+            for other in &branches[i + 1..] {
+                for (&a, &b) in branch
+                    .iter()
+                    .flat_map(|a| other.iter().map(move |b| (a, b)))
+                {
+                    rules.push(rule(RuleKind::AtMostOne, vec![a, b]));
+                }
+            }
+        }
+    }
+    match repeat {
+        Repeat::Once | Repeat::OneOrMore => rules.push(rule(RuleKind::AtLeastOne, all)),
+        Repeat::ZeroOrMore => {
+            let firsts = branches.iter().filter_map(|b| b.first().copied()).collect();
+            rules.push(rule(RuleKind::Overrides, firsts));
+        }
+        Repeat::Optional => {}
+    }
+    rules
+}
+
+/// The bodies of an extern's readings: the body as written, or, for each group that
+/// alternates flags with positionals (`(--from-file(-f): path | filter: jq-expr)`), one body
+/// per branch, since a positional cannot be ruled out by a flag the way a flag can.
+fn body_variants(elements: &[Element]) -> Vec<Vec<Element>> {
+    let mixed = elements.iter().position(|element| match &element.kind {
+        ElementKind::Group(group) => {
+            matches!(group.repeat, Repeat::Once | Repeat::Optional)
+                && group.body.branches.len() > 1
+                && (group.body.branches.iter()).any(|branch| {
+                    (branch.elements.iter())
+                        .any(|e| matches!(e.kind, ElementKind::Hole(_) | ElementKind::Literal(_)))
+                })
+                && (group.body.branches.iter()).any(|branch| {
+                    branch
+                        .elements
+                        .iter()
+                        .any(|e| matches!(e.kind, ElementKind::Flag(_)))
+                })
+        }
+        _ => false,
+    });
+    let Some(at) = mixed else {
+        return vec![elements.to_vec()];
+    };
+    let ElementKind::Group(group) = &elements[at].kind else {
+        unreachable!("a mixed group");
+    };
+    let mut out = Vec::new();
+    for branch in &group.body.branches {
+        let mut chosen = elements[at].clone();
+        if let ElementKind::Group(group) = &mut chosen.kind {
+            group.body.branches = vec![branch.clone()];
+        }
+        let body: Vec<Element> = (elements[..at].iter().cloned())
+            .chain(std::iter::once(chosen))
+            .chain(elements[at + 1..].iter().cloned())
+            .collect();
+        out.extend(body_variants(&body));
+    }
+    out
 }
 
 fn hole_name(hole: &Hole) -> Option<&str> {
