@@ -21,7 +21,7 @@ use crate::{
 use itertools::Itertools;
 use nu_protocol::{
     CommandWideCompleter, CustomExample, DeclId, ExternMeta, FlagValue, FromValue, ParseError,
-    PositionalArg, RefreshPolicy, Signature, Span, Spanned, SyntaxShape, Type, TypeAlias, Value,
+    PositionalArg, RefreshPolicy, Signature, Span, Spanned, SyntaxShape, Type, Value,
     ast::{AttributeBlock, Call, Expr, Expression, Pipeline},
     category_from_string,
     engine::Command,
