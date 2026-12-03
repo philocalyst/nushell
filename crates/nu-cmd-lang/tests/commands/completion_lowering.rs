@@ -673,3 +673,19 @@ fn provider_parameters_bind_by_long_or_short_name() {
     assert_eq!(shelf.offered("srv --socket a attach ⌶"), ["on-a"]);
     assert_eq!(shelf.offered("srv -S a attach ⌶"), ["on-a"]);
 }
+
+/// Only a dot makes `text` read up to its last occurrence (a file name's stem); other
+/// separators end `text` at their first.
+#[test]
+fn text_reads_to_the_last_dot_only() {
+    let shelf = Shelf::of(
+        r#"
+        type file = [text "." ext: string@[webm mp4]]
+        type at = [text ":" port: string@[22 80]]
+        extern tool [-o: file, -p: at]
+        "#,
+    );
+    assert_eq!(shelf.offered("tool -o my.clip.⌶"), ["mp4", "webm"]);
+    assert_eq!(shelf.offered("tool -p host:⌶"), ["22", "80"]);
+    assert!(shelf.offered("tool -p a:b:⌶").is_empty());
+}

@@ -863,9 +863,10 @@ impl Lowerer<'_> {
         }
     }
 
-    /// The elements of a branch in order. An unnamed `text` before a one-character literal
-    /// that something follows reads up to that literal's last occurrence: `[text "." ext]`
-    /// reads `my.clip.webm` as `my.clip` and `webm`.
+    /// The elements of a branch in order. An unnamed `text` before a `"."` that something
+    /// follows reads up to the last dot, as a file name's stem does: `[text "." ext]` reads
+    /// `my.clip.webm` as `my.clip` and `webm`. Other separators (`s/…/…/`, `host ":" port`)
+    /// keep `text` up to their first occurrence.
     fn elements_atom(&mut self, elements: &[Element], scope: &Scope) -> SeqAtom {
         let mut items: Vec<SeqAtom> = (elements.iter())
             .map(|element| self.element_atom(element, scope))
@@ -874,7 +875,7 @@ impl Lowerer<'_> {
         while i + 2 < items.len() {
             if items[i] == SeqAtom::Text
                 && let SeqAtom::Literal(lit) = &items[i + 1]
-                && lit.chars().count() == 1
+                && lit == "."
             {
                 let stem = SeqAtom::Group(items.drain(i..i + 2).collect());
                 items.insert(i, SeqAtom::plus(stem));
