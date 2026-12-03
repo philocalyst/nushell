@@ -700,6 +700,16 @@ impl Router<'_> {
                 section.verdict = Verdict::Deferred(Deferred::Fallback);
                 None
             }
+            // A command named inside a sequence (`-exec ⌶` of a find expression): the line
+            // from this word on is that command's.
+            Some(Domain::Command { .. }) => {
+                let span = sub_range(atom, range.clone());
+                section.verdict = Verdict::Deferred(Deferred::CommandLine {
+                    from_atom: cx.hole,
+                    byte_start: span.start,
+                });
+                None
+            }
             Some(Domain::Words(items)) => Some(
                 (items.iter())
                     .map(|i| (i.value.clone(), i.description.clone()))
@@ -2312,5 +2322,51 @@ mod tests {
         .table("refs", &["branch", "kind"], &[&["main", "branch"]]);
         assert_eq!(shelf.offered("tool --mode ⌶"), ["fast", "slow"]);
         assert_eq!(shelf.offered("tool ⌶"), ["main"]);
+    }
+
+    /// `find [...start: path, ...expr: find-expr]`: a word that is structure of the expression
+    /// (`-type`) is no start path, and a word being typed that begins no option of the call
+    /// begins the expression.
+    #[test]
+    fn words_rests_yield_to_structure() {
+        let mut g = SeqGrammar::default();
+        let start = hole(&mut g, Some("start"), Lexeme::Free, Some(Domain::Path));
+        let SeqAtom::Hole(kind) = hole(
+            &mut g,
+            Some("type"),
+            Lexeme::OneOf(vec!["f".into(), "d".into()]),
+            None,
+        ) else {
+            unreachable!("a hole");
+        };
+        let ty = g.add_flag(SeqFlag {
+            spelling: "-type".into(),
+            value: Some(kind),
+            description: None,
+        });
+        let rest = g.anonymous(SeqAtom::Group(vec![
+            SeqAtom::star(start),
+            SeqAtom::star(SeqAtom::Flag(ty)),
+        ]));
+        let g = Arc::new(g);
+        let find = extern_(
+            "find",
+            vec![Slot::valued("start", SlotKind::Rest)],
+            vec![(
+                0,
+                Domain::Sequence {
+                    id: rest,
+                    granularity: Granularity::Words,
+                },
+            )],
+            ExternMeta::default(),
+            &g,
+        );
+        let shelf = Shelf {
+            specs: vec![find],
+            ..Shelf::default()
+        };
+        assert_eq!(shelf.offered("find . -type ⌶"), ["d", "f"]);
+        assert_eq!(shelf.offered("find -ty⌶"), ["-type"]);
     }
 }

@@ -424,7 +424,19 @@ impl Scan {
                                 push(k, sub);
                             }
                         }
-                        None if typing => push(Kind::Name, whole),
+                        // A word being typed that begins no option of the call may begin a
+                        // words sequence of the rest (`ffmpeg -i in.mkv -c:⌶`).
+                        None if typing
+                            && (spellings(spec).any(|sp| sp.starts_with(opt))
+                                || !positional.is_some_and(|&s| reads_sequence(spec, s))) =>
+                        {
+                            push(Kind::Name, whole)
+                        }
+                        None if typing => {
+                            let slot = *positional.expect("a words sequence");
+                            tail = Some(slot);
+                            push(Kind::Tail { slot }, whole);
+                        }
                         None => match positional.filter(|&&s| starts_argv_tail(spec, s, opt)) {
                             Some(&slot) => {
                                 tail = Some(slot);
@@ -717,6 +729,18 @@ fn reads_words(spec: &Spec, slot: usize) -> bool {
         Some(Domain::Sequence { granularity, .. }) => *granularity == Granularity::Words,
         _ => false,
     }
+}
+
+/// Whether rest `slot` reads its words with a sequence.
+fn reads_sequence(spec: &Spec, slot: usize) -> bool {
+    spec.slots()[slot].kind == SlotKind::Rest
+        && matches!(
+            spec.domain(slot),
+            Some(Domain::Sequence {
+                granularity: Granularity::Words,
+                ..
+            })
+        )
 }
 
 fn starts_argv_tail(spec: &Spec, slot: usize, word: &str) -> bool {

@@ -754,6 +754,12 @@ impl<'g> Compiled<'g> {
         }
     }
 
+    /// Whether `term` is a free word among words, which yields to structure the same way.
+    fn is_free_word(&self, term: Term<'g>) -> bool {
+        self.mode == Granularity::Words
+            && matches!(term, Term::Hole(h) if self.grammar.hole(h).lexeme == Lexeme::Free)
+    }
+
     fn first_of_term(&self, term: Term<'g>) -> First<'g> {
         let mut first = First::default();
         match term {
@@ -978,7 +984,7 @@ impl<'g, 'i> Chart<'g, 'i> {
                     None => self.complete(i, k, &item)?,
                     Some(Sym::Nt(nt)) => self.predict(i, k, &item, nt)?,
                     Some(Sym::T(term)) => {
-                        if self.c.is_free(term) {
+                        if self.c.is_free(term) || self.c.is_free_word(term) {
                             free.push((item.clone(), term));
                         } else {
                             self.scan(i, &item, term)?;
@@ -1262,6 +1268,9 @@ impl<'g, 'i> Chart<'g, 'i> {
                         ends
                     }
                     Term::Hole(hole) => match (&grammar.hole(hole).lexeme, word) {
+                        // A word that is structure here (`-type` of `find [...start: path,
+                        // ...expr: find-expr]`) is no free word.
+                        (Lexeme::Free, Some(_)) if self.structure_at(at) => Vec::new(),
                         (_, None) | (Lexeme::Free, _) => vec![(at + 1, whole(hole))],
                         (Lexeme::Int, Some(w)) if is_int(w) => vec![(at + 1, whole(hole))],
                         (Lexeme::OneOf(ws), Some(w)) if ws.iter().any(|x| x == w) => {
