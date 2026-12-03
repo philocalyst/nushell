@@ -416,9 +416,23 @@ impl Reader<'_, '_> {
     }
 }
 
+/// The table a source written `@name` names in `working_set`: a `$const` table, a provider, or
+/// a builtin table (a command of the name comes first, as when the source is parsed).
+pub fn table_named(working_set: &StateWorkingSet, name: &str) -> Option<TableRef> {
+    if name.starts_with('$') {
+        let var_id = working_set.find_variable(name.as_bytes())?;
+        let value = working_set.get_constant(var_id).ok()?;
+        return Some(TableRef::Const(Box::new(value.clone())));
+    }
+    match working_set.find_decl(name.as_bytes()) {
+        Some(decl_id) => Some(TableRef::Provider(decl_id)),
+        None => BuiltinTable::from_name(name.as_bytes()).map(TableRef::Builtin),
+    }
+}
+
 /// The columns of a table source and their types, when they are known while parsing: from a
 /// provider's declared output (`-> table<name: string, kind: string>`) or a `const` table.
-pub(super) fn table_columns(
+pub fn table_columns(
     working_set: &StateWorkingSet,
     table: &TableRef,
 ) -> Option<Vec<(String, Type)>> {

@@ -40,6 +40,8 @@ pub use lex::{
 pub use lite_parser::{LiteBlock, LiteCommand, lite_parse};
 pub use nu_protocol::parser_path::*;
 pub use parse_keywords::*;
+pub use parse_sequence::{table_columns, table_named};
+pub use parse_shape_specs::BUILTIN_TYPE_NAMES;
 
 pub use parser::{
     DURATION_UNIT_GROUPS, is_math_expression_like, parse, parse_block, parse_expression,

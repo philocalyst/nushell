@@ -124,6 +124,27 @@ pub enum Wants<'a> {
     /// A value being written (a number, a block, the text of an open string, the gap before a
     /// sigil): nothing completes it, and no path is meant.
     Literal,
+    /// A part of the completion language being written in an `extern` or a `type`.
+    Spec(SpecPart),
+}
+
+/// What the cursor completes in the completion language: in an `extern`'s body or name, or the
+/// right-hand side of a `type`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpecPart {
+    /// A source after `@`: a provider, a builtin table, or a `$const` table.
+    CompleterSource,
+    /// A column of `source` after `@source.`.
+    CompleterColumn { source: String },
+    /// A column of `source` to fix, in `@source.column(⌶)` or after a comma there.
+    CompleterFilterKey { source: String },
+    /// The value the column `key` of `source` is fixed to, in `@source.column(key: ⌶)`.
+    CompleterFilterValue { source: String, key: String },
+    /// A flag of the extern `parent`, in a route that names a section of it
+    /// (`extern "iptables -⌶"`).
+    RouteFlag { parent: String },
+    /// A type, after the `:` of a hole or a flag, or in `list<⌶>`.
+    TypeName,
 }
 
 impl CursorSite<'_> {
@@ -158,6 +179,7 @@ impl CursorSite<'_> {
             | Wants::Redirection
             | Wants::Path
             | Wants::Literal => "file",
+            Wants::Spec(_) => "spec",
         }
     }
 
@@ -271,6 +293,10 @@ fn analyze_path<'a>(
 
     if leaf_role == Role::Redirection {
         return here(leaf.span, Wants::Redirection);
+    }
+
+    if let Some(found) = spec_site(working_set, path, at) {
+        return found;
     }
 
     let typed = slice_before(working_set, leaf.span, at);
@@ -1633,6 +1659,176 @@ pub fn placeholders(src: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// The site of a cursor in the completion language: the body or the name of an `extern`, or the
+/// right-hand side of a `type`. The text is read up to the cursor, as it is while being written.
+fn spec_site<'a>(
+    working_set: &StateWorkingSet,
+    path: &[(Role, &'a Expression)],
+    at: usize,
+) -> Option<CursorSite<'a>> {
+    let (call_at, call) = path
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, (_, expression))| match &expression.expr {
+            Expr::Call(call) => Some((index, call)),
+            _ => None,
+        })?;
+    let name = working_set.get_decl(call.decl_id).name();
+    let (region, in_route) = match name.strip_prefix("export ").unwrap_or(name) {
+        "extern" => {
+            let leaf = path.last()?.1;
+            match &leaf.expr {
+                Expr::Signature(_) => (leaf.span, false),
+                Expr::String(_)
+                    if call
+                        .positional_iter()
+                        .next()
+                        .is_some_and(|n| n.span == leaf.span) =>
+                {
+                    (leaf.span, true)
+                }
+                _ => return None,
+            }
+        }
+        "type" => {
+            path[call_at + 1..]
+                .iter()
+                .find_map(|(_, expression)| match &expression.expr {
+                    Expr::Keyword(keyword) if keyword.keyword.as_ref() == b"=" => {
+                        Some((keyword.expr.span, false))
+                    }
+                    _ => None,
+                })?
+        }
+        _ => return None,
+    };
+    if at < region.start || at > region.end {
+        return None;
+    }
+    let before = working_set.get_span_contents(Span::new(region.start, at));
+    let (part, typed) = spec_part(before, in_route)?;
+    let replace = Span::new(at - typed, at);
+    let prefix = String::from_utf8_lossy(&before[before.len() - typed..]).into_owned();
+    Some(site(at, replace, prefix, Wants::Spec(part)))
+}
+
+/// What is being written at the end of `before`, the text of a part of the completion language
+/// up to the cursor, and how many of its bytes the word being typed takes. `in_route` reads an
+/// extern's name.
+fn spec_part(before: &[u8], in_route: bool) -> Option<(SpecPart, usize)> {
+    let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'$');
+    let typed = before.iter().rev().take_while(|byte| is_word(byte)).count();
+    let start = before.len() - typed;
+    let word = &before[start..];
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+
+    if in_route {
+        // A flag of the parent, after its words: `"iptables -⌶"`.
+        let written = before[..start]
+            .strip_prefix(b"\"")
+            .unwrap_or(&before[..start]);
+        let flag = word.starts_with(b"-") && written.last().is_some_and(u8::is_ascii_whitespace);
+        let parent: Vec<&[u8]> = (written.split(u8::is_ascii_whitespace))
+            .filter(|word| !word.is_empty())
+            .take_while(|word| !word.starts_with(b"-"))
+            .collect();
+        return (flag && !parent.is_empty()).then(|| {
+            let parent = text(&parent.join(&b' '));
+            (SpecPart::RouteFlag { parent }, typed)
+        });
+    }
+    // Nothing completes inside a literal or a quoted spelling.
+    if inside_quotes(&before[..start]) {
+        return None;
+    }
+    // The source a `@` at `at` names: the word after it, up to `end`.
+    let source_before = |end: usize| -> Option<String> {
+        let name_len = before[..end]
+            .iter()
+            .rev()
+            .take_while(|b| is_word(b))
+            .count();
+        let name_start = end - name_len;
+        (name_len > 0 && name_start > 0 && before[name_start - 1] == b'@')
+            .then(|| text(&before[name_start..end]))
+    };
+    match before[..start].last() {
+        Some(b'@') => return Some((SpecPart::CompleterSource, typed)),
+        Some(b'.') => {
+            let source = source_before(start - 1)?;
+            return Some((SpecPart::CompleterColumn { source }, typed));
+        }
+        _ => {}
+    }
+    // `@source.column(k: v, ⌶`: a column to fix, or the value it is fixed to.
+    let fixing = unclosed_paren(&before[..start]).and_then(|open| {
+        let column_len = before[..open]
+            .iter()
+            .rev()
+            .take_while(|b| is_word(b))
+            .count();
+        // `@source.column(` or `@source(`.
+        let dot = (open - column_len).checked_sub(1);
+        let source_end = match dot {
+            Some(dot) if column_len > 0 && before[dot] == b'.' => dot,
+            _ => open,
+        };
+        Some((open, source_before(source_end)?))
+    });
+    if let Some((open, source)) = fixing {
+        let segment = &before[open + 1..start];
+        let segment = segment
+            .rsplit(|byte| *byte == b',')
+            .next()
+            .unwrap_or(segment);
+        return Some(match segment.iter().position(|byte| *byte == b':') {
+            Some(colon) => {
+                let key = text(segment[..colon].trim_ascii());
+                (SpecPart::CompleterFilterValue { source, key }, typed)
+            }
+            None => (SpecPart::CompleterFilterKey { source }, typed),
+        });
+    }
+    // After the `:` of a hole or a flag, or in `list<…>`.
+    match before[..start].trim_ascii_end().last() {
+        Some(b':' | b'<') => Some((SpecPart::TypeName, typed)),
+        _ => None,
+    }
+}
+
+/// Whether `text` ends inside a quoted string.
+fn inside_quotes(text: &[u8]) -> bool {
+    let mut open: Option<u8> = None;
+    let mut escaped = false;
+    for &byte in text {
+        match open {
+            Some(b'"') if escaped => escaped = false,
+            Some(b'"') if byte == b'\\' => escaped = true,
+            Some(quote) if byte == quote => open = None,
+            Some(_) => {}
+            None if matches!(byte, b'"' | b'\'' | b'`') => open = Some(byte),
+            None => {}
+        }
+    }
+    open.is_some()
+}
+
+/// Where the last `(` of `text` that is not closed is, without crossing a bracket or a `|`.
+fn unclosed_paren(text: &[u8]) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, byte) in text.iter().enumerate().rev() {
+        match byte {
+            b')' => depth += 1,
+            b'(' if depth == 0 => return Some(at),
+            b'(' => depth -= 1,
+            b'[' | b']' | b'|' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 fn site<'a>(at: usize, replace: Span, prefix: String, wants: Wants<'a>) -> CursorSite<'a> {
     CursorSite {
         at,
@@ -1648,4 +1844,70 @@ fn site<'a>(at: usize, replace: Span, prefix: String, wants: Wants<'a>) -> Curso
 fn slice_before(working_set: &StateWorkingSet, span: Span, at: usize) -> String {
     let end = at.clamp(span.start, span.end);
     String::from_utf8_lossy(working_set.get_span_contents(Span::new(span.start, end))).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `spec_part` reads at the end of `before`, with the word being typed.
+    fn part(before: &str) -> Option<(SpecPart, String)> {
+        spec_part(before.as_bytes(), false)
+            .map(|(part, typed)| (part, before[before.len() - typed..].to_owned()))
+    }
+
+    #[test]
+    fn the_parts_of_a_spec_being_written() {
+        use SpecPart::*;
+        let typed = |part: SpecPart, word: &str| Some((part, word.to_owned()));
+        assert_eq!(part("[host: string@ho"), typed(CompleterSource, "ho"));
+        assert_eq!(part("[t: string@$mod"), typed(CompleterSource, "$mod"));
+        let column = |name: &str| CompleterColumn {
+            source: name.into(),
+        };
+        assert_eq!(
+            part("[b: string@git-refs.na"),
+            typed(column("git-refs"), "na")
+        );
+        assert_eq!(part("[b: string@$tbl."), typed(column("$tbl"), ""));
+        let key = |name: &str| CompleterFilterKey {
+            source: name.into(),
+        };
+        assert_eq!(
+            part("[b: string@git-refs.name("),
+            typed(key("git-refs"), "")
+        );
+        assert_eq!(
+            part("[b: string@refs(kind: x, st"),
+            typed(key("refs"), "st")
+        );
+        let value = CompleterFilterValue {
+            source: "git-refs".into(),
+            key: "kind".into(),
+        };
+        assert_eq!(
+            part("[b: string@git-refs.name(kind: br"),
+            typed(value, "br")
+        );
+        assert_eq!(part("[host: st"), typed(TypeName, "st"));
+        assert_eq!(part("[-J: list<"), typed(TypeName, ""));
+        assert_eq!(part("[(user: "), typed(TypeName, ""));
+        // A literal, a quoted spelling, a short flag, a name: nothing.
+        assert_eq!(part(r#"[(user: string "@"#), None);
+        assert_eq!(part(r#"["-c:"#), None);
+        assert_eq!(part("[--long(-s"), None);
+        assert_eq!(part("[ho"), None);
+    }
+
+    #[test]
+    fn a_route_offers_its_parents_flags() {
+        let route = |before: &str| spec_part(before.as_bytes(), true).map(|(part, _)| part);
+        let parent = SpecPart::RouteFlag {
+            parent: "iptables".into(),
+        };
+        assert_eq!(route("\"iptables -"), Some(parent.clone()));
+        assert_eq!(route("\"iptables -m state --st"), Some(parent));
+        assert_eq!(route("\"iptables"), None);
+        assert_eq!(route("\"-"), None);
+    }
 }

@@ -86,6 +86,8 @@ pub(crate) enum Source<'a> {
         members: Vec<PathMember>,
         operator: Comparison,
     },
+    /// What a part of the completion language being written takes.
+    Spec(&'a nu_parser::cursor::SpecPart),
     /// The values a signature lists for an argument.
     List(NuCow<&'static [&'static str], Vec<String>>),
     /// What a module exports. `module_set` holds the module when it was parsed apart from the
@@ -126,6 +128,7 @@ impl Source<'_> {
             Self::Columns => "column",
             Self::Operand { .. } => "value",
             Self::List(_) => "list",
+            Self::Spec(_) => "completion language",
             Self::Exports { .. } => "module export",
         })
     }
@@ -197,6 +200,7 @@ fn candidates(source: &Source, ctx: &Context) -> Option<Candidates> {
         Source::Columns => columns(ctx),
         Source::Operand { members, operator } => operands(members, *operator, ctx),
         Source::List(values) => list(values, ctx),
+        Source::Spec(part) => super::language::candidates(part, ctx),
         Source::Exports {
             module,
             module_set,

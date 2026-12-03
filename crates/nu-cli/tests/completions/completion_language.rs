@@ -401,3 +401,46 @@ fn providers_handed_the_token_match_it_themselves() {
     assert_eq!(offered(source, "tool lph"), ["alpha"]);
     assert_eq!(offered(source, "tool -das"), ["-dashed"]);
 }
+
+/// Writing an extern or a type completes the language's parts: sources after `@`, the columns
+/// a provider declares or a const table has, the values to fix a const table's column to, the
+/// parent's flags in a section's name, and types.
+#[test]
+fn writing_a_spec_completes_its_parts() {
+    let source = r#"
+        def git-refs []: nothing -> table<name: string, kind: string> { [] }
+        const modes = [[name kind]; [fast quick] [slow careful]]
+        extern iptables [--match(-m)*: string, --protocol(-p): string]
+        type ssh-target = [(user: string "@")? host: string]
+    "#;
+    assert_eq!(
+        offered(source, "extern tool [b: string@git-r"),
+        ["git-refs"]
+    );
+    assert_eq!(offered(source, "extern tool [b: string@hos"), ["hosts"]);
+    assert_eq!(offered(source, "extern tool [b: string@$mo"), ["$modes"]);
+    assert_eq!(
+        offered(source, "extern tool [b: string@git-refs."),
+        ["kind", "name"]
+    );
+    assert_eq!(offered(source, "extern tool [b: string@$modes.n"), ["name"]);
+    assert_eq!(
+        offered(source, "extern tool [b: string@git-refs.name(k"),
+        ["kind"]
+    );
+    assert_eq!(
+        offered(source, "extern tool [b: string@$modes.name(kind: "),
+        ["careful", "quick"]
+    );
+    assert_eq!(
+        offered(source, "extern \"iptables -"),
+        ["--match", "--protocol", "-m", "-p"]
+    );
+    assert_eq!(offered(source, "extern tool [to: ssh-t"), ["ssh-target"]);
+    assert_eq!(
+        offered(source, "extern tool [-J: list<ssh-"),
+        ["ssh-target"]
+    );
+    assert_eq!(offered(source, "type t = [b: string@git-refs.na"), ["name"]);
+    assert_eq!(offered(source, "type t = [b: quo"), ["quoted"]);
+}

@@ -12,7 +12,7 @@ use crate::completions::{
 use crate::syntax_highlight::{LineParseCache, NuHighlighter};
 use nu_completion::RequestKind;
 use nu_parser::{
-    cursor::{self as syntax, CursorSite, Frame, Wants},
+    cursor::{self as syntax, CursorSite, Frame, SpecPart, Wants},
     flow::{self as piped, Flow, Nest},
     parse, parse_shorter_head_reading,
 };
@@ -973,6 +973,9 @@ pub(crate) enum SiteKind<'a> {
     /// A literal, a block or the like being written: nothing completes it, and no path is meant.
     /// To a user completer it is a file position, as it always was.
     Literal,
+    /// A part of the completion language being written in an `extern` or a `type`: a source,
+    /// its columns, a route's flags, a type.
+    Spec(SpecPart),
 }
 
 impl<'a> SiteKind<'a> {
@@ -991,7 +994,7 @@ impl<'a> SiteKind<'a> {
             Self::AttributeName => ResolvedCursor::AttributeName,
             Self::AttributableItem => ResolvedCursor::AttributableItem,
             Self::ExternalArg { index, .. } => ResolvedCursor::ExternalArg { index },
-            Self::File | Self::Literal => ResolvedCursor::File,
+            Self::File | Self::Literal | Self::Spec(_) => ResolvedCursor::File,
         }
     }
 
@@ -2005,6 +2008,8 @@ impl<'engine> CompletionEngine<'engine> {
 
             SiteKind::AttributeName => ask([Source::Attributes], &context),
 
+            SiteKind::Spec(part) => ask([Source::Spec(part)], &context),
+
             SiteKind::AttributableItem => ask([Source::Attributables], &context),
 
             SiteKind::ExternalArg { call, .. } => {
@@ -2694,6 +2699,7 @@ impl<'engine> CompletionEngine<'engine> {
             Wants::Operand { lhs, op } => operand_kind(lhs, *op).unwrap_or(SiteKind::Literal),
             Wants::Attribute => SiteKind::AttributeName,
             Wants::AttributableItem => SiteKind::AttributableItem,
+            Wants::Spec(part) => SiteKind::Spec(part.clone()),
             // A value written in an argument of a call is that argument, whatever its shape.
             Wants::Redirection
             | Wants::Path

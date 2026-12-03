@@ -13,6 +13,7 @@ pub(crate) mod declared;
 mod delegation;
 mod dotnu_completions;
 pub(crate) mod host;
+mod language;
 mod operator_completions;
 mod preview;
 pub mod quote;
