@@ -116,6 +116,12 @@ impl Hole {
         self
     }
 
+    /// Whether the chart records what the hole matched: it has a key, or holds a ledger label
+    /// (`string@(labels pads)` needs no name).
+    pub fn binds(&self) -> bool {
+        self.key().is_some() || matches!(self.domain, Some(Domain::Ledger { .. }))
+    }
+
     /// The name the hole's value joins and binds by: its own, or for an unnamed hole offering
     /// a table column, that column's (`list<string@procs.user>` holds users).
     pub fn key(&self) -> Option<&str> {
@@ -469,7 +475,7 @@ impl fmt::Debug for Cursor<'_> {
     }
 }
 
-/// What a keyed hole (see [`Hole::key`]) matched in one reading.
+/// What a hole that binds (see [`Hole::binds`]) matched in one reading.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Binding {
     pub hole: HoleId,
@@ -558,7 +564,7 @@ enum Sym<'g> {
 struct Prod<'g> {
     lhs: u32,
     rhs: Vec<Sym<'g>>,
-    /// A keyed hole whose characters a rule reads: its binding is recorded on completion.
+    /// A binding hole whose characters a rule reads: its binding is recorded on completion.
     capture: Option<HoleId>,
 }
 
@@ -728,7 +734,7 @@ impl<'g> Compiled<'g> {
         match (self.mode, &hole.lexeme) {
             (Granularity::Chars, Lexeme::Seq(rule)) => {
                 let inner = self.rule(*rule);
-                if hole.key().is_some() {
+                if hole.binds() {
                     let nt = self.nt();
                     self.prod(nt, vec![Sym::Nt(inner)], Some(id));
                     out.push(Sym::Nt(nt));
@@ -1146,7 +1152,7 @@ impl<'g, 'i> Chart<'g, 'i> {
         let grammar = self.c.grammar;
         let stop = || &self.c.stops[&(item.prod, item.dot)];
         let bind = |hole: HoleId, atom: usize, start: usize, end: usize| -> Vec<Bind> {
-            (grammar.hole(hole).key().iter())
+            (grammar.hole(hole).binds().then_some(()).iter())
                 .map(|_| Bind {
                     hole,
                     atom: atom as u32,

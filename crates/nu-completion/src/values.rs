@@ -77,6 +77,39 @@ pub(crate) fn superseded_switches(spec: &Spec, scan: &Scan) -> BTreeSet<usize> {
         .collect()
 }
 
+/// What the reading a nested parse sits in gives: values by key and ledger labels.
+#[derive(Debug, Clone, Default)]
+struct Outer {
+    given: Given,
+    labels: Vec<Label>,
+}
+
+/// A ledger label written on the line, with what its hole or slot does with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Label {
+    ledger: String,
+    op: LedgerOp,
+    value: String,
+}
+
+/// The labels the ledger holes of a reading of `grammar` hold.
+fn labels_of<'t>(
+    grammar: &SeqGrammar,
+    bindings: &[Binding],
+    text: impl Fn(&Binding) -> Option<&'t str>,
+) -> Vec<Label> {
+    (bindings.iter())
+        .filter_map(|b| match &grammar.hole(b.hole).domain {
+            Some(Domain::Ledger { name, op }) => Some(Label {
+                ledger: name.clone(),
+                op: *op,
+                value: text(b)?.to_owned(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 /// What a reading of `grammar` binds, by key, reading each binding's text with `text`.
 fn pairs<'t>(
     grammar: &SeqGrammar,
@@ -231,34 +264,103 @@ impl Call<'_, '_> {
             .unwrap_or_default()
     }
 
-    /// Labels of ledger `name` declared on the line and not consumed.
-    fn available(&self, name: &str) -> Vec<String> {
-        let grammar = self.spec.sequences();
-        let ledger_of = |key: &str| -> Option<LedgerOp> {
-            let slot = (self.spec.slots().iter()).position(|s| slot_key(&s.name) == key);
-            let domain = match slot {
-                Some(slot) => self.spec.domain(slot),
-                None => (grammar.holes())
-                    .find(|(_, h)| h.key() == Some(key))
-                    .and_then(|(_, h)| h.domain.as_ref()),
-            };
-            match domain {
-                Some(Domain::Ledger { name: n, op }) if n == name => Some(*op),
-                _ => None,
+    /// Every ledger label the call writes, the word at the cursor aside: in ledger slots, and
+    /// in the ledger holes of the sequences its words are read with, named types too.
+    fn labels(&self) -> Vec<Label> {
+        let (spec, words) = (self.spec, self.words);
+        let grammar = spec.sequences();
+        let mut out = Vec::new();
+        let mut runs = BTreeSet::new();
+        let chars = |id: SeqId, text: &str, out: &mut Vec<Label>| {
+            if let Ok(parse) = grammar.parse(id, Input::Chars(text), None)
+                && let Some(reading) = parse.readings.first()
+            {
+                out.extend(labels_of(grammar, &reading.bindings, |b| {
+                    text.get(b.range.clone())
+                }));
             }
         };
-        let given = self.declared();
-        let consumed: BTreeSet<&str> = (given.iter())
-            .filter(|(k, _)| matches!(ledger_of(k), Some(LedgerOp::Consume | LedgerOp::Available)))
-            .map(|(_, v)| v.as_str())
+        for ev in self.scan.events.iter().filter(|ev| ev.atom != self.hole) {
+            let (slot, text) = match ev.kind {
+                Kind::Option { slot } => {
+                    if let (Some(rule), Some(word)) = (spec.slots()[slot].glued, words[ev.atom]) {
+                        chars(rule, word, &mut out);
+                    }
+                    continue;
+                }
+                Kind::Attached { slot } if spec.slots()[slot].glued.is_some() => continue,
+                Kind::Attached { slot } => {
+                    (slot, words[ev.atom].and_then(|w| w.get(ev.sub.clone())))
+                }
+                Kind::Operand { slot }
+                | Kind::Positional { slot: Some(slot) }
+                | Kind::Tail { slot } => (slot, words[ev.atom]),
+                _ => continue,
+            };
+            match spec.domain(slot) {
+                Some(Domain::Ledger { name, op }) => out.extend(text.map(|value| Label {
+                    ledger: name.clone(),
+                    op: *op,
+                    value: value.to_owned(),
+                })),
+                Some(Domain::Sequence {
+                    id,
+                    granularity: Granularity::Chars,
+                }) => {
+                    if let Some(text) = text {
+                        chars(*id, text, &mut out);
+                    }
+                }
+                Some(Domain::Sequence {
+                    id,
+                    granularity: Granularity::Words,
+                }) => {
+                    let run = match ev.kind {
+                        Kind::Tail { .. } => ev.atom..words.len(),
+                        _ => self.operand_run(slot, ev.atom),
+                    };
+                    if runs.insert(run.start) {
+                        let mut run_words: Vec<Option<&str>> = words[run.clone()].to_vec();
+                        if let Some(at) = self
+                            .hole
+                            .checked_sub(run.start)
+                            .filter(|&at| at < run_words.len())
+                        {
+                            run_words[at] = None;
+                        }
+                        if let Ok(parse) = grammar.parse(*id, Input::Words(&run_words), None)
+                            && let Some(reading) = parse.readings.first()
+                        {
+                            out.extend(labels_of(grammar, &reading.bindings, |b| {
+                                run_words
+                                    .get(b.atom)
+                                    .copied()
+                                    .flatten()?
+                                    .get(b.range.clone())
+                            }));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Labels of ledger `ledger` declared and not consumed, on the line and in `also` (what the
+    /// reading at the cursor holds). Using an available label does not consume it.
+    fn available(&self, ledger: &str, also: &[Label]) -> Vec<String> {
+        let labels: Vec<Label> = self
+            .labels()
+            .into_iter()
+            .chain(also.iter().cloned())
             .collect();
+        let of = |op| (labels.iter()).filter(move |l| l.ledger == ledger && l.op == op);
+        let consumed: BTreeSet<&str> = of(LedgerOp::Consume).map(|l| l.value.as_str()).collect();
         let mut out: Vec<String> = Vec::new();
-        for (k, v) in &given {
-            if ledger_of(k) == Some(LedgerOp::Declare)
-                && !consumed.contains(v.as_str())
-                && !out.contains(v)
-            {
-                out.push(v.clone());
+        for label in of(LedgerOp::Declare) {
+            if !consumed.contains(label.value.as_str()) && !out.contains(&label.value) {
+                out.push(label.value.clone());
             }
         }
         out
@@ -314,7 +416,7 @@ impl Router<'_> {
             Domain::Ledger { name, .. } => {
                 let mut section = base;
                 let typed = cx.typed(&range, at);
-                for label in cx.available(name) {
+                for label in cx.available(name, &[]) {
                     if (cx.fits)(typed, &label) {
                         push_offer(
                             &mut section,
@@ -369,7 +471,7 @@ impl Router<'_> {
             &parse,
             range.start,
             at,
-            &[],
+            &Outer::default(),
             &read,
             inline,
             sections,
@@ -406,7 +508,7 @@ impl Router<'_> {
             &parse,
             0,
             typed_in_hole,
-            &[],
+            &Outer::default(),
             &read,
             inline,
             sections,
@@ -438,7 +540,7 @@ impl Router<'_> {
         parse: &Parse,
         base: usize,
         at: usize,
-        outer: &[(String, String)],
+        outer: &Outer,
         read: &dyn Fn(&Binding) -> Option<&'t str>,
         inline: bool,
         sections: &mut Vec<Section>,
@@ -489,7 +591,12 @@ impl Router<'_> {
                 }
                 Expect::Hole(hole) => {
                     let declared = inline.then(|| cx.declared());
-                    let given = self.readings_given(grammar, cand, read, outer, declared);
+                    let given = self.readings_given(grammar, cand, read, &outer.given, declared);
+                    // Labels the reading at the cursor holds, in this word or its others.
+                    let mut labels = outer.labels.clone();
+                    if let Some(reading) = cand.readings.first() {
+                        labels.extend(labels_of(grammar, &reading.bindings, read));
+                    }
                     match &cand.nested {
                         Some(nested) => {
                             let inner = |b: &Binding| word.get(b.range.clone());
@@ -497,12 +604,16 @@ impl Router<'_> {
                             let inline = inline
                                 && matches!(&grammar.hole(*hole).lexeme,
                                     Lexeme::Seq(rule) if grammar.rule(*rule).name.is_empty());
-                            let outer = given.first().cloned().unwrap_or_default();
+                            let outer = Outer {
+                                given: given.first().cloned().unwrap_or_default(),
+                                labels,
+                            };
                             self.answer_parse(
                                 cx, slot, nested, 0, at, &outer, &inner, inline, sections,
                             );
                         }
-                        None => self.answer_hole(cx, slot, *hole, &given, range, typed, sections),
+                        None => self
+                            .answer_hole(cx, slot, *hole, &given, &labels, range, typed, sections),
                     }
                 }
             }
@@ -549,6 +660,7 @@ impl Router<'_> {
         slot: usize,
         hole: HoleId,
         given: &[Given],
+        labels: &[Label],
         range: Range<usize>,
         typed: &str,
         sections: &mut Vec<Section>,
@@ -628,9 +740,12 @@ impl Router<'_> {
                 section.verdict = Verdict::Text;
                 None
             }
-            Some(Domain::Ledger { name, .. }) => {
-                Some(cx.available(name).into_iter().map(|l| (l, None)).collect())
-            }
+            Some(Domain::Ledger { name, .. }) => Some(
+                cx.available(name, labels)
+                    .into_iter()
+                    .map(|l| (l, None))
+                    .collect(),
+            ),
             Some(Domain::Provider(provider)) => {
                 let asked = Asked::at(cx.atoms, cx.hole, range.clone(), typed);
                 match self.catalog.provide(&provider.command, &[], &asked) {
@@ -1907,7 +2022,96 @@ mod tests {
         assert_eq!(shelf.offered("tool --arg a on --arg b off ⌶"), ["$a", "$b"]);
     }
 
-    /// Labels declared on the line and not yet consumed.
+    /// `-filter_complex [0:v]scale[small];[small]crop[out] -map [⌶`: labels declared in a
+    /// named type's unnamed ledger holes, in another word or earlier in the same one; using a
+    /// label does not consume it, only `--consume` does.
+    #[test]
+    fn ledger_labels_come_from_named_types_and_the_word_at_the_cursor() {
+        let mut g = SeqGrammar::default();
+        let ledger = |op| {
+            Some(Domain::Ledger {
+                name: "pads".into(),
+                op,
+            })
+        };
+        let input = hole(&mut g, None, Lexeme::Free, ledger(LedgerOp::Available));
+        let output = hole(&mut g, None, Lexeme::Free, ledger(LedgerOp::Declare));
+        let chain = g.declare("ff-chain");
+        g.define(
+            chain,
+            SeqAtom::Group(vec![
+                SeqAtom::star(SeqAtom::Group(vec![
+                    SeqAtom::lit("["),
+                    input.clone(),
+                    SeqAtom::lit("]"),
+                ])),
+                SeqAtom::Text,
+                SeqAtom::star(SeqAtom::Group(vec![
+                    SeqAtom::lit("["),
+                    output,
+                    SeqAtom::lit("]"),
+                ])),
+            ]),
+        );
+        let graph = g.declare("ff-graph");
+        g.define(
+            graph,
+            SeqAtom::Group(vec![
+                SeqAtom::TypeRef(chain),
+                SeqAtom::star(SeqAtom::Group(vec![
+                    SeqAtom::lit(";"),
+                    SeqAtom::TypeRef(chain),
+                ])),
+            ]),
+        );
+        let map = g.anonymous(SeqAtom::Group(vec![
+            SeqAtom::lit("["),
+            input,
+            SeqAtom::lit("]"),
+        ]));
+        let g = Arc::new(g);
+        let slots = vec![
+            flag("-filter_complex", None, true),
+            Slot {
+                once: false,
+                ..flag("-map", None, true)
+            },
+            Slot {
+                once: false,
+                ..flag("-drop", None, true)
+            },
+        ];
+        let domains = vec![
+            (0, chars(graph)),
+            (1, chars(map)),
+            (
+                2,
+                Domain::Ledger {
+                    name: "pads".into(),
+                    op: LedgerOp::Consume,
+                },
+            ),
+        ];
+        let shelf = Shelf {
+            specs: vec![extern_("ffmpeg", slots, domains, ExternMeta::default(), &g)],
+            ..Shelf::default()
+        };
+        let graph = "-filter_complex [0:v]scale[small];[small]crop[out]";
+        assert_eq!(
+            shelf.offered(&format!("ffmpeg {graph} -map [⌶")),
+            ["out", "small"]
+        );
+        assert_eq!(
+            shelf.offered(&format!("ffmpeg {graph} -drop small -map [⌶")),
+            ["out"]
+        );
+        assert_eq!(
+            shelf.offered("ffmpeg -filter_complex [0:v]scale[small];[⌶"),
+            ["small"]
+        );
+    }
+
+    /// Labels declared on the line and not yet consumed; a consuming slot offers them too.
     #[test]
     fn ledgers_offer_available_labels() {
         let g = Arc::new(SeqGrammar::default());
@@ -1929,7 +2133,7 @@ mod tests {
             ],
             vec![
                 (0, ledger(LedgerOp::Declare)),
-                (1, ledger(LedgerOp::Available)),
+                (1, ledger(LedgerOp::Consume)),
             ],
             ExternMeta::default(),
             &g,
