@@ -15,10 +15,12 @@ use std::fmt::Write;
 pub(crate) enum Part {
     /// A `type` named where a type is written.
     Type(TypeAliasId),
-    /// A source after `@`, in a declaration whose holes and flags are keyed `keys`.
+    /// A source after `@`, in a declaration whose holes and flags are keyed `keys`, completing
+    /// the hole or flag keyed `own`.
     Source {
         source: Box<TableSource>,
         keys: Vec<String>,
+        own: Option<String>,
     },
     /// A flag of the extern `parent` that a section's name opens it with.
     RouteFlag { parent: DeclId, spelling: String },
@@ -114,7 +116,9 @@ fn element_at(element: &Element, at: usize, keys: &[String]) -> Option<(Part, Sp
                 SpellingPart::Text(_) => None,
             });
             let value = match &flag.value {
-                FlagValue::Value(ty) | FlagValue::Variadic(ty) => type_at(ty, at, keys),
+                FlagValue::Value(ty) | FlagValue::Variadic(ty) => {
+                    type_at(ty, at, keys, Some(&flag.name()))
+                }
                 FlagValue::Words(holes) => holes.iter().find_map(|hole| hole_at(hole, at, keys)),
                 FlagValue::Switch | FlagValue::Glued { .. } => None,
             };
@@ -137,10 +141,10 @@ fn element_at(element: &Element, at: usize, keys: &[String]) -> Option<(Part, Sp
 }
 
 fn hole_at(hole: &Hole, at: usize, keys: &[String]) -> Option<(Part, Span)> {
-    type_at(&hole.ty, at, keys)
+    type_at(&hole.ty, at, keys, hole.join_key())
 }
 
-fn type_at(ty: &TypeExpr, at: usize, keys: &[String]) -> Option<(Part, Span)> {
+fn type_at(ty: &TypeExpr, at: usize, keys: &[String], own: Option<&str>) -> Option<(Part, Span)> {
     if let (Some(completion), Some(span)) = (&ty.completion, ty.completion_span)
         && span.contains(at)
     {
@@ -157,12 +161,15 @@ fn type_at(ty: &TypeExpr, at: usize, keys: &[String]) -> Option<(Part, Span)> {
         };
         let span = source.table_span;
         let keys = keys.to_vec();
-        return Some((Part::Source { source, keys }, span));
+        let own = own.map(str::to_owned);
+        return Some((Part::Source { source, keys, own }, span));
     }
     match &ty.kind {
         TypeKind::Alias(id) if ty.span.contains(at) => Some((Part::Type(*id), ty.span)),
-        TypeKind::List(inner) => type_at(inner, at, keys),
-        TypeKind::Record(fields) => fields.iter().find_map(|field| type_at(&field.ty, at, keys)),
+        TypeKind::List(inner) => type_at(inner, at, keys, own),
+        TypeKind::Record(fields) => {
+            (fields.iter()).find_map(|field| type_at(&field.ty, at, keys, Some(&field.key.item)))
+        }
         TypeKind::Sequence(sequence) => sequence_at(sequence, at, keys),
         _ => None,
     }
@@ -211,7 +218,9 @@ fn route_at(
 pub(crate) fn hover(working_set: &StateWorkingSet, part: &Part) -> String {
     match part {
         Part::Type(id) => hover_type(working_set, *id),
-        Part::Source { source, keys } => hover_source(working_set, source, keys),
+        Part::Source { source, keys, own } => {
+            hover_source(working_set, source, keys, own.as_deref())
+        }
         Part::RouteFlag { parent, spelling } => {
             let parent = working_set.get_decl(*parent);
             let flag = (parent.signature().extern_meta.as_deref())
@@ -223,7 +232,7 @@ pub(crate) fn hover(working_set: &StateWorkingSet, part: &Part) -> String {
                 parent.name()
             )
         }
-        Part::Route { meta, name } => hover_route(meta, name),
+        Part::Route { meta, name } => hover_route(working_set, meta, name),
         Part::Flag { flag, description } => hover_flag(flag, description),
     }
 }
@@ -302,7 +311,12 @@ fn unordered(sequence: &Sequence) -> bool {
     }
 }
 
-fn hover_source(working_set: &StateWorkingSet, source: &TableSource, keys: &[String]) -> String {
+fn hover_source(
+    working_set: &StateWorkingSet,
+    source: &TableSource,
+    keys: &[String],
+    own: Option<&str>,
+) -> String {
     let name = String::from_utf8_lossy(working_set.get_span_contents(source.table_span));
     let kind = match &source.table {
         TableRef::Provider(_) => "provider",
@@ -333,10 +347,18 @@ fn hover_source(working_set: &StateWorkingSet, source: &TableSource, keys: &[Str
         );
     }
     out.push('.');
-    let offered = source.column.as_ref().map(|c| c.item.as_str());
+    // The offered column (the hole's own when none is named) and fixed columns don't join.
+    let offered = source.column.as_ref().map(|c| c.item.as_str()).or(own);
     let joins: Vec<&str> = (columns.iter())
         .map(|(column, _)| column.as_str())
-        .filter(|column| Some(*column) != offered && keys.iter().any(|key| key == column))
+        .filter(|column| {
+            Some(*column) != offered
+                && !source
+                    .fixed
+                    .iter()
+                    .any(|fixed| fixed.column.item == *column)
+                && keys.iter().any(|key| key == column)
+        })
         .collect();
     if !joins.is_empty() {
         let joins: Vec<String> = joins.iter().map(|join| format!("`{join}`")).collect();
@@ -349,7 +371,29 @@ fn hover_source(working_set: &StateWorkingSet, source: &TableSource, keys: &[Str
     out
 }
 
-fn hover_route(meta: &ExternMeta, name: &str) -> String {
+/// Which of the readings declared under `name` the hovered `meta` is, and how many there are,
+/// counted on the latest declaration of that name (an earlier one doesn't know the later ones).
+fn reading_of(working_set: &StateWorkingSet, meta: &ExternMeta, name: &str) -> (usize, usize) {
+    let Some(latest) = working_set
+        .find_decl(name.as_bytes())
+        .map(|decl_id| working_set.get_decl(decl_id).signature())
+    else {
+        return (1, 1);
+    };
+    let Some(latest) = latest.extern_meta.as_deref() else {
+        return (1, 1);
+    };
+    let readings: Vec<&ExternMeta> = (latest.readings.iter())
+        .filter_map(|reading| reading.extern_meta.as_deref())
+        .chain([latest])
+        .collect();
+    let index = (readings.iter())
+        .position(|reading| reading.route == meta.route)
+        .unwrap_or(readings.len() - 1);
+    (index + 1, readings.len())
+}
+
+fn hover_route(working_set: &StateWorkingSet, meta: &ExternMeta, name: &str) -> String {
     let words: Vec<&str> = (meta.route.iter())
         .filter_map(|part| match part {
             RoutePart::Word(word) => Some(word.item.as_str()),
@@ -366,7 +410,7 @@ fn hover_route(meta: &ExternMeta, name: &str) -> String {
             _ => None,
         })
         .collect();
-    let readings = meta.readings.len() + 1;
+    let (reading, readings) = reading_of(working_set, meta, name);
     if !flags.is_empty() {
         let _ = write!(
             out,
@@ -389,7 +433,7 @@ fn hover_route(meta: &ExternMeta, name: &str) -> String {
     if readings > 1 {
         let _ = write!(
             out,
-            " Reading {readings} of {readings}: all readings stay live until the line rules one out."
+            " Reading {reading} of {readings}: all readings stay live until the line rules one out."
         );
     }
     out.push_str(" Flags come in any order, positionals in sequence.");

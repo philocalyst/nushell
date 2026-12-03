@@ -294,11 +294,13 @@ mod hover_tests {
     }
 
     /// Hovering the completion language: a type shows its sequence, a source its schema and
-    /// joins, a route what reading or section it is, a flag its spellings.
+    /// joins, a route what reading or section it is (and which of several), a flag its spellings.
     #[rstest]
-    #[case::type_name((6, 26), "```nu\ntype ssh-target = [(user: string \"@\")? host: string]\n```\n")]
     #[case::type_order((6, 26), "```nu\ntype ssh-target = [(user: string \"@\")? host: string]\n```\n---\nReads the characters of one word where a word is taken (a flag's value, a positional, a hole), and whole words as a rest (`...name: ssh-target`). Its parts come in the order written.")]
-    #[case::provider((5, 38), "Source `git-refs` (provider)\n\n```nu\ntable<name: string, kind: string>\n```\n\nOffers `name`, where `kind` = `branch`.\n\nRows narrow to the values the line gives `kind`.")]
+    #[case::provider((5, 38), "Source `git-refs` (provider)\n\n```nu\ntable<name: string, kind: string>\n```\n\nOffers `name`, where `kind` = `branch`.")]
+    #[case::own_column((7, 28), "Source `$modes` (const table)\n\n```nu\ntable<name: string, kind: string>\n```\n\nOffers its only column, or the one named like the hole.")]
+    #[case::first_reading((8, 8), "```nu\nextern \"ps\"\n```\n---\nCommand `ps`. Reading 1 of 2: all readings stay live until the line rules one out. Flags come in any order, positionals in sequence.")]
+    #[case::second_reading((9, 8), "```nu\nextern \"ps\"\n```\n---\nCommand `ps`. Reading 2 of 2: all readings stay live until the line rules one out. Flags come in any order, positionals in sequence.")]
     #[case::const_table((5, 98), "Source `$modes` (const table)\n\n```nu\ntable<name: string, kind: string>\n```\n\nOffers `name`.\n\nRows narrow to the values the line gives `kind`.")]
     #[case::route_flag((4, 17), "Section of `iptables`, opened by its flag `--match`.")]
     #[case::route((4, 9), "```nu\nextern \"iptables -m state\"\n```\n---\nSection of `iptables`, opened by `-m state`: its flags join the parent's once the line gives it. Flags come in any order, positionals in sequence.")]
@@ -315,7 +317,7 @@ mod hover_tests {
             .as_str()
             .unwrap_or_default()
             .replace('\r', "");
-        assert!(actual.starts_with(expected), "{actual}");
+        assert_eq!(actual, expected);
     }
 
     #[ignore = "long-tail disk IO fails the CI workflow"]
