@@ -313,6 +313,8 @@ pub fn spelling_of(s: &str) -> &str {
 }
 
 type Spelled = (Vec<(Kind, Range<usize>)>, Option<usize>);
+/// The parts of a bundle, and the option slots it leaves owed their values, in order.
+type Bundled = (Vec<(Kind, Range<usize>)>, Vec<usize>);
 
 /// The positional `word` goes to: the next one, unless it is an optional one written with a type
 /// the word does not fit, followed by a tail (`nice adjustment?: int ...command`), which is then
@@ -454,7 +456,7 @@ fn spelled_cluster(spec: &Spec, s: &str, skip_bytes: usize) -> Option<Spelled> {
 
 /// A first word of option letters (`@bundle`: `tar xbf`), every letter one of `spec`'s short
 /// options; those that take a value take the next words, in the order they are written.
-fn spelled_bundle(spec: &Spec, word: &str) -> Option<(Vec<(Kind, Range<usize>)>, Vec<usize>)> {
+fn spelled_bundle(spec: &Spec, word: &str) -> Option<Bundled> {
     let mut parts = Vec::new();
     let mut waiting = Vec::new();
     for (at, ch) in word.char_indices() {
