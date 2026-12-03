@@ -402,19 +402,24 @@ impl Catalog for NuCatalog<'_> {
         expansion_of(Value::clone(&value), word)
     }
 
-    /// The rows kept fresh for `name` asked with no parameters in the working directory, as
-    /// [`Self::provide_table`] keeps them.
-    fn kept_table(&self, name: &str) -> Option<Arc<Table>> {
+    /// The rows kept fresh for `name` asked with no parameters in `cwd` (the call's `-C`
+    /// directory, else the working directory), as [`Self::provide_table`] keeps them: a peek
+    /// that neither runs the provider nor counts as a use.
+    fn kept_table(&self, name: &str, cwd: Option<&str>) -> Option<Arc<Table>> {
         let decl_id = self.provider(name)?;
+        let asked = Asked {
+            cwd,
+            ..Asked::default()
+        };
         let key = SourceKey {
             source: tables::source_name(self.working_set, decl_id, name),
             params: Vec::new(),
-            cwd: self.cwd_for(&Asked::default()),
+            cwd: self.cwd_for(&asked),
             env: *(self.env).get_or_init(|| tables::env_signature(self.engine_state, self.stack)),
         };
-        match self.engine_state.completion.tables.kept(&key) {
-            nu_completion::Kept::Fresh(Ok(value)) => table_of_answer(&value).map(Arc::new),
-            _ => None,
+        match self.engine_state.completion.tables.peek(&key)? {
+            Ok(value) => table_of_answer(&value).map(Arc::new),
+            Err(_) => None,
         }
     }
 

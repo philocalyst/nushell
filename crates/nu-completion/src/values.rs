@@ -192,7 +192,7 @@ fn in_cursor_instance(
         .collect()
 }
 
-fn values_of<'g>(given: &'g [(String, String)], key: &str) -> Vec<&'g str> {
+pub(crate) fn values_of<'g>(given: &'g [(String, String)], key: &str) -> Vec<&'g str> {
     (given.iter())
         .filter(|(k, _)| same_key(k, key))
         .map(|(_, v)| v.as_str())

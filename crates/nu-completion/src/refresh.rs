@@ -504,6 +504,17 @@ impl<V: Clone> TableCache<V> {
         self.lookup(key, false)
     }
 
+    /// What is kept fresh for `key`, looked at only: no run is wanted, and the entry is not
+    /// counted as used.
+    pub fn peek(&self, key: &SourceKey) -> Option<V> {
+        let request = self.current().map_or(0, |current| current.id);
+        let inner = self.inner();
+        let entry = inner.entries.get(key)?;
+        let (value, timely) = (entry.value.clone(), entry.timely(request));
+        drop(inner);
+        timely.fresh().then_some(value)
+    }
+
     /// What the current request's own live run gave for `key`, if it gave anything: nothing
     /// else kept counts, as when no source may be kept from one request to the next.
     pub fn kept_live(&self, key: &SourceKey) -> Kept<V> {

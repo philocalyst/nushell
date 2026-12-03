@@ -9,7 +9,7 @@ use crate::{
     script::{Quoting, encode_for_quoting, split_simple_command},
     spec::{Domain, RouteKey, RuleKind, SlotKind, Spec, TableDomain, TableSource},
     table::Table,
-    values::{Call, slot_given, superseded_switches, switch_given},
+    values::{Call, Given, slot_given, superseded_switches, switch_given, values_of},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -241,10 +241,10 @@ pub trait Catalog {
     fn expand(&self, _provider: &str, _word: &str) -> Option<Vec<String>> {
         None
     }
-    /// The rows the provider `name` gave already when asked with no parameters, if they are
-    /// still fresh, without running it: what a value written elsewhere on the line is checked
-    /// against.
-    fn kept_table(&self, _name: &str) -> Option<Arc<Table>> {
+    /// The rows the provider `name` gave already when asked with no parameters in the directory
+    /// `cwd` (the working directory if `None`), if they are still fresh, without running it or
+    /// counting as a use: what a value written elsewhere on the line is checked against.
+    fn kept_table(&self, _name: &str, _cwd: Option<&str>) -> Option<Arc<Table>> {
         None
     }
 }
@@ -927,7 +927,17 @@ impl<'a> Router<'a> {
         for reading in &readings {
             let (spec, opened) = open_sections(reading, &keyed, &words, &spreads, scan_from, hole);
             let scan = Scan::of(&spec, &words, &spreads, scan_from, hole);
-            let alive = ruled_out(&spec, &words, &scan, hole, self.catalog).is_none();
+            let call = Call {
+                spec: &spec,
+                atoms,
+                words: &words,
+                scan: &scan,
+                hole,
+                fits,
+                inherited,
+                depth,
+            };
+            let alive = ruled_out(&call, self.catalog).is_none();
             let mut own = Vec::new();
             self.answer_site(
                 &spec,
@@ -2063,14 +2073,13 @@ fn open_sections<'s>(
 
 /// Why the line rules a reading out, if it does: a word it cannot read (an unknown option, a
 /// word past its positionals, a value its sequence cannot read whole) or options its rules
-/// forbid together, the word at `hole` aside.
-fn ruled_out(
-    spec: &Spec,
-    words: &[Option<&str>],
-    scan: &Scan,
-    hole: usize,
-    catalog: &dyn Catalog,
-) -> Option<&'static str> {
+/// forbid together, the word at the cursor aside.
+fn ruled_out(call: &Call<'_, '_>, catalog: &dyn Catalog) -> Option<&'static str> {
+    let (spec, words, scan, hole) = (call.spec, call.words, call.scan, call.hole);
+    // What the reading gives, and where it runs: a written value is looked for among the rows
+    // its joins with the rest of the line leave, as kept for that directory.
+    let given = std::cell::OnceCell::new();
+    let cwd = call_cwd(spec, words, scan, hole, call.inherited.cwd);
     for ev in scan.events.iter().filter(|ev| ev.atom != hole) {
         let (slot, text) = match ev.kind {
             Kind::Unknown => return Some("unknown-option"),
@@ -2093,7 +2102,13 @@ fn ruled_out(
             return Some("unreadable-value");
         }
         if let (Some(Domain::Table(table)), Some(text)) = (spec.domain(slot), text)
-            && !fits_table(table, text, catalog)
+            && !fits_table(
+                table,
+                text,
+                catalog,
+                cwd,
+                given.get_or_init(|| call.declared()),
+            )
         {
             return Some("unknown-value");
         }
@@ -2109,25 +2124,46 @@ fn ruled_out(
 }
 
 /// Whether `text`, written for a slot that offers a column of `table`, can be one of its values:
-/// checked only against a `const` table or rows the provider gave already
-/// ([`Catalog::kept_table`]), and without a column (a custom completer's list), never.
-fn fits_table(table: &TableDomain, text: &str, catalog: &dyn Catalog) -> bool {
+/// checked only against a `const` table or rows the provider gave already in the directory
+/// `cwd` ([`Catalog::kept_table`]), among the rows its fixed cells and its joins with what the
+/// reading `given` leave; without a column (a custom completer's list), never.
+fn fits_table(
+    table: &TableDomain,
+    text: &str,
+    catalog: &dyn Catalog,
+    cwd: Option<&str>,
+    given: &Given,
+) -> bool {
     let Some(column) = &table.column else {
         return true;
     };
     let rows = match &table.source {
         TableSource::Const(rows) => Arc::clone(rows),
-        TableSource::Provider(name) if table.params.is_empty() => match catalog.kept_table(name) {
-            Some(rows) => rows,
-            None => return true,
-        },
+        TableSource::Provider(name) if table.params.is_empty() => {
+            match catalog.kept_table(name, cwd) {
+                Some(rows) => rows,
+                None => return true,
+            }
+        }
         TableSource::Provider(_) => return true,
     };
     if rows.column(column).is_none() {
         return true;
     }
+    let joined = |row: &[String]| {
+        (table.joins.iter()).all(|join| {
+            let values = values_of(given, &join.key);
+            join.column == *column
+                || values.is_empty()
+                || rows.column(&join.column).is_none()
+                || rows
+                    .cell(row, &join.column)
+                    .is_some_and(|c| values.contains(&c))
+        })
+    };
     (rows.rows().iter())
         .filter(|row| (table.fixed.iter()).all(|(k, v)| rows.cell(row, k) == Some(v.as_str())))
+        .filter(|row| joined(row))
         .any(|row| rows.cell(row, column) == Some(text))
 }
 

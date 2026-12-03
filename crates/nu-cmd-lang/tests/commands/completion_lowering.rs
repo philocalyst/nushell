@@ -17,6 +17,8 @@ struct Shelf {
     expansions: HashMap<String, Vec<String>>,
     /// The destinations whose world is admitted, by name.
     worlds: Vec<String>,
+    /// The rows providers gave already, by provider and the directory they ran in.
+    kept: HashMap<(String, Option<String>), Arc<Table>>,
 }
 
 impl Catalog for Shelf {
@@ -54,6 +56,16 @@ impl Catalog for Shelf {
     fn expand(&self, _: &str, word: &str) -> Option<Vec<String>> {
         self.expansions.get(word).cloned()
     }
+    fn kept_table(&self, name: &str, cwd: Option<&str>) -> Option<Arc<Table>> {
+        let key = (name.to_owned(), cwd.map(str::to_owned));
+        self.kept.get(&key).cloned()
+    }
+}
+
+/// A table of `columns` and `rows`.
+fn table_of(columns: &[&str], rows: &[&[&str]]) -> Table {
+    let owned = |cells: &[&str]| cells.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>();
+    Table::new(owned(columns), rows.iter().map(|r| owned(r))).expect("a table")
 }
 
 impl Shelf {
@@ -72,13 +84,19 @@ impl Shelf {
             tables: HashMap::new(),
             expansions: HashMap::new(),
             worlds: Vec::new(),
+            kept: HashMap::new(),
         }
     }
 
     fn table(mut self, name: &str, columns: &[&str], rows: &[&[&str]]) -> Self {
-        let owned = |cells: &[&str]| cells.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>();
-        let table = Table::new(owned(columns), rows.iter().map(|r| owned(r))).expect("a table");
-        self.tables.insert(name.into(), table);
+        self.tables.insert(name.into(), table_of(columns, rows));
+        self
+    }
+
+    /// The rows `name` gave already when it ran in `cwd`.
+    fn kept(mut self, name: &str, cwd: Option<&str>, columns: &[&str], rows: &[&[&str]]) -> Self {
+        let key = (name.to_owned(), cwd.map(str::to_owned));
+        self.kept.insert(key, Arc::new(table_of(columns, rows)));
         self
     }
 
@@ -751,6 +769,31 @@ fn written_values_outside_their_table_rule_a_reading_out() {
     );
     assert_eq!(shelf.offered("k pod ⌶"), ["a", "b", "r", "w"]);
     assert_eq!(shelf.offered("k nope ⌶"), ["r", "w"]);
+}
+
+/// A written value is looked for among the rows its joins with the rest of the line leave, and
+/// among those its provider gave in the directory the call runs in (`-C`), never running it.
+#[test]
+fn written_values_are_checked_in_their_directory_and_joins() {
+    let shelf = Shelf::of(
+        "
+        const kinds = [[name ns]; [pod a] [svc b]]
+        def files [] { [] }
+        extern k [--ns: string, kind: string@$kinds.name, name: string@[x y]]
+        extern k [--ns: string, file: path, mode: string@[r w]]
+        extern t [-C: directory@cwd, f: string@files.name, mode: string@[r w]]
+        extern t [-C: directory@cwd, x: path, y: string@[p q]]
+        ",
+    )
+    .kept("files", Some("/d"), &["name"], &[&["here"]])
+    .kept("files", None, &["name"], &[&["home"]]);
+    // `pod` is of the namespace `a`, not `b`.
+    assert_eq!(shelf.offered("k --ns a pod ⌶"), ["r", "w", "x", "y"]);
+    assert_eq!(shelf.offered("k --ns b pod ⌶"), ["r", "w"]);
+    // `here` is what `files` gave in `/d`; `home` what it gave in the working directory.
+    assert_eq!(shelf.offered("t -C /d here ⌶"), ["p", "q", "r", "w"]);
+    assert_eq!(shelf.offered("t -C /d home ⌶"), ["p", "q"]);
+    assert_eq!(shelf.offered("t home ⌶"), ["p", "q", "r", "w"]);
 }
 
 /// A nested sequence at the cursor joins with every reading of the word around it.
