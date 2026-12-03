@@ -97,10 +97,11 @@ pub(crate) fn superseded_switches(spec: &Spec, scan: &Scan) -> BTreeSet<usize> {
         .collect()
 }
 
-/// What the reading a nested parse sits in gives: values by key and ledger labels.
+/// What the readings a nested parse sits in give: values by key, one set per enclosing
+/// reading (all of them stay live), and the ledger labels of the reading at the cursor.
 #[derive(Debug, Clone, Default)]
 struct Outer {
-    given: Given,
+    given: Vec<Given>,
     labels: Vec<Label>,
 }
 
@@ -621,10 +622,7 @@ impl Router<'_> {
                             let inline = inline
                                 && matches!(&grammar.hole(*hole).lexeme,
                                     Lexeme::Seq(rule) if grammar.rule(*rule).name.is_empty());
-                            let outer = Outer {
-                                given: given.first().cloned().unwrap_or_default(),
-                                labels,
-                            };
+                            let outer = Outer { given, labels };
                             self.answer_parse(
                                 cx, slot, nested, 0, at, &outer, &inner, inline, sections,
                             );
@@ -644,27 +642,37 @@ impl Router<'_> {
         }
     }
 
-    /// The values each reading a candidate is part of gives, by key, with what encloses it.
+    /// The values each reading a candidate is part of gives, by key, with what each reading
+    /// that encloses it gives: one set per pair of an inner and an outer reading.
     fn readings_given<'t>(
         &self,
         grammar: &SeqGrammar,
         cand: &Candidate,
         read: &dyn Fn(&Binding) -> Option<&'t str>,
-        outer: &[(String, String)],
+        outer: &[Given],
         declared: Option<Given>,
     ) -> Vec<Given> {
-        let mut out: Vec<Given> = (cand.readings.iter())
-            .map(|r| {
-                let mut given = pairs(grammar, &r.bindings, read);
+        let inner: Vec<Given> = match cand.readings.is_empty() {
+            true => vec![Given::new()],
+            false => (cand.readings.iter())
+                .map(|r| pairs(grammar, &r.bindings, read))
+                .collect(),
+        };
+        let alone = [Given::new()];
+        let outer = match outer.is_empty() {
+            true => &alone[..],
+            false => outer,
+        };
+        let mut out = Vec::with_capacity(inner.len() * outer.len());
+        for inner in &inner {
+            for outer in outer {
+                let mut given = inner.clone();
                 given.extend_from_slice(outer);
                 given.extend(declared.iter().flatten().cloned());
-                given
-            })
-            .collect();
-        if out.is_empty() {
-            let mut given = outer.to_vec();
-            given.extend(declared.into_iter().flatten());
-            out.push(given);
+                if !out.contains(&given) {
+                    out.push(given);
+                }
+            }
         }
         out
     }

@@ -8,7 +8,10 @@ use crate::{
     grammar::{Alphabet, Grammar, Pool},
     scan::{Kind, Scan, is_leader, spelling_of, starts_option},
     script::{Quoting, encode_for_quoting, split_simple_command},
-    spec::{Domain, Lookup, Mount, Provider, RouteKey, RuleKind, SlotKind, Spec},
+    spec::{
+        Domain, Lookup, Mount, Provider, RouteKey, RuleKind, SlotKind, Spec, TableDomain,
+        TableSource,
+    },
     table::Table,
     values::{Call, slot_given, superseded_switches, switch_given},
 };
@@ -249,6 +252,12 @@ pub trait Catalog {
     /// The words an unknown subcommand `word` stands for, by the expanding provider `provider`
     /// (`@expand git-aliases`: `co` → `checkout`).
     fn expand(&self, _provider: &str, _word: &str) -> Option<Vec<String>> {
+        None
+    }
+    /// The rows the provider `name` gave already when asked with no parameters, if they are
+    /// still fresh, without running it: what a value written elsewhere on the line is checked
+    /// against.
+    fn kept_table(&self, _name: &str) -> Option<Arc<Table>> {
         None
     }
 }
@@ -931,7 +940,7 @@ impl<'a> Router<'a> {
         for reading in &readings {
             let (spec, opened) = open_sections(reading, &keyed, &words, &spreads, scan_from, hole);
             let scan = Scan::of(&spec, &words, &spreads, scan_from, hole);
-            let alive = ruled_out(&spec, &words, &scan, hole).is_none();
+            let alive = ruled_out(&spec, &words, &scan, hole, self.catalog).is_none();
             let mut own = Vec::new();
             self.answer_site(
                 &spec,
@@ -2638,6 +2647,7 @@ fn ruled_out(
     words: &[Option<&str>],
     scan: &Scan,
     hole: usize,
+    catalog: &dyn Catalog,
 ) -> Option<&'static str> {
     for ev in scan.events.iter().filter(|ev| ev.atom != hole) {
         let (slot, text) = match ev.kind {
@@ -2663,6 +2673,11 @@ fn ruled_out(
         {
             return Some("unreadable-value");
         }
+        if let (Some(Domain::Table(table)), Some(text)) = (spec.domain(slot), text)
+            && !fits_table(table, text, catalog)
+        {
+            return Some("unknown-value");
+        }
     }
     let written: Vec<usize> = (scan.events.iter())
         .filter(|ev| ev.atom != hole)
@@ -2672,6 +2687,29 @@ fn ruled_out(
         })
         .collect();
     (!spec.standing(&written).broken.is_empty()).then_some("broken-rule")
+}
+
+/// Whether `text`, written for a slot that offers a column of `table`, can be one of its values:
+/// checked only against a `const` table or rows the provider gave already
+/// ([`Catalog::kept_table`]), and without a column (a custom completer's list), never.
+fn fits_table(table: &TableDomain, text: &str, catalog: &dyn Catalog) -> bool {
+    let Some(column) = &table.column else {
+        return true;
+    };
+    let rows = match &table.source {
+        TableSource::Const(rows) => Arc::clone(rows),
+        TableSource::Provider(name) if table.params.is_empty() => match catalog.kept_table(name) {
+            Some(rows) => rows,
+            None => return true,
+        },
+        TableSource::Provider(_) => return true,
+    };
+    if rows.column(column).is_none() {
+        return true;
+    }
+    (rows.rows().iter())
+        .filter(|row| (table.fixed.iter()).all(|(k, v)| rows.cell(row, k) == Some(v.as_str())))
+        .any(|row| rows.cell(row, column) == Some(text))
 }
 
 /// Offer the values sections key a flag by where that flag's value is at the cursor (`-m ⌶`

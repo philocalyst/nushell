@@ -695,10 +695,10 @@ fn text_reads_to_the_last_dot_only() {
 #[test]
 fn cardinality_counts_every_flag_of_a_branch() {
     let shelf = Shelf::of(
-        r#"
+        "
         extern t [((--a --b) | --c)?, --d]
         extern jq [(--from-file(-f): path | filter: string@[.name .version]), file?: path]
-        "#,
+        ",
     );
     let after_a = shelf.offered("t --a --⌶");
     assert!(after_a.contains(&"--b".to_owned()) && !after_a.contains(&"--c".to_owned()));
@@ -715,4 +715,35 @@ fn cardinality_counts_every_flag_of_a_branch() {
             .offered("jq -f prog.jq ⌶")
             .contains(&".name".to_owned())
     );
+}
+
+/// A value written elsewhere on the line that its `const` table lacks rules its reading out.
+#[test]
+fn written_values_outside_their_table_rule_a_reading_out() {
+    let shelf = Shelf::of(
+        "
+        const kinds = [[name]; [pod] [svc]]
+        extern k [kind: string@$kinds.name, name: string@[a b]]
+        extern k [file: path, mode: string@[r w]]
+        ",
+    );
+    assert_eq!(shelf.offered("k pod ⌶"), ["a", "b", "r", "w"]);
+    assert_eq!(shelf.offered("k nope ⌶"), ["r", "w"]);
+}
+
+/// A nested sequence at the cursor joins with every reading of the word around it.
+#[test]
+fn nested_holes_join_with_every_enclosing_reading() {
+    let shelf = Shelf::of(
+        r#"
+        def tbl [] { [] }
+        extern tool [arg: [(x: string@tbl.x | y: string@tbl.y) ":" v: [k: string@tbl.k]]]
+        "#,
+    )
+    .table(
+        "tbl",
+        &["x", "y", "k"],
+        &[&["p", "", "k1"], &["", "p", "k2"], &["q", "", "k3"]],
+    );
+    assert_eq!(shelf.offered("tool p:⌶"), ["k1", "k2"]);
 }

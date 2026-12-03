@@ -564,6 +564,22 @@ impl Catalog for NuCatalog<'_> {
         expansion_of(Value::clone(&value), word)
     }
 
+    /// The rows kept fresh for `name` asked with no parameters in the working directory, as
+    /// [`Self::provide_table`] keeps them.
+    fn kept_table(&self, name: &str) -> Option<Arc<Table>> {
+        let decl_id = self.provider(name)?;
+        let key = SourceKey {
+            source: tables::source_name(self.working_set, decl_id, name),
+            params: Vec::new(),
+            cwd: self.cwd_for(&Asked::default()),
+            env: *(self.env).get_or_init(|| tables::env_signature(self.engine_state, self.stack)),
+        };
+        match self.engine_state.completion.tables.kept(&key) {
+            nu_completion::Kept::Fresh(Ok(value)) => table_of_answer(&value).map(Arc::new),
+            _ => None,
+        }
+    }
+
     /// A provider handed the token, by declaring `token`, narrows its answer itself.
     fn narrows(&self, command: &str) -> bool {
         self.working_set
