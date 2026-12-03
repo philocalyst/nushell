@@ -7,7 +7,7 @@
 //! (`tar xvf`).
 
 use crate::{
-    earley::{Granularity, Input},
+    earley::{Cursor, Granularity, Input},
     spec::{Arity, Domain, SlotKind, Spec, Values},
 };
 use std::{collections::VecDeque, ops::Range};
@@ -354,8 +354,23 @@ fn fits_type(spec: &Spec, slot: usize, word: &str) -> bool {
 /// An `extern`'s option spelled with holes glued on (`-I<dir>`, `-std=<std>`): the one whose
 /// leading literal is the longest prefix of `s`.
 fn spelled_glued(spec: &Spec, s: &str) -> Option<Spelled> {
+    let grammar = spec.sequences();
+    // A spelling whose rule cannot read the word, even as typed so far, does not claim it:
+    // `--adj` is no `-<n>`, while `-std=c` may become `-std=c11`.
+    let fits = |typed: &str, candidate: &str| candidate.starts_with(typed);
+    let reads = |rule| {
+        let cursor = Cursor {
+            at: s.len(),
+            offset: 0,
+            fits: &fits,
+        };
+        (grammar.parse(rule, Input::Chars(s), Some(cursor)))
+            .is_ok_and(|p| p.complete || p.viable || !p.candidates.is_empty())
+    };
     let (slot, lead) = (spec.slots().iter().enumerate())
-        .filter_map(|(i, slot)| Some((i, spec.sequences().leading_literal(slot.glued?)?)))
+        .filter_map(|(i, slot)| Some((i, slot.glued?)))
+        .filter(|(_, rule)| reads(*rule))
+        .filter_map(|(i, rule)| Some((i, grammar.leading_literal(rule)?)))
         .filter(|(_, lead)| s.starts_with(lead))
         .max_by_key(|(_, lead)| lead.len())?;
     // What follows the spelling, even nothing yet, is the glued part (`-c:` awaits a stream).

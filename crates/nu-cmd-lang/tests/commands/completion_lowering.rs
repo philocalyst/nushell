@@ -897,3 +897,16 @@ fn list_items_join_within_their_own_instance() {
     assert_eq!(shelf.offered("ssh -J bob@staging,alice@⌶"), ["dev", "prod"]);
     assert_eq!(shelf.offered("ssh -J alice@prod,bob@⌶"), ["staging"]);
 }
+
+/// A glued spelling claims only a word its rule reads: `-10` is nice's adjustment, `--adj` the
+/// start of `--adjustment`.
+#[test]
+fn a_glued_spelling_claims_only_what_it_reads() {
+    let shelf = Shelf::of(
+        "
+        extern nice [--adjustment(-n): int, -<adjustment>: int, ...command: string@command]
+        ",
+    );
+    assert_eq!(shelf.offered("nice --adj⌶"), ["--adjustment"]);
+    assert_eq!(command_starts(&shelf, "nice -10 gi⌶"), Some(2));
+}
