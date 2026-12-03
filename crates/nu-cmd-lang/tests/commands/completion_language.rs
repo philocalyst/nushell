@@ -1057,3 +1057,27 @@ fn types_declared_below_are_sequences_already() {
     };
     assert_eq!(alias_name(&engine_state, inner), "ssh-target");
 }
+
+/// A bare `@provider` in an extern written in the completion language, and a provider inside a
+/// type the extern names, must have every parameter bound; a classic extern's `@completer` is
+/// handed the line instead.
+#[test]
+fn bare_providers_and_providers_in_types_are_bound() {
+    let unbound =
+        |source: &str| has_error(&errors(source), "nu::parser::unbound_provider_parameter");
+    let providers = "
+        def comp [context: string] { [] }
+        def panes [--socket: string] { [] }
+        type target = [session: string@panes.session]
+    ";
+    assert!(unbound(&format!(
+        "{providers} extern tool [--mode: string@comp, -v*]"
+    )));
+    assert!(!unbound(&format!(
+        "{providers} extern plain [--mode: string@comp]"
+    )));
+    assert!(unbound(&format!("{providers} extern tmux [-t: target]")));
+    assert!(!unbound(&format!(
+        "{providers} extern tmux [--socket(-L): string, -t: target]"
+    )));
+}

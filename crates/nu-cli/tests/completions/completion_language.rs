@@ -141,7 +141,7 @@ const TMUX: &str = r##"
                    | ["#{" tmux-expr "}"]
                    | ["?" tmux-expr "," tmux-format "," tmux-format]
                    | [("==" | "!=") ":" tmux-expr "," tmux-expr]
-    def tmux-panes [--socket(-L): string] {
+    def tmux-panes [-L: string] {
       [[session window pane description]; [work 1 0 editor] [work 2 0 shell] [play 1 0 game]]
     }
     type tmux-target = [session: string@tmux-panes.session (":" window: string@tmux-panes.window ("." pane: string@tmux-panes.pane)?)?]

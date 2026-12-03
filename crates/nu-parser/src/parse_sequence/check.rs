@@ -5,9 +5,10 @@ use super::{
     source::{source_name, table_columns},
 };
 use nu_protocol::{
-    CompareTypes, Completion, Delegation, Element, ElementKind, ExternMeta, Flag, FlagSpec,
+    CompareTypes, Completion, DeclId, Delegation, Element, ElementKind, ExternMeta, Flag, FlagSpec,
     FlagValue, Hole, ParseError, RoutePart, Sequence, SequenceBuiltin, Signature, Span, Spanned,
-    SpellingPart, TableRef, TableSource, Type, TypeExpr, TypeKind, engine::StateWorkingSet,
+    SpellingPart, TableRef, TableSource, Type, TypeAliasId, TypeExpr, TypeKind,
+    engine::StateWorkingSet,
 };
 
 /// The names and type of the holes, flags and sources of one declaration (an `extern` body or a
@@ -17,6 +18,10 @@ struct Declaration<'e> {
     holes: Vec<&'e Hole>,
     flags: Vec<&'e FlagSpec>,
     sources: Vec<(&'e TableSource, Span)>,
+    /// Bare `@name` sources: providers without a column.
+    providers: Vec<(DeclId, Span)>,
+    /// The `type`s the declaration's holes name.
+    aliases: Vec<TypeAliasId>,
     back_refs: Vec<&'e Spanned<String>>,
     remotes: Vec<&'e Spanned<String>>,
     sequences: Vec<&'e [Element]>,
@@ -77,7 +82,13 @@ impl<'e> Declaration<'e> {
             Some(Completion::Delegation(Delegation::Remote {
                 destination: Some(destination),
             })) => self.remotes.push(destination),
+            Some(Completion::Command(decl_id)) => self
+                .providers
+                .push((*decl_id, ty.completion_span.unwrap_or(ty.span))),
             _ => {}
+        }
+        if let TypeKind::Alias(id) = &ty.kind {
+            self.aliases.push(*id);
         }
         match &ty.kind {
             TypeKind::List(inner) => self.add_type(inner),
@@ -267,10 +278,54 @@ pub(crate) fn check_declaration(
                 bound.push(key.to_string());
             }
         }
-        for (source, span) in &declaration.sources {
-            let TableRef::Provider(decl_id) = source.table else {
+        // The providers of the declaration, of the types it reaches (whose holes bind them
+        // too), and its bare `@name`s when it is written in the completion language (else they
+        // are custom completers, handed the line).
+        let mut providers: Vec<(DeclId, Span)> = (declaration.sources.iter())
+            .filter_map(|(source, span)| match source.table {
+                TableRef::Provider(decl_id) => Some((decl_id, *span)),
+                _ => None,
+            })
+            .collect();
+        let in_language = route.iter().any(|part| !matches!(part, RoutePart::Word(_)))
+            || (elements.iter())
+                .any(|element| crate::extern_spec::element_uses_language(working_set, element));
+        if in_language {
+            providers.extend(declaration.providers.iter().copied());
+        }
+        let mut reached: Vec<TypeAliasId> = declaration.aliases.clone();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = reached.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(sequence) = working_set.get_type_alias(id).sequence.clone() else {
                 continue;
             };
+            for branch in &sequence.branches {
+                let inner = Declaration::of(&branch.elements);
+                bound.extend(inner.flags.iter().map(|flag| flag.name().to_string()));
+                bound.extend(
+                    (inner.holes.iter())
+                        .filter_map(|hole| hole.join_key())
+                        .map(str::to_string),
+                );
+                providers.extend((inner.sources.iter()).filter_map(
+                    |(source, _)| match source.table {
+                        TableRef::Provider(decl_id) => Some((decl_id, sequence.span)),
+                        _ => None,
+                    },
+                ));
+                providers.extend(
+                    inner
+                        .providers
+                        .iter()
+                        .map(|(decl_id, _)| (*decl_id, sequence.span)),
+                );
+                reached.extend(inner.aliases.iter().copied());
+            }
+        }
+        for (decl_id, span) in providers {
             let decl = working_set.get_decl(decl_id);
             let signature = decl.signature();
             let parameters = signature
@@ -293,7 +348,7 @@ pub(crate) fn check_declaration(
                     errors.push(ParseError::UnboundProviderParameter {
                         provider: decl.name().to_string(),
                         param,
-                        span: *span,
+                        span,
                     });
                 }
             }
