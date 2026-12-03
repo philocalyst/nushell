@@ -615,7 +615,26 @@ impl Router<'_> {
         // follow it (`}`) is not offered at the cursor.
         let extending = (parse.candidates.iter())
             .any(|c| matches!(c.expect, Expect::Hole(_)) && !typed_at(c).is_empty());
+        // A word whose characters a rule has read past its start (`A=` of an assignment) is
+        // that rule's, not a command's first word.
+        let structured = (parse.candidates.iter()).any(|c| {
+            (c.nested.as_deref()).is_some_and(|nested| {
+                let readings = (nested.candidates.iter())
+                    .flat_map(|inner| &inner.readings)
+                    .chain(&nested.readings);
+                (readings.flat_map(|reading| &reading.bindings))
+                    .any(|b| (1..at).contains(&b.range.end))
+            })
+        });
+        let commands =
+            |hole: HoleId| matches!(grammar.hole(hole).domain, Some(Domain::Command { .. }));
         for cand in &parse.candidates {
+            if structured
+                && let Expect::Hole(hole) = cand.expect
+                && commands(hole)
+            {
+                continue;
+            }
             let range = base + cand.replace.start..base + cand.replace.end;
             let typed = typed_at(cand);
             match &cand.expect {

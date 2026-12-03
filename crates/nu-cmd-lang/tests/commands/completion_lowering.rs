@@ -528,7 +528,7 @@ fn find_expressions() {
     assert!(
         why.iter().any(|l| l.contains("defer=command-line")),
         "{why:?}"
-    );    // Its arguments are that command line's too, from the command on.
+    ); // Its arguments are that command line's too, from the command on.
     assert_eq!(command_starts(&shelf, "find . -exec rm -r⌶"), Some(3));
 }
 
@@ -792,6 +792,7 @@ fn assignments_before_a_command_read_each_word() {
         ]
         ",
     );
+
     assert_eq!(command_starts(&shelf, "env HOME=1 PATH=2 git ch⌶"), Some(3));
     assert_eq!(command_starts(&shelf, "env HOME=1 git ⌶"), Some(2));
     assert_eq!(command_starts(&shelf, "env -u A git -⌶"), Some(3));
@@ -800,4 +801,7 @@ fn assignments_before_a_command_read_each_word() {
     // A word that is no assignment is the command.
     assert_eq!(command_starts(&shelf, "env HOME=1 B ⌶"), Some(2));
     assert_eq!(command_starts(&shelf, "env OTHER=1 ⌶"), Some(1));
+    // A word typed as an assignment is no command.
+    assert_eq!(command_starts(&shelf, "env HOME=⌶"), None);
+    assert_eq!(command_starts(&shelf, "env HOME=1⌶"), None);
 }

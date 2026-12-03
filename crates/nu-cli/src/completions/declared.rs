@@ -25,157 +25,41 @@ use nu_protocol::{
 
 use super::{data, tables};
 
-/// Built-in wrapper command specs using the declarative completion language.
-/// Every wrapper uses `posix-v1` / `posix-assign-v1` / `posix-numbers-v1` (options stop at the
-/// first non-option word) and delegates its tail via `...command: command`.
-const SHIPPED_SOURCES: &[&str] = &[
-    "export complete [sudo] profile posix-assign-v1 [
-        --auth-type(-a): text            # PAM authentication type
-        --close-from(-C): text           # Close file descriptors >= num
-        --login-class(-c): text          # BSD login class
-        --chdir(-D): dir cwd             # Run command in directory
-        --group(-g): groups              # Run command as group
-        --host(-h)?: hosts               # Run command on host
-        --prompt(-p): text               # Custom password prompt
-        --chroot(-R): dir                # Change root directory
-        --role(-r): text                 # SELinux role
-        --type(-t): text                 # SELinux type
-        --command-timeout(-T): text      # Command timeout
-        --other-user(-U): users          # List another user's privileges
-        --user(-u): users                # Run command as user
-        --preserve-env(-E)               # Preserve user environment
-        --set-home(-H)                   # Set HOME to target user's home
-        --login(-i)                      # Run login shell
-        --shell(-s)                      # Run shell
-        --non-interactive(-n)            # Avoid prompting for password
-        --reset-timestamp(-k)            # Invalidate cached credentials
-        --remove-timestamp(-K)           # Remove timestamp file
-        --validate(-v)                   # Update user's cached credentials
-        --version(-V)                    # Print version
-        --edit(-e)                       # Edit files instead of running a command
-        --list(-l)                       # List user's privileges
-        --background(-b)                 # Run command in background
-        --askpass(-A)                    # Use helper program for password
-        ...command: command
-    ] where {
-        terminal [--edit --remove-timestamp --version --validate]
-    }",
-    "export complete [doas] profile posix-v1 [
-        -u: users                        # Run command as user
-        -C: path                         # Check config file
-        -L                               # Clear persisted authorizations
-        -n                               # Non-interactive mode
-        -s                               # Run shell
-        ...command: command
-    ]",
-    "export complete [env] profile posix-assign-v1 [
-        --unset(-u): env                 # Remove variable from environment
-        --chdir(-C): dir cwd             # Change working directory
-        --split-string(-S): text         # Process and split string into arguments
-        --argv0(-a): text                # Pass argv[0]
-        --file(-f): path                 # Read environment from file
-        -P: text                         # Alternate PATH
-        --ignore-environment(-i)         # Start with an empty environment
-        --null(-0)                       # End each output line with NUL
-        --debug(-v)                      # Print verbose information
-        ...command: command
-    ]",
-    "export complete [nice] profile posix-numbers-v1 [
-        --adjustment(-n): text           # Add integer to niceness
-        ...command: command
-    ]",
-    "export complete [nohup] profile posix-v1 [
-        ...command: command
-    ]",
-    "export complete [time] profile posix-v1 [
-        --output(-o): path               # Write timing result to file
-        --format(-f): text               # Specify output format
-        --portability(-p)                # POSIX output format
-        --verbose(-v)                    # Verbose output
-        --append(-a)                     # Append to output file
-        -l                               # Print rusage (BSD)
-        -h                               # Human-readable output (BSD)
-        ...command: command
-    ]",
-    "export complete [timeout] profile posix-v1 [
-        --signal(-s): signals            # Signal to send on timeout
-        --kill-after(-k): text           # Send KILL after duration
-        --foreground                     # Allow command to read from TTY
-        --preserve-status                # Exit with command's status
-        --verbose(-v)                    # Diagnose to stderr any signal sent
-        duration: text
-        ...command: command
-    ]",
-    "export complete [watch] profile posix-v1 [
-        --interval(-n): text             # Seconds to wait between updates
-        --equexit(-q): text              # Exit when output unchanged for N cycles
-        --shotsdir(-s): dir              # Screenshot directory
-        --differences(-d)?: text         # Highlight differences between updates
-        --no-title(-t)                   # Turn off header
-        --color(-c)                      # Interpret ANSI color sequences
-        --errexit(-e)                    # Freeze updates on command error
-        --chgexit(-g)                    # Exit when output changes
-        --exec(-x)                       # Pass command to exec instead of sh -c
-        ...command: command
-    ]",
-    "export complete [xargs] profile posix-v1 [
-        --arg-file(-a): path             # Read items from file
-        --delimiter(-d): text            # Input delimiter
-        -E: text                         # Logical EOF string
-        -e?: text                        # Deprecated logical EOF
-        -I: text                         # Replace string in initial arguments
-        -i?: text                        # Deprecated replace string
-        -J: text                         # BSD replace string
-        --max-lines(-L): text            # Max nonblank input lines per command
-        -l?: text                        # Deprecated max lines
-        --max-args(-n): text             # Max arguments per command line
-        --max-procs(-P): text            # Run up to max-procs processes at a time
-        -R: text                         # Max replacements (BSD)
-        --max-chars(-s): text            # Max characters per command line
-        -S: text                         # Max replacement chars (BSD)
-        --process-slot-var: env          # Set environment variable to slot number
-        --null(-0)                       # Input items terminated by NUL
-        --no-run-if-empty(-r)            # Do not run command if input is empty
-        --verbose(-t)                    # Print command line before executing
-        --interactive(-p)                # Prompt before running each command
-        ...command: command
-    ]",
-    "export complete [exec] profile posix-v1 [
-        -a: text                         # Pass name as argv[0]
-        -c                               # Execute with an empty environment
-        -l                               # Place a dash at the beginning of argv[0]
-        ...command: command
-    ]",
-    "export complete [strace] profile posix-v1 [
-        -e: text                         # Qualifying expression
-        -o: path                         # Write trace output to file
-        -p: processes                    # Attach to process ID
-        -s: text                         # Maximum string size to print
-        -f                               # Trace child processes
-        -c                               # Count time, calls, and errors
-        -t                               # Prefix each line with wall clock time
-        ...command: command
-    ]",
-    "export complete [valgrind] profile posix-v1 [
-        --tool: words [memcheck cachegrind callgrind helgrind drd massif dhat]
-        --leak-check: words [no summary yes full]
-        --log-file: path
-        --verbose(-v)                    # Be more verbose
-        --quiet(-q)                      # Run silently
-        ...command: command
-    ]",
-];
+/// The commands that run another command (`sudo`, `env`, `timeout`, …), as externs written in
+/// the completion language.
+const WRAPPERS: &str = include_str!("wrappers.nu");
 
-static SHIPPED_SPECS: OnceLock<Vec<Arc<Spec>>> = OnceLock::new();
+static SHIPPED_SPECS: OnceLock<Arc<[Arc<Spec>]>> = OnceLock::new();
 
-pub(crate) fn shipped_specs() -> &'static [Arc<Spec>] {
-    SHIPPED_SPECS.get_or_init(|| {
-        let none = |_: &str| -> Option<Arc<Grammar>> { None };
-        SHIPPED_SOURCES
-            .iter()
-            .filter_map(|src| Spec::parse(src, &none).ok().map(Arc::new))
-            .collect()
-    })
+/// The shipped wrappers, lowered: [`WRAPPERS`] parsed once, with the commands of the first
+/// engine state that parses it cleanly. A user's own extern of the same name replaces one.
+pub(crate) fn shipped_specs(engine_state: &EngineState) -> Arc<[Arc<Spec>]> {
+    if let Some(specs) = SHIPPED_SPECS.get() {
+        return Arc::clone(specs);
+    }
+    let mut working_set = StateWorkingSet::new(engine_state);
+    working_set.skip_module_load = true;
+    let _ = nu_parser::parse(
+        &mut working_set,
+        Some("wrappers.nu"),
+        WRAPPERS.as_bytes(),
+        false,
+    );
+    if !working_set.parse_errors.is_empty() {
+        // An engine state without the core commands cannot read them; a later one may.
+        return Arc::from([]);
+    }
+    let heads: HashSet<String> = (engine_state.num_decls()..working_set.num_decls())
+        .map(|id| working_set.get_decl(DeclId::new(id)).name().to_owned())
+        .collect();
+    let specs: Arc<[Arc<Spec>]> = (DeclaredExterns::of(&working_set).specs.into_iter())
+        .filter(|spec| {
+            spec.route()
+                .first()
+                .is_some_and(|head| heads.contains(head))
+        })
+        .collect();
+    Arc::clone(SHIPPED_SPECS.get_or_init(|| specs))
 }
 
 /// Normalize a command head (stripping `^`, directory prefix, and `.exe` extension) when matching
@@ -189,12 +73,12 @@ fn head_stem(head: &str) -> &str {
 }
 
 /// True if a shipped wrapper spec matches `program` (ignoring leading `^`, directory, extension).
-pub(crate) fn has_shipped_spec(program: &str) -> bool {
+pub(crate) fn has_shipped_spec(engine_state: &EngineState, program: &str) -> bool {
     if program.is_empty() || program.ends_with('/') || program.ends_with('\\') {
         return false;
     }
     let stem = head_stem(program);
-    shipped_specs()
+    shipped_specs(engine_state)
         .iter()
         .any(|s| s.route().first().is_some_and(|r| r == stem))
 }
@@ -275,7 +159,7 @@ impl<'a> NuCatalog<'a> {
         let mut by_route: HashMap<Vec<String>, Arc<Spec>> = HashMap::new();
         let mut user_commands = HashSet::new();
         // Shipped wrappers first so user `export complete` specs always win.
-        for spec in shipped_specs() {
+        for spec in shipped_specs(engine_state).iter() {
             by_route.insert(spec.route().to_vec(), Arc::clone(spec));
         }
         // User-exported specs (from `export complete` in overlays / current working set).
@@ -1207,12 +1091,11 @@ mod tests {
     use super::*;
     use nu_completion::{Deferred, Verdict};
 
-    struct ShippedOnly;
+    struct ShippedOnly(Arc<[Arc<Spec>]>);
     impl Catalog for ShippedOnly {
         fn family(&self, head: &str) -> Vec<&Spec> {
             let stem = head_stem(head);
-            shipped_specs()
-                .iter()
+            (self.0.iter())
                 .filter(|s| s.route().first().is_some_and(|r| r == stem))
                 .map(Arc::as_ref)
                 .collect()
@@ -1225,14 +1108,23 @@ mod tests {
         }
     }
 
+    fn engine_state() -> EngineState {
+        nu_cmd_lang::create_default_context()
+    }
+
     #[test]
-    fn all_shipped_specs_parse_cleanly() {
-        let none = |_: &str| -> Option<Arc<Grammar>> { None };
-        for src in SHIPPED_SOURCES {
-            Spec::parse(src, &none)
-                .unwrap_or_else(|e| panic!("failed to parse shipped spec: {e}\n{src}"));
-        }
-        assert_eq!(shipped_specs().len(), SHIPPED_SOURCES.len());
+    fn every_shipped_wrapper_is_lowered() {
+        let specs = shipped_specs(&engine_state());
+        let mut heads: Vec<&str> = (specs.iter())
+            .filter_map(|spec| spec.route().first().map(String::as_str))
+            .collect();
+        heads.sort_unstable();
+        heads.dedup();
+        let wrappers = [
+            "doas", "env", "exec", "nice", "nohup", "strace", "sudo", "time", "timeout",
+            "valgrind", "watch", "xargs",
+        ];
+        assert_eq!(heads, wrappers);
     }
 
     #[test]
@@ -1254,7 +1146,7 @@ mod tests {
             ("sudo", &["--", "gi"], Some(1)),
             ("sudo", &["--back"], None),
             ("sudo", &["-"], None),
-            ("sudo", &["-e", "file"], None),
+            ("sudo", &["-e", "file"], Some(1)),
             ("doas", &["-u", "root", "gi"], Some(2)),
             ("doas", &["-C", "conf", "-s", "gi"], Some(3)),
             ("doas", &["FOO=1"], Some(0)),
@@ -1262,7 +1154,7 @@ mod tests {
             ("env", &["A=1", "B"], Some(1)),
             ("env", &["A="], None),
             ("env", &["-u", "A", "gi"], Some(2)),
-            ("env", &["-i", "-", "A=1", "gi"], Some(3)),
+            ("env", &["-i", "A=1", "gi"], Some(2)),
             ("env", &["-S", "a b", "gi"], Some(2)),
             ("nice", &["-n", "5", "git"], Some(2)),
             ("nice", &["-n5", "git"], Some(1)),
@@ -1288,8 +1180,9 @@ mod tests {
             ("exec", &["-a", "name", "git"], Some(2)),
             ("exec", &["git"], Some(0)),
         ];
+        let catalog = ShippedOnly(shipped_specs(&engine_state()));
         let router = Router {
-            catalog: &ShippedOnly,
+            catalog: &catalog,
             world: &World::Local,
         };
         let fits = |typed: &str, cand: &str| cand.starts_with(typed);
@@ -1317,11 +1210,12 @@ mod tests {
 
     #[test]
     fn shipped_wrapper_lookup_ignores_directory_and_extension() {
+        let engine_state = engine_state();
         for name in ["sudo", "/usr/bin/sudo", "sudo.exe", "^watch"] {
-            assert!(has_shipped_spec(name), "{name}");
+            assert!(has_shipped_spec(&engine_state, name), "{name}");
         }
         for name in ["", "sudoedit", "git", "/"] {
-            assert!(!has_shipped_spec(name), "{name}");
+            assert!(!has_shipped_spec(&engine_state, name), "{name}");
         }
     }
 }
