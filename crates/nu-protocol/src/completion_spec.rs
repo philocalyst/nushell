@@ -200,7 +200,8 @@ impl SequenceBuiltin {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlagSpec {
     /// The spelling, with the man-page holes of a glued value: `-I<dir>` is the text `-I` and
-    /// the hole `dir`. It starts with `-`, `+` or `/`.
+    /// the hole `dir`. It starts with `-`, `+` or `/`. The parts' spans don't overlap each
+    /// other or the markers: `--[no-]track(-t)` is the texts `--` and `track`.
     pub spelling: Vec<SpellingPart>,
     /// The span of the whole spelling, including any markers.
     pub span: Span,
@@ -227,12 +228,16 @@ impl FlagSpec {
             .collect()
     }
 
-    /// The spelling's text before its first hole: `-I` for `-I<dir>`, all of `--track`.
-    pub fn leading_text(&self) -> &str {
-        match self.spelling.first() {
-            Some(SpellingPart::Text(text)) => &text.item,
-            _ => "",
-        }
+    /// The spelling's text before its first hole: `-I` for `-I<dir>`, all of `--track`
+    /// (written in parts around its markers, `--[no-]track`).
+    pub fn leading_text(&self) -> String {
+        self.spelling
+            .iter()
+            .map_while(|part| match part {
+                SpellingPart::Text(text) => Some(text.item.as_str()),
+                SpellingPart::Hole(_) => None,
+            })
+            .collect()
     }
 
     /// Whether a value is glued into the spelling (`-I<dir>`, `-std=<std>`).
@@ -244,10 +249,11 @@ impl FlagSpec {
 
     /// The name the flag binds provider parameters by: the leading text without its leader
     /// and a trailing `=` or `:` (`track`, `exec`, `I`, `std`).
-    pub fn name(&self) -> &str {
+    pub fn name(&self) -> String {
         self.leading_text()
             .trim_start_matches(['-', '+', '/'])
             .trim_end_matches(['=', ':'])
+            .to_string()
     }
 
     /// Every spelling that names this flag, without glued holes: `--track`, `--no-track` and

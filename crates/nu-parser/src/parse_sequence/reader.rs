@@ -654,9 +654,11 @@ impl<'a, 'b> Reader<'a, 'b> {
                         self.invalid("Unclosed `[` in a flag spelling", "", at, end, "");
                         return None;
                     };
+                    let after_leader = text == b"--" && flag.spelling.is_empty();
+                    flush(self, &mut flag, &mut text, text_start, at);
                     let marker = &self.src[at + 1..close];
                     let span = self.span(at, close + 1);
-                    if marker == b"no-" && text == b"--" && flag.spelling.is_empty() {
+                    if marker == b"no-" && after_leader {
                         flag.negatable = Some(span);
                     } else if marker == b"=" {
                         flag.optional_attached = Some(span);
@@ -698,6 +700,7 @@ impl<'a, 'b> Reader<'a, 'b> {
                         self.invalid("Unclosed `(` in a flag spelling", "", at, end, "");
                         return None;
                     };
+                    flush(self, &mut flag, &mut text, text_start, at);
                     let inner = &self.src[at + 1..close];
                     match inner {
                         [b'-', letter] if letter.is_ascii_graphic() => {
@@ -717,6 +720,7 @@ impl<'a, 'b> Reader<'a, 'b> {
                     at = close + 1;
                 }
                 b'*' => {
+                    flush(self, &mut flag, &mut text, text_start, at);
                     flag.repeatable = Some(self.span(at, at + 1));
                     at += 1;
                 }

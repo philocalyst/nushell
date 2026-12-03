@@ -794,3 +794,46 @@ fn an_ordinary_type_alias_keeps_its_order() {
         "nu::parser::type_alias_used_before_definition"
     ));
 }
+
+/// The spans of a flag's parts and markers never overlap, so each can be highlighted.
+#[test]
+fn spelling_parts_and_markers_are_disjoint() {
+    let engine_state =
+        parse_ok("extern tool [--[no-]track(-t), --color[=]: string, -I*: directory]");
+    let tool = signature(&engine_state, "tool");
+    let mut texts = vec![];
+    for element in &meta(&tool).body {
+        let flag = flag(element);
+        let mut spans: Vec<Span> = flag
+            .spelling
+            .iter()
+            .map(|part| match part {
+                SpellingPart::Text(part) => part.span,
+                SpellingPart::Hole(hole) => hole.span,
+            })
+            .collect();
+        spans.extend(flag.negatable);
+        spans.extend(flag.optional_attached);
+        spans.extend(flag.repeatable);
+        spans.extend(flag.short.as_ref().map(|short| short.span));
+        spans.sort_by_key(|span| span.start);
+        for pair in spans.windows(2) {
+            assert!(
+                pair[0].end <= pair[1].start,
+                "{} overlaps: {spans:?}",
+                flag.text()
+            );
+        }
+        texts.push(
+            flag.spelling
+                .iter()
+                .map(|part| match part {
+                    SpellingPart::Text(part) => text(&engine_state, part.span),
+                    SpellingPart::Hole(hole) => text(&engine_state, hole.span),
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(texts, [vec!["--", "track"], vec!["--color"], vec!["-I"]]);
+    assert_eq!(flag(&meta(&tool).body[0]).leading_text(), "--track");
+}
