@@ -7,7 +7,8 @@
 
 use crate::{
     earley::{
-        Binding, Candidate, Cursor, Expect, Granularity, HoleId, Lexeme, Parse, SeqGrammar, SeqId,
+        Binding, Candidate, Cursor, Expect, Granularity, HoleId, Lexeme, Parse, Reading,
+        SeqGrammar, SeqId,
     },
     grammar::Input,
     router::{
@@ -103,6 +104,31 @@ pub(crate) fn superseded_switches(spec: &Spec, scan: &Scan) -> BTreeSet<usize> {
 struct Outer {
     given: Vec<Given>,
     labels: Vec<Label>,
+    /// Reading the words of the call, the call's word the parse's first word is.
+    first_word: Option<usize>,
+}
+
+/// Where a hole is in the word at the cursor: the bytes it replaces, what is typed of it, and
+/// for a command's hole the call's word the command starts at.
+struct Placed<'t> {
+    range: Range<usize>,
+    typed: &'t str,
+    command_from: usize,
+}
+
+/// Where the command whose word at `cursor` (of a words parse) is bound to `hole` starts: the
+/// first of the words before it bound to the same hole, in the reading that leaves the fewest
+/// (`env A=1 git ch` reads `A=1` as an assignment, not as the command).
+fn command_start(cand: &Candidate, hole: HoleId, cursor: usize) -> usize {
+    let start_in = |reading: &Reading| {
+        let bound = |at: usize| (reading.bindings.iter()).any(|b| b.hole == hole && b.atom == at);
+        let mut start = cursor;
+        while start > 0 && bound(start - 1) {
+            start -= 1;
+        }
+        start
+    };
+    (cand.readings.iter()).map(start_in).max().unwrap_or(cursor)
 }
 
 /// A ledger label written on the line, with what its hole or slot does with it.
@@ -520,13 +546,17 @@ impl Router<'_> {
         };
         let read = |b: &Binding| tail.get(b.atom).copied().flatten()?.get(b.range.clone());
         let inline = grammar.rule(id).name.is_empty();
+        let outer = Outer {
+            first_word: Some(start),
+            ..Outer::default()
+        };
         self.answer_parse(
             cx,
             slot,
             &parse,
             0,
             typed_in_hole,
-            &Outer::default(),
+            &outer,
             &read,
             inline,
             sections,
@@ -622,13 +652,25 @@ impl Router<'_> {
                             let inline = inline
                                 && matches!(&grammar.hole(*hole).lexeme,
                                     Lexeme::Seq(rule) if grammar.rule(*rule).name.is_empty());
-                            let outer = Outer { given, labels };
+                            let outer = Outer {
+                                given,
+                                labels,
+                                first_word: None,
+                            };
                             self.answer_parse(
                                 cx, slot, nested, 0, at, &outer, &inner, inline, sections,
                             );
                         }
-                        None => self
-                            .answer_hole(cx, slot, *hole, &given, &labels, range, typed, sections),
+                        None => {
+                            let from = (outer.first_word)
+                                .map(|first| first + command_start(cand, *hole, cx.hole - first));
+                            let at = Placed {
+                                range,
+                                typed,
+                                command_from: from.unwrap_or(cx.hole),
+                            };
+                            self.answer_hole(cx, slot, *hole, &given, &labels, at, sections)
+                        }
                     }
                 }
             }
@@ -677,8 +719,7 @@ impl Router<'_> {
         out
     }
 
-    /// Offer values of hole `hole` in `range` of the word at the cursor.
-    #[allow(clippy::too_many_arguments)]
+    /// Offer values of hole `hole` where `at` places it in the word at the cursor.
     fn answer_hole(
         &self,
         cx: &Call<'_, '_>,
@@ -686,10 +727,14 @@ impl Router<'_> {
         hole: HoleId,
         given: &[Given],
         labels: &[Label],
-        range: Range<usize>,
-        typed: &str,
+        at: Placed<'_>,
         sections: &mut Vec<Section>,
     ) {
+        let Placed {
+            range,
+            typed,
+            command_from,
+        } = at;
         let def = cx.spec.sequences().hole(hole);
         let name = def.key().unwrap_or("_");
         let atom = &cx.atoms[cx.hole];
@@ -726,12 +771,15 @@ impl Router<'_> {
                 None
             }
             // A command named inside a sequence (`-exec ⌶` of a find expression): the line
-            // from this word on is that command's.
+            // from the word the command starts at is that command's.
             Some(Domain::Command { .. }) => {
-                let span = sub_range(atom, range.clone());
+                let byte_start = match command_from == cx.hole {
+                    true => sub_range(atom, range.clone()).start,
+                    false => cx.atoms[command_from].span.start,
+                };
                 section.verdict = Verdict::Deferred(Deferred::CommandLine {
-                    from_atom: cx.hole,
-                    byte_start: span.start,
+                    from_atom: command_from,
+                    byte_start,
                 });
                 None
             }

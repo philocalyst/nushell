@@ -451,6 +451,8 @@ pub enum BuiltinTable {
     Users,
     Groups,
     Signals,
+    /// Running processes' ids, described by their names.
+    Processes,
     /// Environment variable names.
     Env,
     /// Entries of the working directory.
@@ -467,6 +469,7 @@ impl BuiltinTable {
             b"users" => Self::Users,
             b"groups" => Self::Groups,
             b"signals" => Self::Signals,
+            b"processes" => Self::Processes,
             b"env" => Self::Env,
             b"cwd" => Self::Cwd,
             b"none" => Self::None,
@@ -481,6 +484,7 @@ impl BuiltinTable {
             Self::Users => "users",
             Self::Groups => "groups",
             Self::Signals => "signals",
+            Self::Processes => "processes",
             Self::Env => "env",
             Self::Cwd => "cwd",
             Self::None => "none",

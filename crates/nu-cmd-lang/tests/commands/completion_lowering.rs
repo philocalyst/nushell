@@ -528,7 +528,8 @@ fn find_expressions() {
     assert!(
         why.iter().any(|l| l.contains("defer=command-line")),
         "{why:?}"
-    );
+    );    // Its arguments are that command line's too, from the command on.
+    assert_eq!(command_starts(&shelf, "find . -exec rm -r⌶"), Some(3));
 }
 
 /// `...ops: record<…>`: several `key=value` words.
@@ -761,4 +762,42 @@ fn nested_holes_join_with_every_enclosing_reading() {
         &[&["p", "", "k1"], &["", "p", "k2"], &["q", "", "k3"]],
     );
     assert_eq!(shelf.offered("tool p:⌶"), ["k1", "k2"]);
+}
+
+/// The word where a reading's command line starts at `⌶`, if it defers to one.
+fn command_starts(shelf: &Shelf, line: &str) -> Option<usize> {
+    shelf
+        .answer(line)
+        .0
+        .sections
+        .iter()
+        .find_map(|section| match section.verdict {
+            Verdict::Deferred(Deferred::CommandLine { from_atom, .. }) => Some(from_atom),
+            _ => None,
+        })
+}
+
+/// An inline sequence rest without flags reads the characters of each word: `NAME=value`
+/// assignments before a command (amendment 6). An extern named like a builtin source does not
+/// hide it.
+#[test]
+fn assignments_before_a_command_read_each_word() {
+    let shelf = Shelf::of(
+        "
+        extern env [
+            ...env: [name: string@[HOME PATH] \"=\" text]
+            --unset(-u): string@env
+            -p: int@processes
+            ...command: string@command
+        ]
+        ",
+    );
+    assert_eq!(command_starts(&shelf, "env HOME=1 PATH=2 git ch⌶"), Some(3));
+    assert_eq!(command_starts(&shelf, "env HOME=1 git ⌶"), Some(2));
+    assert_eq!(command_starts(&shelf, "env -u A git -⌶"), Some(3));
+    assert_eq!(shelf.offered("env HO⌶"), ["HOME"]);
+    assert_eq!(shelf.offered("env HOME=1 PA⌶"), ["PATH"]);
+    // A word that is no assignment is the command.
+    assert_eq!(command_starts(&shelf, "env HOME=1 B ⌶"), Some(2));
+    assert_eq!(command_starts(&shelf, "env OTHER=1 ⌶"), Some(1));
 }

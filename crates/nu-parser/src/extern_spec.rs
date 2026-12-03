@@ -693,7 +693,8 @@ impl Lowerer<'_> {
 
     /// What one rest reads among the words of a words sequence: any number of its type, a
     /// sequence type's instances reading words (`...outputs: ff-output`), any other type's
-    /// one word each.
+    /// one word each. An inline sequence without flags or rests is the characters of each
+    /// word (`...env: [name: string@env "=" text]` reads `A=1 B=2`).
     fn rest_atom(&mut self, hole: &Hole, scope: &Scope) -> SeqAtom {
         if let TypeKind::Alias(id) = &hole.ty.kind
             && let Some(rule) = self.alias_rule(*id)
@@ -701,6 +702,9 @@ impl Lowerer<'_> {
             return SeqAtom::star(SeqAtom::TypeRef(rule));
         }
         match &hole.ty.kind {
+            TypeKind::Sequence(sequence) if reads_one_word(sequence) => {
+                SeqAtom::star(self.word_hole(hole_name(hole), &hole.ty, scope))
+            }
             TypeKind::Sequence(sequence) => SeqAtom::star(self.sequence_atom(sequence, scope)),
             _ => SeqAtom::star(self.word_hole(hole_name(hole), &hole.ty, scope)),
         }
@@ -917,8 +921,8 @@ impl Lowerer<'_> {
         let key = flag.name();
         match &flag.value {
             FlagValue::Switch | FlagValue::Glued { .. } => {}
-            // `-exec: string@(command --until [";" "+"])`: a command and its arguments, up to
-            // one of the words that end it.
+            // `-exec: string@(command --until [";" "+"])`: a command and its arguments, every
+            // word of them the command's, up to one of the words that end it.
             FlagValue::Value(TypeExpr {
                 completion: Some(Completion::Delegation(Delegation::Command { until, lazy, .. })),
                 ..
@@ -928,9 +932,8 @@ impl Lowerer<'_> {
                     lazy: *lazy,
                     repeat: false,
                 });
-                after.push(SeqAtom::Hole(self.grammar.add_hole(command)));
-                let argument = self.grammar.add_hole(SeqHole::new(None, Lexeme::Free));
-                after.push(SeqAtom::star(SeqAtom::Hole(argument)));
+                let command = SeqAtom::Hole(self.grammar.add_hole(command));
+                after.push(SeqAtom::plus(command));
                 let ends = until
                     .iter()
                     .map(|word| SeqAtom::lit(word.clone()))
@@ -1350,6 +1353,17 @@ fn split_mixed(elements: &[Element], from: usize, budget: usize) -> Vec<Vec<Elem
     out
 }
 
+/// Whether an inline sequence is word-sized: it has no flags and no rests.
+fn reads_one_word(sequence: &Sequence) -> bool {
+    let mut one_word = true;
+    sequence.visit(&mut |element| match &element.kind {
+        ElementKind::Flag(_) => one_word = false,
+        ElementKind::Hole(hole) if hole.rest => one_word = false,
+        _ => {}
+    });
+    one_word
+}
+
 fn hole_name(hole: &Hole) -> Option<&str> {
     hole.name.as_ref().map(|name| name.item.as_str())
 }
@@ -1378,6 +1392,7 @@ fn builtin_domain(builtin: BuiltinTable) -> Domain {
         BuiltinTable::Users => Domain::System("users".into()),
         BuiltinTable::Groups => Domain::System("groups".into()),
         BuiltinTable::Signals => Domain::System("signals".into()),
+        BuiltinTable::Processes => Domain::System("processes".into()),
         BuiltinTable::Env => Domain::System("env".into()),
         BuiltinTable::Cwd => Domain::Dir,
         BuiltinTable::None => Domain::Text,

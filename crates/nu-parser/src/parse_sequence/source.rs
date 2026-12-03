@@ -145,7 +145,12 @@ impl Reader<'_, '_> {
                 _ => {}
             }
         }
-        let table = if let Some(decl_id) = self.working_set.find_decl(&name) {
+        // An extern gives no values: `string@env` beside `extern env` is the builtin table.
+        let provider = (self.working_set.find_decl(&name)).filter(|decl_id| {
+            !self.working_set.get_decl(*decl_id).is_known_external()
+                || BuiltinTable::from_name(&name).is_none()
+        });
+        let table = if let Some(decl_id) = provider {
             if plain {
                 // A command named alone is a completer, as in a `def` signature.
                 return Some(Completion::Command(decl_id));
