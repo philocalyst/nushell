@@ -81,17 +81,19 @@ pub(crate) fn parse_extern_signature(
         .collect();
 
     let mut signature = Signature::new(String::new());
+    let mut after_terminator = false;
     for element in &body {
         match &element.kind {
             ElementKind::Hole(hole) => {
-                project_positional(working_set, element, hole, &mut signature)
+                project_positional(working_set, element, hole, after_terminator, &mut signature)
             }
             ElementKind::Flag(_) | ElementKind::Group(_) => element.visit(&mut |element| {
                 if let ElementKind::Flag(flag) = &element.kind {
                     project_flag(working_set, flag, &element.description, &mut signature);
                 }
             }),
-            ElementKind::Literal(_) | ElementKind::BackRef(_) | ElementKind::Terminator => {}
+            ElementKind::Terminator => after_terminator = true,
+            ElementKind::Literal(_) | ElementKind::BackRef(_) => {}
         }
     }
     signature.extern_meta = Some(Box::new(ExternMeta::new(vec![], body)));
@@ -102,6 +104,7 @@ fn project_positional(
     working_set: &mut StateWorkingSet,
     element: &Element,
     hole: &Hole,
+    after_terminator: bool,
     signature: &mut Signature,
 ) {
     let Some(name) = &hole.name else {
@@ -127,7 +130,9 @@ fn project_positional(
         if signature.rest_positional.is_none() {
             signature.rest_positional = Some(positional);
         }
-    } else if hole.optional {
+    } else if hole.optional || after_terminator {
+        // After a literal `--` the program reads positionals of a reading of its own (`git
+        // checkout [branch] -- paths`), which Nushell's signature can't tell apart.
         signature.optional_positional.push(positional);
     } else {
         if !signature.optional_positional.is_empty() {

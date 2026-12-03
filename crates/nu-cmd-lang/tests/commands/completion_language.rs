@@ -385,7 +385,8 @@ fn flags_are_spelled_as_the_program_spells_them() {
         .iter()
         .map(|p| p.name.as_str())
         .collect();
-    assert_eq!(positionals, ["source", "target"]);
+    assert_eq!(positionals, ["source"]);
+    assert_eq!(tool.optional_positional[0].name, "target");
 }
 
 #[test]
@@ -1010,4 +1011,22 @@ fn sources_and_commands_may_be_defined_later() {
     );
     let reported = errors(&module);
     assert!(reported.is_empty(), "in a module: {reported:#?}");
+}
+
+/// Positionals after a literal `--` are their own run, so a required one may follow an
+/// optional one before the `--`.
+#[test]
+fn positionals_after_the_terminator_are_optional_for_nushell() {
+    let engine_state = parse_ok("extern \"git checkout\" [branch?: string, --, target: path]");
+    let checkout = signature(&engine_state, "git checkout");
+    let optional: Vec<_> = checkout
+        .optional_positional
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(optional, ["branch", "target"]);
+    assert!(checkout.required_positional.is_empty());
+    let body = &meta(&checkout).body;
+    assert!(matches!(body[1].kind, ElementKind::Terminator));
+    assert!(!hole(&body[2]).optional, "the body keeps `target` required");
 }
