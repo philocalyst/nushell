@@ -1541,7 +1541,8 @@ impl<'a> Router<'a> {
             Domain::Script { world, .. } => {
                 let target_world = match world {
                     Some(wslot) => {
-                        let dest = bound_slot_value(words, scan, *wslot, hole);
+                        let dest = bound_slot_value(words, scan, *wslot, hole)
+                            .map(|dest| world_key(spec, *wslot, dest));
                         match dest.map(|d| self.catalog.world(d)) {
                             Some(Admission::Known(w)) => w,
                             Some(Admission::Denied) => {
@@ -1787,6 +1788,27 @@ impl<'a> Router<'a> {
             });
         }
     }
+}
+
+/// What names the world a destination written `dest` for `slot` points to: the host it binds,
+/// when the slot reads a sequence with a hole named `host` (`bob@staging:22` is `staging`), else
+/// the whole word.
+fn world_key<'d>(spec: &Spec, slot: usize, dest: &'d str) -> &'d str {
+    let Some(Domain::Sequence {
+        id,
+        granularity: Granularity::Chars,
+    }) = spec.domain(slot)
+    else {
+        return dest;
+    };
+    let grammar = spec.sequences();
+    let Ok(parse) = grammar.parse(*id, Input::Chars(dest), None) else {
+        return dest;
+    };
+    (parse.readings.iter())
+        .find_map(|reading| reading.keyed(grammar, "host").next())
+        .and_then(|binding| dest.get(binding.range.clone()))
+        .unwrap_or(dest)
 }
 
 fn opaque(key: Vec<String>, reason: &str) -> Section {

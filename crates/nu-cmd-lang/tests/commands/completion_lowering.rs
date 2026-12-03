@@ -15,6 +15,8 @@ struct Shelf {
     specs: Vec<Arc<Spec>>,
     tables: HashMap<String, Table>,
     expansions: HashMap<String, Vec<String>>,
+    /// The destinations whose world is admitted, by name.
+    worlds: Vec<String>,
 }
 
 impl Catalog for Shelf {
@@ -27,8 +29,11 @@ impl Catalog for Shelf {
     fn relation(&self, _: &World, _: &str) -> Found<'_> {
         Found::Missing
     }
-    fn world(&self, _: &str) -> Admission {
-        Admission::Unresolved
+    fn world(&self, destination: &str) -> Admission {
+        match self.worlds.iter().any(|world| world == destination) {
+            true => Admission::Known(World::Named(destination.to_owned())),
+            false => Admission::Unresolved,
+        }
     }
     fn provide_table(
         &self,
@@ -66,6 +71,7 @@ impl Shelf {
             specs: DeclaredExterns::of(&working_set).specs,
             tables: HashMap::new(),
             expansions: HashMap::new(),
+            worlds: Vec::new(),
         }
     }
 
@@ -828,4 +834,25 @@ fn options_route_around_subcommands() {
     );
     assert_eq!(shelf.offered("tool -v sub -a deep ⌶"), ["x"]);
     assert_eq!(shelf.offered("tool sub deep -⌶"), ["--force", "-f"]);
+}
+
+/// The remote command of `ssh` runs in the world of the host the destination names, not of the
+/// whole word (`bob@staging:22` is `staging`).
+#[test]
+fn a_remote_world_is_keyed_by_the_host() {
+    let mut shelf = Shelf::of(
+        "
+        type ssh-target = [(user: string \"@\")? host: string (\":\" port: int)?]
+        extern ssh [destination: ssh-target, -p: int, ...command: string@(remote destination)]
+        extern git [sub?: string@[checkout commit], --[no-]pager]
+        ",
+    );
+    shelf.worlds.push("staging".into());
+    assert_eq!(shelf.offered("ssh bob@staging:22 git ch⌶"), ["checkout"]);
+    assert_eq!(shelf.offered("ssh staging git ch⌶"), ["checkout"]);
+    let why = shelf.why("ssh bob@prod git ch⌶");
+    assert!(
+        why.iter().any(|l| l.contains("world-unresolved")),
+        "{why:?}"
+    );
 }
