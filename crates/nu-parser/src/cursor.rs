@@ -1176,6 +1176,17 @@ pub fn external_atoms<'a>(
     cursor: usize,
     base: usize,
 ) -> (Vec<Atom<'a>>, usize, usize) {
+    locate_hole(external_words(working_set, head, args, base), cursor, base)
+}
+
+/// The words of an [`Expr::ExternalCall`] as [`nu_completion::Atom`]s, their spans counted
+/// from `base`.
+pub fn external_words<'a>(
+    working_set: &'a StateWorkingSet,
+    head: &'a Expression,
+    args: &'a [ExternalArgument],
+    base: usize,
+) -> Vec<Atom<'a>> {
     let mut atoms = Vec::with_capacity(args.len() + 2);
     atoms.push(expr_to_atom(working_set, head, false, base));
     for arg in args {
@@ -1184,7 +1195,7 @@ pub fn external_atoms<'a>(
             ExternalArgument::Spread(e) => atoms.push(expr_to_atom(working_set, e, true, base)),
         }
     }
-    locate_hole(atoms, cursor, base)
+    atoms
 }
 
 /// The words of `after`, the text right of the cursor on its line, that continue the call the
@@ -1273,6 +1284,16 @@ pub fn native_atoms<'a>(
     cursor: usize,
     base: usize,
 ) -> (Vec<Atom<'a>>, usize, usize) {
+    locate_hole(native_words(working_set, call, base), cursor, base)
+}
+
+/// The words of an internal [`Call`] as [`nu_completion::Atom`]s, a command name of several
+/// words (`git checkout`) as one each, their spans counted from `base`.
+pub fn native_words<'a>(
+    working_set: &'a StateWorkingSet,
+    call: &'a Call,
+    base: usize,
+) -> Vec<Atom<'a>> {
     let mut atoms = Vec::with_capacity(call.arguments.len() + 3);
     let head_raw = std::str::from_utf8(working_set.get_span_contents(call.head)).ok();
     let head_start = call.head.start.saturating_sub(base);
@@ -1348,8 +1369,7 @@ pub fn native_atoms<'a>(
             atoms.insert(pos, Atom::bare("--", s..e));
         }
     }
-
-    locate_hole(atoms, cursor, base)
+    atoms
 }
 
 fn expr_to_atom<'a>(
