@@ -264,11 +264,15 @@ impl SeqGrammar {
     /// The literal rule `id` begins with, if it begins with one (`"-I"` of `["-I" dir]`).
     pub fn leading_literal(&self, id: SeqId) -> Option<&str> {
         let mut atom = self.rule(id).body.as_ref()?;
+        // A rule that begins with itself (`a = [a "x"]`) begins with no literal.
+        let mut entered = BTreeSet::from([id]);
         loop {
             match atom {
                 SeqAtom::Literal(text) => return Some(text),
                 SeqAtom::Group(items) => atom = items.first()?,
-                SeqAtom::TypeRef(inner) => atom = self.rule(*inner).body.as_ref()?,
+                SeqAtom::TypeRef(inner) if entered.insert(*inner) => {
+                    atom = self.rule(*inner).body.as_ref()?;
+                }
                 _ => return None,
             }
         }
@@ -485,6 +489,8 @@ struct Prod<'g> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct First<'g> {
     lits: BTreeSet<&'g str>,
+    /// Holes whose matched text may begin here (`$delim`).
+    backrefs: BTreeSet<&'g str>,
     digit: bool,
     quote: bool,
     space: bool,
@@ -495,12 +501,14 @@ impl<'g> First<'g> {
     fn absorb(&mut self, other: &Self) -> bool {
         let before = (
             self.lits.len(),
+            self.backrefs.len(),
             self.digit,
             self.quote,
             self.space,
             self.any,
         );
         self.lits.extend(other.lits.iter().copied());
+        self.backrefs.extend(other.backrefs.iter().copied());
         self.digit |= other.digit;
         self.quote |= other.quote;
         self.space |= other.space;
@@ -508,6 +516,7 @@ impl<'g> First<'g> {
         before
             != (
                 self.lits.len(),
+                self.backrefs.len(),
                 self.digit,
                 self.quote,
                 self.space,
@@ -678,7 +687,10 @@ impl<'g> Compiled<'g> {
             },
             Term::Quoted => first.quote = true,
             Term::Space => first.space = true,
-            Term::BackRef(_) | Term::Text => first.any = true,
+            Term::BackRef(name) => {
+                first.backrefs.insert(name);
+            }
+            Term::Text => first.any = true,
         }
         first
     }
@@ -873,6 +885,8 @@ impl<'g, 'i> Chart<'g, 'i> {
             )?;
         }
         for i in 0..=self.len() {
+            // Free text is scanned once the set is whole, to know what structure starts here.
+            let mut free = Vec::new();
             let mut k = 0;
             while k < self.sets[i].items.len() {
                 let item = self.sets[i].items[k].clone();
@@ -881,11 +895,18 @@ impl<'g, 'i> Chart<'g, 'i> {
                     None => self.complete(i, k, &item)?,
                     Some(Sym::Nt(nt)) => self.predict(i, k, &item, nt)?,
                     Some(Sym::T(term)) => {
-                        self.scan(i, &item, term)?;
+                        if self.c.is_free(term) {
+                            free.push((item.clone(), term));
+                        } else {
+                            self.scan(i, &item, term)?;
+                        }
                         self.inject(i, &item, term)?;
                     }
                 }
                 k += 1;
+            }
+            for (item, term) in free {
+                self.scan(i, &item, term)?;
             }
         }
         Ok(())
@@ -988,7 +1009,20 @@ impl<'g, 'i> Chart<'g, 'i> {
         }
     }
 
-    fn may_end(&self, at: usize, stop: &First<'_>) -> bool {
+    /// The literals that may follow, with what back-referenced holes matched in `env`; `None`
+    /// when anything may (an unbound back-reference).
+    fn stop_lits<'s>(&'s self, stop: &'s First<'g>, env: &[Bind]) -> Option<Vec<&'s str>> {
+        let mut lits: Vec<&str> = stop.lits.iter().copied().collect();
+        for name in &stop.backrefs {
+            lits.push(self.bound(env, name).and_then(|b| self.text_of(b))?);
+        }
+        Some(lits)
+    }
+
+    fn may_end(&self, at: usize, stop: &First<'g>, env: &[Bind]) -> bool {
+        let Some(lits) = self.stop_lits(stop, env) else {
+            return true;
+        };
         if at == self.len() || stop.any {
             return true;
         }
@@ -998,8 +1032,7 @@ impl<'g, 'i> Chart<'g, 'i> {
                 let typed = (self.cursor)
                     .filter(|c| at <= c.at)
                     .and_then(|c| s.get(at..c.at));
-                stop.lits
-                    .iter()
+                lits.iter()
                     .any(|lit| rest.starts_with(lit) || typed.is_some_and(|t| lit.starts_with(t)))
                     || (stop.digit && rest.starts_with(|c: char| c.is_ascii_digit() || c == '-'))
                     || (stop.quote && rest.starts_with(['"', '\'']))
@@ -1007,11 +1040,28 @@ impl<'g, 'i> Chart<'g, 'i> {
             }
             Input::Words(words) => match words[at] {
                 None => true,
-                Some(word) => {
-                    stop.lits.contains(word) || (stop.digit && is_int(word)) || stop.quote
-                }
+                Some(word) => lits.contains(&word) || (stop.digit && is_int(word)) || stop.quote,
             },
         }
+    }
+
+    /// Whether some item of the set at `at` reads a literal or flag that the input there begins
+    /// with: free text does not begin where structure does (`#{` opens an expression).
+    fn structure_at(&self, at: usize) -> bool {
+        let grammar = self.c.grammar;
+        self.sets[at].items.iter().any(|item| {
+            let lit = match self.c.prods[item.prod as usize].rhs.get(item.dot as usize) {
+                Some(Sym::T(Term::Lit(lit))) => *lit,
+                Some(Sym::T(Term::Flag(flag))) => grammar.flag(*flag).spelling.as_str(),
+                _ => return false,
+            };
+            match self.input {
+                Input::Chars(s) => {
+                    s[at..].starts_with(lit) && at_boundaries(s, at, at + lit.len(), lit)
+                }
+                Input::Words(words) => words.get(at).copied().flatten() == Some(lit),
+            }
+        })
     }
 
     /// Where `term` may end when it begins at `at`, with the bindings it adds.
@@ -1038,16 +1088,20 @@ impl<'g, 'i> Chart<'g, 'i> {
                         .into_iter()
                         .collect()
                 };
-                // Up to the next literal that may follow: past its first character, free text
-                // holds none of them.
+                // Up to the next literal that may follow, holding none of them; and not where
+                // structure begins (`#{` of `[(text | "#{" expr "}")*]`).
                 let free = || -> Vec<usize> {
+                    if self.structure_at(at) {
+                        return Vec::new();
+                    }
+                    let lits = self.stop_lits(stop(), &item.env).unwrap_or_default();
                     let mut ends = Vec::new();
                     let boundaries = rest.char_indices().skip(1).map(|(i, _)| at + i);
                     for end in boundaries.chain((!rest.is_empty()).then_some(s.len())) {
-                        if self.may_end(end, stop()) {
+                        if self.may_end(end, stop(), &item.env) {
                             ends.push(end);
                         }
-                        if stop().lits.iter().any(|lit| s[end..].starts_with(lit)) {
+                        if lits.iter().any(|lit| s[end..].starts_with(lit)) {
                             break;
                         }
                     }
@@ -1108,17 +1162,17 @@ impl<'g, 'i> Chart<'g, 'i> {
                     Term::Space => Vec::new(),
                     Term::Quoted => one(true),
                     Term::Text => {
+                        if self.structure_at(at) {
+                            return Vec::new();
+                        }
+                        let lits = self.stop_lits(stop(), &item.env).unwrap_or_default();
                         let mut ends = Vec::new();
                         for end in at + 1..=words.len() {
-                            if self.may_end(end, stop()) {
+                            if self.may_end(end, stop(), &item.env) {
                                 ends.push((end, Vec::new()));
                             }
-                            if words
-                                .get(end)
-                                .copied()
-                                .flatten()
-                                .is_some_and(|w| stop().lits.contains(w))
-                            {
+                            let next = words.get(end).copied().flatten();
+                            if next.is_some_and(|w| lits.contains(&w)) {
                                 break;
                             }
                         }
@@ -1180,20 +1234,30 @@ impl<'g, 'i> Chart<'g, 'i> {
         }
     }
 
-    /// Where the token at the cursor may end: at the cursor, or past the identifier it is in.
-    fn wild_ends(&self) -> Vec<usize> {
+    /// Where the token at the cursor may end, if `item` reads it as `term`: at the cursor, past
+    /// the identifier it is in, and for free text at the next literal that may follow it
+    /// (`a@prod⌶-01.example.com:22` reads the host to `:`).
+    fn wild_ends(&self, item: &Item, term: Term<'g>) -> Vec<usize> {
         let Some(cursor) = self.cursor else {
             return Vec::new();
         };
         match self.input {
             Input::Chars(s) => {
-                let after = &s[cursor.at..];
+                let at = s.floor_char_boundary(cursor.at.min(s.len()));
+                let after = &s[at..];
                 let run = after.find(|c: char| !is_ident(c)).unwrap_or(after.len());
-                if run > 0 {
-                    vec![cursor.at, cursor.at + run]
-                } else {
-                    vec![cursor.at]
+                let mut ends = vec![at, at + run];
+                if self.c.is_free(term)
+                    && let Some(lits) =
+                        self.stop_lits(&self.c.stops[&(item.prod, item.dot)], &item.env)
+                {
+                    let next = (after.char_indices().map(|(i, _)| i))
+                        .find(|&i| lits.iter().any(|lit| after[i..].starts_with(lit)));
+                    ends.push(at + next.unwrap_or(after.len()));
                 }
+                ends.sort_unstable();
+                ends.dedup();
+                ends
             }
             Input::Words(_) => vec![cursor.at + 1],
         }
@@ -1215,6 +1279,13 @@ impl<'g, 'i> Chart<'g, 'i> {
                 let admits = match &grammar.hole(hole).lexeme {
                     Lexeme::Int => typed.is_empty() || typed == "-" || is_int(typed),
                     Lexeme::OneOf(words) => words.iter().any(|w| fits(typed, w)),
+                    // Free text holds no literal that may follow it (`alice@ex` is no user).
+                    Lexeme::Free if self.c.mode == Granularity::Chars => {
+                        let stop = &self.c.stops[&(item.prod, item.dot)];
+                        let lits = self.stop_lits(stop, &item.env).unwrap_or_default();
+                        !(typed.char_indices().skip(1))
+                            .any(|(i, _)| lits.iter().any(|lit| typed[i..].starts_with(lit)))
+                    }
                     Lexeme::Free | Lexeme::Seq(_) => true,
                 };
                 admits.then_some(Expect::Hole(hole))
@@ -1234,7 +1305,7 @@ impl<'g, 'i> Chart<'g, 'i> {
         let Some(expect) = self.expect(item, term, typed) else {
             return Ok(());
         };
-        for end in self.wild_ends() {
+        for end in self.wild_ends(item, term) {
             let key = (at, expect.clone(), end);
             let id = match self.wild_ids.get(&key) {
                 Some(&id) => id,
@@ -1441,6 +1512,7 @@ mod tests {
         let whole = chars(&g, id, "alice@example:22");
         assert!(whole.complete);
         // `alice@example` is also a host by the grammar alone; the most structured reading leads.
+        // A user holds no `@`, so `alice@ex` is offered as a host only.
         assert_eq!(whole.readings.len(), 2);
         assert_eq!(
             bound(&g, &whole.readings[0], &["alice@example:22"]),
@@ -1452,7 +1524,7 @@ mod tests {
         );
         assert_eq!(
             offered(&g, &chars(&g, id, "alice@ex⌶")),
-            ["\":\"@8..8", "host@0..8", "host@6..8", "user@0..8",]
+            ["\":\"@8..8", "host@0..8", "host@6..8"]
         );
         // A user or a host, either could be typed first.
         assert_eq!(
@@ -1475,8 +1547,13 @@ mod tests {
             bound(&g, &user.readings[0], &["alice@example:22"]),
             ["host=example", "port=22"]
         );
-        // A host can't be followed by `@example`.
-        assert!(!offered(&g, &parse).iter().any(|o| o.starts_with("host")));
+        // A host ends at the next literal that may follow it, past `-`, `.` and `@`.
+        assert_eq!(
+            (offered(&g, &parse).into_iter())
+                .filter(|o| o.starts_with("host"))
+                .collect::<Vec<_>>(),
+            ["host@0..13"]
+        );
     }
 
     fn tmux() -> (SeqGrammar, SeqId) {
@@ -1499,6 +1576,11 @@ mod tests {
             expr,
             SeqAtom::Alt(vec![
                 SeqAtom::Hole(var),
+                SeqAtom::Group(vec![
+                    SeqAtom::lit("#{"),
+                    SeqAtom::TypeRef(expr),
+                    SeqAtom::lit("}"),
+                ]),
                 SeqAtom::Group(vec![
                     SeqAtom::lit("?"),
                     SeqAtom::TypeRef(expr),
@@ -1526,9 +1608,11 @@ mod tests {
         let text = "#{?#{==:#{pane_current_command},vim},a,b} x";
         let whole = chars(&g, id, text);
         assert!(whole.complete);
-        assert!(
-            (whole.readings.iter())
-                .any(|r| bound(&g, r, &[text]) == ["variable=pane_current_command"])
+        // The condition is structure, never free text: one reading, binding both operands.
+        assert_eq!(whole.readings.len(), 1);
+        assert_eq!(
+            bound(&g, &whole.readings[0], &[text]),
+            ["variable=pane_current_command", "variable=vim"]
         );
         let at = chars(&g, id, "#{?#{==:#{pane_cur⌶");
         assert!(offered(&g, &at).contains(&"variable@10..18".to_owned()));
@@ -1743,6 +1827,75 @@ mod tests {
         assert!(chars(&g, id, "aux").complete);
         assert!(!chars(&g, id, "").complete);
         assert!(!chars(&g, id, "auz").viable);
+    }
+
+    /// Free text does not begin where structure does: `#{a}` is an expression, not text.
+    #[test]
+    fn free_text_yields_to_structure() {
+        let (g, id) = tmux();
+        let whole = chars(&g, id, "x #{a} y");
+        assert_eq!(whole.readings.len(), 1);
+        assert_eq!(bound(&g, &whole.readings[0], &["x #{a} y"]), ["variable=a"]);
+    }
+
+    /// A back-referenced delimiter is a literal free text stops at, so each reading is one.
+    #[test]
+    fn back_referenced_text_stops_at_the_delimiter() {
+        let mut g = SeqGrammar::default();
+        let delim = g.add_hole(Hole::new(Some("delim"), Lexeme::Free));
+        let pattern = g.add_hole(Hole::new(Some("pattern"), Lexeme::Free));
+        let id = g.anonymous(SeqAtom::Group(vec![
+            SeqAtom::lit("s"),
+            SeqAtom::Hole(delim),
+            SeqAtom::Hole(pattern),
+            SeqAtom::BackRef("delim".into()),
+        ]));
+        let whole = chars(&g, id, "s|a/b|");
+        let readings: Vec<Vec<String>> = whole
+            .readings
+            .iter()
+            .map(|r| bound(&g, r, &["s|a/b|"]))
+            .collect();
+        assert!(readings.contains(&vec!["delim=|".into(), "pattern=a/b".into()]));
+        assert!(!readings.iter().any(|r| {
+            r.iter()
+                .any(|b| b.starts_with("pattern=") && b.contains('|'))
+        }));
+    }
+
+    /// The token at the cursor reads past `-` and `.` to the next literal that may follow it.
+    #[test]
+    fn free_text_at_the_cursor_reads_to_the_next_literal() {
+        let (g, id) = ssh_target();
+        let parse = chars(&g, id, "a@prod⌶-01.example.com:22");
+        let host = (parse.candidates.iter())
+            .find(|c| c.replace.start == 2 && matches!(c.expect, Expect::Hole(_)))
+            .expect("host offered");
+        assert_eq!(host.replace, 2..21);
+        assert_eq!(
+            bound(&g, &host.readings[0], &["a@prod-01.example.com:22"]),
+            ["user=a", "port=22"]
+        );
+    }
+
+    /// A rule that begins with itself has no leading literal, and the cursor may lie past the
+    /// end of the word.
+    #[test]
+    fn left_recursion_and_cursors_past_the_end_are_safe() {
+        let mut g = SeqGrammar::default();
+        let id = g.declare("list");
+        g.define(
+            id,
+            SeqAtom::Group(vec![SeqAtom::TypeRef(id), SeqAtom::lit("x")]),
+        );
+        assert_eq!(g.leading_literal(id), None);
+        let (g, id) = ssh_target();
+        let cursor = Cursor {
+            at: 40,
+            offset: 0,
+            fits: &prefix,
+        };
+        assert!(g.parse(id, Input::Chars("é@h"), Some(cursor)).is_ok());
     }
 
     #[test]

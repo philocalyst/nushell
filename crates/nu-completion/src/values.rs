@@ -956,6 +956,11 @@ mod tests {
             SeqAtom::Alt(vec![
                 var,
                 SeqAtom::Group(vec![
+                    SeqAtom::lit("#{"),
+                    SeqAtom::TypeRef(expr),
+                    SeqAtom::lit("}"),
+                ]),
+                SeqAtom::Group(vec![
                     SeqAtom::lit("?"),
                     SeqAtom::TypeRef(expr),
                     SeqAtom::lit(","),
