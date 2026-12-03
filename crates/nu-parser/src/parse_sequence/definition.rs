@@ -5,8 +5,9 @@ use super::{Level, check::check_declaration, is_name_byte, reader::Reader};
 use nu_protocol::{
     Branch, Completion, Element, ElementKind, ExternMeta, Flag, FlagSpec, FlagValue, Group, Hole,
     ParseError, PositionalArg, Repeat, RoutePart, Sequence, SequenceBuiltin, Signature, Span,
-    Spanned, SyntaxShape, TypeExpr, TypeKind, engine::StateWorkingSet,
+    Spanned, SyntaxShape, TypeAlias, TypeExpr, TypeKind, engine::StateWorkingSet,
 };
+use std::sync::Arc;
 
 /// The shape Nushell gives an extern's word of this type: an ordinary type's, and `string` for
 /// everything the completion language reads inside a word (sequences, `list<T>`, `record<…>`).
@@ -254,14 +255,24 @@ fn has_top_level(bytes: &[u8], wanted: u8) -> bool {
     false
 }
 
-/// The shape a `type` written in the completion language has before its statement is parsed,
-/// so that the statements of its block can name it in any order.
-pub(crate) fn predeclared_type_shape(working_set: &mut StateWorkingSet, span: Span) -> SyntaxShape {
+/// The alias a `type` written in the completion language is declared as before its statement
+/// is parsed, so that the statements of its block can name it in any order: its shape, and
+/// its sequence and source as far as the types declared so far let it be read (a section
+/// scoped to it, or a sequence naming it, sees it as a sequence). Its statement replaces it.
+pub(crate) fn predeclared_type(
+    working_set: &mut StateWorkingSet,
+    name: String,
+    rhs: Span,
+    statement: Span,
+) -> TypeAlias {
     // Its errors are reported where the statement is parsed.
     let errors = working_set.parse_errors.len();
-    let shape = parse_type_definition(working_set, span).shape;
+    let definition = parse_type_definition(working_set, rhs);
     working_set.parse_errors.truncate(errors);
-    shape
+    let mut alias = TypeAlias::new(name, definition.shape, statement);
+    alias.sequence = definition.sequence.map(Arc::new);
+    alias.completion = definition.completion;
+    alias
 }
 
 /// What the right-hand side of a `type` written in the completion language defines.

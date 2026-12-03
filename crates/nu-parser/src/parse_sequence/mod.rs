@@ -17,8 +17,7 @@ mod source;
 
 pub(crate) use check::{check_declaration, check_route_flags};
 pub(crate) use definition::{
-    is_sequence_type, parse_extern_signature, parse_route, parse_type_definition,
-    predeclared_type_shape,
+    is_sequence_type, parse_extern_signature, parse_route, parse_type_definition, predeclared_type,
 };
 
 /// Where an element is written, which decides what a bare word means.

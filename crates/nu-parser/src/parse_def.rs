@@ -7,7 +7,7 @@ use crate::{
     parse_patterns::check_binding_type,
     parse_pipelines::redirecting_builtin_error,
     parse_sequence::{
-        check_declaration, check_route_flags, is_sequence_type, parse_route, predeclared_type_shape,
+        check_declaration, check_route_flags, is_sequence_type, parse_route, predeclared_type,
     },
     parse_shape_specs::BUILTIN_TYPE_NAMES,
     parse_type_alias::is_valid_type_alias_name,
@@ -93,9 +93,10 @@ pub fn parse_def_predecl(working_set: &mut StateWorkingSet, spans: &[Span]) {
                         && is_valid_type_alias_name(&name)
                         && !BUILTIN_TYPE_NAMES.contains(&name.as_slice())
                     {
-                        let shape = predeclared_type_shape(working_set, Span::concat(rhs));
                         let name = String::from_utf8_lossy(&name).into_owned();
-                        working_set.add_type_alias(TypeAlias::new(name, shape, statement));
+                        let alias =
+                            predeclared_type(working_set, name, Span::concat(rhs), statement);
+                        working_set.add_type_alias(alias);
                     } else {
                         working_set.add_type_predecl(name, statement);
                     }

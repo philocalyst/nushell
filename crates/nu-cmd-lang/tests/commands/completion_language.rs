@@ -1030,3 +1030,30 @@ fn positionals_after_the_terminator_are_optional_for_nushell() {
     assert!(matches!(body[1].kind, ElementKind::Terminator));
     assert!(!hole(&body[2]).optional, "the body keeps `target` required");
 }
+
+/// A section may be scoped to a type, and a type may name a sequence type, declared further
+/// down the block: the predeclared type is already a sequence.
+#[test]
+fn types_declared_below_are_sequences_already() {
+    let engine_state = parse_ok(
+        r#"
+        extern "ff-output -f mp4" [-movflags: string]
+        type hops = list<ssh-target>
+        type ff-output = [(-f: string)* out: string]
+        type ssh-target = [(user: string "@")? host: string]
+        "#,
+    );
+    let section = signature(&engine_state, "ff-output -f mp4");
+    let RoutePart::Type(scope) = &meta(&section).route[0] else {
+        panic!("expected a type-scoped section: {:?}", meta(&section).route);
+    };
+    assert_eq!(engine_state.get_type_alias(scope.item).name, "ff-output");
+    let hops = alias_sequence(&engine_state, "hops");
+    let ElementKind::Hole(hole) = &hops.branches[0].elements[0].kind else {
+        panic!("expected a hole");
+    };
+    let TypeKind::List(inner) = &hole.ty.kind else {
+        panic!("expected a list, got {:?}", hole.ty.kind);
+    };
+    assert_eq!(alias_name(&engine_state, inner), "ssh-target");
+}
