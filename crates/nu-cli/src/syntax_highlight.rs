@@ -16,9 +16,11 @@
 //!   typing `$en` or `1 +` does not flash red on the way to `$env` or `1 + 2`;
 //! * the styles of a configuration and the externals resolved on `PATH` are kept between paints.
 
+use crate::completions::highlight_declared_calls;
 use log::trace;
 use nu_ansi_term::Style;
 use nu_color_config::{get_matching_brackets_style, get_shape_color};
+use nu_completion::{Highlights, Role, highlight::Value};
 use nu_engine::env;
 use nu_parser::{FlatShape, TokenContents, flatten_block, lex, lex_with_delimiter_pairs, parse};
 use nu_path::AbsolutePathBuf;
@@ -373,6 +375,7 @@ impl Layout {
         line: &str,
         shapes: &[(Span, FlatShape)],
         refinements: &Refinements,
+        declared: &Highlights,
         offset: usize,
     ) -> Self {
         // Both ends of a span are moved to a character boundary, so that cutting never panics.
@@ -429,6 +432,8 @@ impl Layout {
             });
         }
 
+        let cut = refine_declared(line, cut, declared, offset);
+
         // Signatures are cut finer, and the brackets of everything that is code are collected.
         let mut segments = Vec::with_capacity(cut.len());
         let mut brackets = Vec::new();
@@ -452,10 +457,14 @@ impl Layout {
                 _ => segments.push(segment),
             }
         }
-        Self {
-            segments,
-            pairs: pair_up(&brackets),
-        }
+        let mut pairs = pair_up(&brackets);
+        let declared_pairs = (declared.brackets.iter())
+            .filter(|(open, close)| line.is_char_boundary(*open) && line.is_char_boundary(*close))
+            .flat_map(|&(open, close)| [(open, close), (close, open)]);
+        pairs.extend(declared_pairs);
+        pairs.sort_unstable();
+        pairs.dedup_by_key(|(at, _)| *at);
+        Self { segments, pairs }
     }
 
     /// The pair of brackets the cursor is at, as their positions in order: the one it is on,
@@ -474,6 +483,95 @@ impl Layout {
             let other = self.pairs[found].1;
             Some([at.min(other), at.max(other)])
         })
+    }
+}
+
+/// Cuts the words of `cut` that a call's declared extern reads finer, by the pieces
+/// `declared` says they hold (an option's spelling, the literals and holes of a sequence, a
+/// command another runs). Only plain words are cut: their quotes, and anything the parser
+/// already tells apart, keep their shape.
+fn refine_declared(
+    line: &str,
+    cut: Vec<Segment>,
+    declared: &Highlights,
+    offset: usize,
+) -> Vec<Segment> {
+    if declared.spans.is_empty() {
+        return cut;
+    }
+    let plain = |kind: Kind| {
+        matches!(
+            kind,
+            Kind::Slot(
+                Slot::ExternalArg
+                    | Slot::String
+                    | Slot::RawString
+                    | Slot::Filepath
+                    | Slot::Directory
+                    | Slot::GlobPattern
+                    | Slot::Flag
+                    | Slot::Int
+                    | Slot::Float
+                    | Slot::Bool
+            )
+        )
+    };
+    let mut out = Vec::with_capacity(cut.len() + declared.spans.len() * 2);
+    let mut pieces = declared.spans.iter().peekable();
+    for segment in cut {
+        if !plain(segment.kind) {
+            out.push(segment);
+            continue;
+        }
+        let mut at = segment.start;
+        while let Some(piece) = pieces.next_if(|piece| piece.span.start < segment.end) {
+            let span = &piece.span;
+            let inside = span.start >= at && span.end <= segment.end;
+            if !inside || !line.is_char_boundary(span.start) || !line.is_char_boundary(span.end) {
+                continue;
+            }
+            if span.start > at {
+                out.push(Segment {
+                    start: at,
+                    end: span.start,
+                    kind: segment.kind,
+                });
+            }
+            let kind = match piece.role {
+                // A command another runs is painted as the line's own commands are.
+                Role::Command => Kind::External(Span::new(span.start + offset, span.end + offset)),
+                role => Kind::Slot(slot_of(role)),
+            };
+            out.push(Segment {
+                start: span.start,
+                end: span.end,
+                kind,
+            });
+            at = span.end;
+        }
+        if at < segment.end {
+            out.push(Segment {
+                start: at,
+                end: segment.end,
+                kind: segment.kind,
+            });
+        }
+    }
+    out
+}
+
+/// The slot a piece of a declared call is painted as.
+fn slot_of(role: Role) -> Slot {
+    match role {
+        Role::Command | Role::Subcommand => Slot::External,
+        Role::Flag => Slot::Flag,
+        Role::Keyword => Slot::Keyword,
+        Role::Operator => Slot::Operator,
+        Role::Value(Value::String) => Slot::String,
+        Role::Value(Value::Int) => Slot::Int,
+        Role::Value(Value::Bool) => Slot::Bool,
+        Role::Value(Value::Path) => Slot::Filepath,
+        Role::Value(Value::Directory) => Slot::Directory,
     }
 }
 
@@ -786,7 +884,8 @@ fn parse_highlight_line(engine_state: &EngineState, line: &str) -> ParsedHighlig
     let shapes = flatten_block(&working_set, &block);
     let global_span_offset = engine_state.next_span_start();
     let refinements = Refinements::of(&working_set, &block);
-    let layout = Layout::new(line, &shapes, &refinements, global_span_offset);
+    let declared = highlight_declared_calls(&working_set, &block, global_span_offset);
+    let layout = Layout::new(line, &shapes, &refinements, &declared, global_span_offset);
     ParsedHighlight {
         block,
         errors: working_set.parse_errors.into(),
@@ -1684,6 +1783,149 @@ mod tests {
         assert_eq!(style_of(&h, line, "$user"), style("shape_literal"));
         let user = line.find("user: string").map(|at| at + 6).expect("a type");
         assert_eq!(styles_at(&h, line, 0, user..user + 6), [ty; 6]);
+    }
+
+    /// A highlighter whose engine state has what `source` declares.
+    fn declaring(source: &str) -> NuHighlighter {
+        let mut engine_state =
+            nu_command::add_shell_command_context(nu_cmd_lang::create_default_context());
+        let mut working_set = StateWorkingSet::new(&engine_state);
+        let _ = parse(&mut working_set, None, source.as_bytes(), false);
+        assert!(
+            working_set.parse_errors.is_empty(),
+            "{:?}",
+            working_set.parse_errors
+        );
+        let delta = working_set.render();
+        engine_state
+            .merge_delta(delta)
+            .expect("the declarations merge");
+        NuHighlighter::new(Arc::new(engine_state), Arc::new(Stack::new()))
+    }
+
+    const DECLARED: &str = r##"
+        def tmux-variables [] { [] }
+        type tmux-format = [(text | "#{" tmux-expr "}")*]
+        type tmux-expr = string@tmux-variables
+                       | ["#{" tmux-expr "}"]
+                       | ["?" tmux-expr "," tmux-format "," tmux-format]
+                       | [("==" | "!=") ":" tmux-expr "," tmux-expr]
+        type tmux-target = [session: string (":" window: string ("." pane: string)?)?]
+        extern tmux [-L: string, ...commands: string@(command --until [";"] --repeat)]
+        extern "tmux new-window" [-d, -t: tmux-target, -F: tmux-format]
+        type find-expr = [find-term (("-o" | "-a")? find-term)*]
+        type find-term = ["!" find-term] | ["(" find-expr ")"] | [-name: glob] | [-type: string@[f d l]]
+                       | [-exec: string@(command --until [";" "+"])] | [-print]
+        extern find [...start: path, ...expr: find-expr]
+        type ssh-target = [(user: string "@")? host: string (":" port: int)?]
+        extern ssh [destination: ssh-target, ...command: string@(remote destination)]
+    "##;
+
+    /// Inside the arguments of a declared extern, pieces are painted by what reads them; the
+    /// quotes of a quoted argument stay a string's.
+    #[test]
+    fn declared_arguments_are_painted_by_their_pieces() {
+        let h = declaring(DECLARED);
+        let (op, string, flag) = (
+            style("shape_operator"),
+            style("shape_string"),
+            style("shape_flag"),
+        );
+        let line = "tmux new-window -F '#{?#{==:#{pane_current_command},vim},a,b}' -t work:2.1";
+        assert_eq!(style_of(&h, line, "'"), string);
+        assert_eq!(style_of(&h, line, "#{?"), op);
+        assert_eq!(style_of(&h, line, "pane_current_command"), string);
+        // The branches of `?` are free text between operators.
+        let at = line.find(",a,b}").expect("the branches");
+        assert_eq!(
+            styles_at(&h, line, line.len(), at..at + 5),
+            [op, string, op, string, op]
+        );
+        assert_eq!(style_of(&h, line, "-t"), flag);
+        let at = line.find("work:2.1").expect("a target");
+        let target = [string, string, string, string, op, string, op, string];
+        assert_eq!(styles_at(&h, line, line.len(), at..at + 8), target);
+
+        let line = "ssh bob@host:22";
+        assert_eq!(style_of(&h, line, "bob"), string);
+        assert_eq!(style_of(&h, line, "@"), op);
+        assert_eq!(style_of(&h, line, "22"), style("shape_int"));
+
+        // An external of the name, and the shipped `sudo` running it.
+        for line in [
+            "^find . '(' -name '*.tmp' -o -type f ')' -exec rm '{}' +",
+            "sudo find . '(' -name '*.tmp' -o -type f ')' -exec rm '{}' +",
+        ] {
+            assert_eq!(style_of(&h, line, "-name"), flag, "{line}");
+            assert_eq!(style_of(&h, line, "-o"), style("shape_keyword"), "{line}");
+            assert_eq!(
+                style_of(&h, line, "*.tmp"),
+                style("shape_filepath"),
+                "{line}"
+            );
+            assert_eq!(style_of(&h, line, "rm"), style("shape_external"), "{line}");
+            assert_eq!(style_of(&h, line, "+"), op, "{line}");
+        }
+        let line = "sudo find . -type f";
+        assert_eq!(style_of(&h, line, "find"), style("shape_external"));
+    }
+
+    /// The brackets a declared sequence writes match, inside quotes too.
+    #[test]
+    fn declared_brackets_match() {
+        let h = declaring(DECLARED);
+        let line = "tmux new-window -F '#{?#{==:#{pane_current_command},vim},a,b}'";
+        let open = line.find("#{").expect("a format") + 1;
+        let close = line.rfind('}').expect("its end");
+        assert_eq!(underlined(&h, line, open), [open, close]);
+        let inner = line.find("#{p").expect("a variable") + 1;
+        let inner_close = line.find("},vim").expect("its end");
+        assert_eq!(underlined(&h, line, inner), [inner, inner_close]);
+
+        let line = "^find . '(' -name x ')'";
+        let (open, close) = (
+            line.find('(').expect("open"),
+            line.find(')').expect("close"),
+        );
+        assert_eq!(underlined(&h, line, open), [open, close]);
+    }
+
+    /// While a line is typed, every prefix of it paints without a panic, as far as it reads.
+    #[test]
+    fn declared_lines_paint_while_typed() {
+        let h = declaring(DECLARED);
+        for line in [
+            "tmux new-window -F '#{?#{==:#{pane_current_command},vim},a,b}' -t work:2.1 ; new-window -d",
+            "sudo find . '(' ! -name '*.tmp' -o -type f ')' -exec rm '{}' +",
+            "ssh bob@host:22 uptime",
+        ] {
+            for end in (0..=line.len()).filter(|&end| line.is_char_boundary(end)) {
+                let prefix = &line[..end];
+                assert_eq!(h.highlight(prefix, end).raw_string(), prefix);
+            }
+        }
+        let line = "tmux new-window -F '#{?#{==:#{pane_cur";
+        assert_eq!(style_of(&h, line, "#{?"), style("shape_operator"));
+        assert_eq!(style_of(&h, line, "pane_cur"), style("shape_string"));
+    }
+
+    /// Painting never runs a provider.
+    #[test]
+    fn declared_lines_paint_without_running_providers() {
+        let marker = std::env::temp_dir().join(format!("nu-highlight-ran-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let source = format!(
+            "def tmux-variables [] {{ touch '{}'; [pane_id] }}\n{}",
+            marker.display(),
+            DECLARED.replacen("def tmux-variables [] { [] }", "", 1)
+        );
+        let h = declaring(&source);
+        let line = "tmux new-window -F '#{pane_id}#{?#{==:#{pane_current_command},vim},a,b}'";
+        for end in 0..=line.len() {
+            h.highlight(&line[..end], end);
+        }
+        assert_eq!(style_of(&h, line, "pane_id"), style("shape_string"));
+        assert!(!marker.exists(), "a provider ran while painting");
     }
 
     /// The brackets of the pair under the cursor, as positions in the line.

@@ -50,6 +50,7 @@ pub(crate) use custom_completions::{
     map_menu_completions, panic_to_shell_error, report,
 };
 pub(crate) use data::{evaluate_text, failure_of};
+pub use declared::highlight_declared_calls;
 pub use nu_protocol::SuggestionKind;
 pub use preview::preview_path;
 pub(crate) use system::System;

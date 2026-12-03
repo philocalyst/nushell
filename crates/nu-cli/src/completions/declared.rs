@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 
 use nu_completion::{
-    Admission, Answer, Asked, Atom, Catalog, FileReads, Found, Inventory, Provided, Relation,
-    RequestKind, Router, SourceKey, Spec, Table, World,
+    Admission, Answer, Asked, Atom, Catalog, FileReads, Found, Highlights, Inventory, Provided,
+    Relation, RequestKind, Router, SourceKey, Spec, Table, World,
 };
 use nu_engine::eval_ir_call;
 use nu_parser::{
@@ -18,6 +18,7 @@ use nu_parser::{
 };
 use nu_protocol::{
     DeclId, PipelineData, Signals, Span, Value,
+    ast::{Block, Expr, Expression, Traverse},
     engine::{EngineState, SourceRows, Stack, StateWorkingSet},
     ir,
 };
@@ -93,8 +94,7 @@ pub(crate) struct NuCatalog<'a> {
     engine_state: &'a EngineState,
     working_set: &'a StateWorkingSet<'a>,
     stack: &'a Stack,
-    specs: Vec<Arc<Spec>>,
-    user_commands: HashSet<String>,
+    families: Families,
     /// The providers the lowered `extern`s name, by the name they name them.
     providers: HashMap<String, DeclId>,
     published: nu_completion::Published,
@@ -102,6 +102,102 @@ pub(crate) struct NuCatalog<'a> {
     buffer: &'a str,
     /// The signature of the environment providers run in, worked out once it is needed.
     env: OnceLock<u64>,
+}
+
+/// The command families a line may call: the externs written in the completion language, and
+/// the shipped wrappers none of them replaces (their readings share routes, so they are not
+/// keyed by route).
+struct Families {
+    specs: Vec<Arc<Spec>>,
+    /// The commands an `extern` of the language declares.
+    user_commands: HashSet<String>,
+}
+
+impl Families {
+    fn of(declared: &DeclaredExterns) -> Self {
+        let mut specs: Vec<Arc<Spec>> = (shipped_specs().iter())
+            .filter(|spec| !(spec.route().first()).is_some_and(|head| declared.covers(head)))
+            .cloned()
+            .collect();
+        let user_commands = (declared.specs.iter())
+            .filter_map(|spec| spec.route().first().cloned())
+            .collect();
+        specs.extend(declared.specs.iter().cloned());
+        Self {
+            specs,
+            user_commands,
+        }
+    }
+
+    /// The specs of the command `head` names: by name as written, else by its stem
+    /// (`/usr/bin/sudo`, `sudo.exe`).
+    fn of_head(&self, head: &str) -> Vec<&Spec> {
+        let named = |name: &str| -> Vec<&Spec> {
+            (self.specs.iter())
+                .filter(|s| s.route().first().is_some_and(|r| r == name))
+                .map(Arc::as_ref)
+                .collect()
+        };
+        let bare = head.trim_start_matches('^');
+        let exact = named(bare);
+        match exact.is_empty() {
+            true => named(head_stem(bare)),
+            false => exact,
+        }
+    }
+}
+
+/// Families and nothing else: what highlighting asks of a catalog.
+impl Catalog for Families {
+    fn family(&self, head: &str) -> Vec<&Spec> {
+        self.of_head(head)
+    }
+    fn relation(&self, _: &World, _: &str) -> Found<'_> {
+        Found::Missing
+    }
+    fn world(&self, _: &str) -> Admission {
+        Admission::Unresolved
+    }
+}
+
+/// The pieces of the calls in `block` whose commands are declared in the completion language
+/// (or shipped wrappers), and the brackets their sequences pair, by span counted from `base`.
+/// Syntax only: no provider runs, and a call that takes longer than
+/// [`nu_completion::highlight::BUDGET`] is left out.
+pub fn highlight_declared_calls(
+    working_set: &StateWorkingSet,
+    block: &Block,
+    base: usize,
+) -> Highlights {
+    let families = Families::of(&declared_externs(working_set));
+    let of_call = |expression: &Expression| -> Vec<Highlights> {
+        let atoms = match &expression.expr {
+            Expr::ExternalCall(head, args) => cursor::external_words(working_set, head, args, base),
+            Expr::Call(call) if working_set.get_decl(call.decl_id).is_known_external() => {
+                cursor::native_words(working_set, call, base)
+            }
+            _ => return Vec::new(),
+        };
+        let declared = (atoms.first().and_then(|head| head.text))
+            .is_some_and(|head| !families.of_head(head).is_empty());
+        if !declared {
+            return Vec::new();
+        }
+        let deadline = nu_utils::time::Instant::now() + nu_completion::highlight::BUDGET;
+        nu_completion::highlight(&families, &atoms, deadline)
+            .into_iter()
+            .collect()
+    };
+    let mut found = Vec::new();
+    block.flat_map(working_set, &of_call, &mut found);
+    let mut all = Highlights::default();
+    for highlights in found {
+        all.spans.extend(highlights.spans);
+        all.brackets.extend(highlights.brackets);
+    }
+    all.spans.sort_by_key(|h| h.span.start);
+    all.brackets.sort_unstable();
+    all
 }
 
 /// The externs written in the completion language visible in `working_set`, lowered. They are
@@ -135,27 +231,13 @@ impl<'a> NuCatalog<'a> {
         working_set: &'a StateWorkingSet<'a>,
         stack: &'a Stack,
     ) -> Self {
-        // `extern`s written in the completion language replace a shipped wrapper of their
-        // command; their readings share routes, so they are not keyed by route.
         let declared = declared_externs(working_set);
-        let mut user_commands = HashSet::new();
-        let mut specs: Vec<Arc<Spec>> = (shipped_specs().iter())
-            .filter(|spec| !(spec.route().first()).is_some_and(|head| declared.covers(head)))
-            .cloned()
-            .collect();
-        for spec in &declared.specs {
-            if let Some(first) = spec.route().first() {
-                user_commands.insert(first.clone());
-            }
-        }
-        specs.extend(declared.specs.iter().cloned());
         let published = engine_state.inventory.snapshot();
         Self {
             engine_state,
             working_set,
             stack,
-            specs,
-            user_commands,
+            families: Families::of(&declared),
             providers: declared.providers.clone(),
             published,
             buffer: "",
@@ -297,39 +379,21 @@ impl<'a> NuCatalog<'a> {
 
     /// True if any spec (user-exported or shipped) starts with `head`.
     pub(crate) fn has_command(&self, head: &str) -> bool {
-        let bare = head.trim_start_matches('^');
-        let stem = head_stem(bare);
-        self.specs
-            .iter()
-            .any(|s| s.route().first().is_some_and(|r| r == bare || r == stem))
+        !self.families.of_head(head).is_empty()
     }
 
     /// True if an `extern` written in the completion language owns `head`.
     pub(crate) fn is_user_command(&self, head: &str) -> bool {
         let bare = head.trim_start_matches('^');
         let stem = head_stem(bare);
-        self.user_commands.contains(bare) || self.user_commands.contains(stem)
+        let user = &self.families.user_commands;
+        user.contains(bare) || user.contains(stem)
     }
 }
 
 impl Catalog for NuCatalog<'_> {
     fn family(&self, head: &str) -> Vec<&Spec> {
-        let bare = head.trim_start_matches('^');
-        let exact: Vec<&Spec> = self
-            .specs
-            .iter()
-            .filter(|s| s.route().first().is_some_and(|r| r == bare))
-            .map(Arc::as_ref)
-            .collect();
-        if !exact.is_empty() {
-            return exact;
-        }
-        let stem = head_stem(bare);
-        self.specs
-            .iter()
-            .filter(|s| s.route().first().is_some_and(|r| r == stem))
-            .map(Arc::as_ref)
-            .collect()
+        self.families.of_head(head)
     }
 
     fn relation(&self, world: &World, name: &str) -> Found<'_> {

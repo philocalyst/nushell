@@ -22,7 +22,7 @@ mod validation;
 pub use commands::add_cli_context;
 pub use completions::{
     CompletionEngine, NuCompleter, Origin, SemanticSuggestion, SuggestionKind,
-    completion_source_is_active, preview_path, quote, rank,
+    completion_source_is_active, highlight_declared_calls, preview_path, quote, rank,
 };
 pub use config_files::{
     DEFAULT_PROMPTS, eval_config_contents, eval_config_contents_with_kind, eval_default_prompts,
