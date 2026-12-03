@@ -561,9 +561,9 @@ pub struct Signature {
     /// attributes and its other readings.
     #[serde(default)]
     pub extern_meta: Option<Box<ExternMeta>>,
-    /// When a provider's rows go stale, from `@refresh`.
+    /// When a provider's rows go stale, from `@refresh` (boxed: few signatures have one).
     #[serde(default)]
-    pub refresh: Option<RefreshPolicy>,
+    pub refresh: Option<Box<RefreshPolicy>>,
 }
 
 impl PartialEq for Signature {

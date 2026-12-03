@@ -655,8 +655,8 @@ fn refresh_says_when_rows_go_stale() {
     for (attribute, policy) in cases {
         let engine_state = parse_ok(&format!("{attribute}\ndef provider [] {{ [] }}"));
         assert_eq!(
-            signature(&engine_state, "provider").refresh,
-            Some(policy),
+            signature(&engine_state, "provider").refresh.as_deref(),
+            Some(&policy),
             "{attribute}"
         );
     }

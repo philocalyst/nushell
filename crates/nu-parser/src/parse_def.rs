@@ -1101,7 +1101,7 @@ fn handle_special_attributes(
                 }
             },
             "refresh" => match refresh_policy(&value) {
-                Ok(policy) => signature.refresh = Some(policy),
+                Ok(policy) => signature.refresh = Some(Box::new(policy)),
                 Err(err) => working_set.error(err),
             },
             name if EXTERN_ATTRIBUTES.contains(&name) => {
