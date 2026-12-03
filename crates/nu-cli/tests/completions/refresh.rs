@@ -147,6 +147,16 @@ fn refresh_once_runs_a_provider_once() {
     assert_eq!(session.freshness("versions"), ["fresh"]);
 }
 
+/// A declaration made since does not make a provider's rows stale.
+#[test]
+fn a_new_declaration_keeps_once_rows() {
+    let mut session = Session::new(counting("@refresh once"));
+    assert_eq!(session.offered("tool "), ["v1"]);
+    session.run("def unrelated [] { 1 }");
+    assert_eq!(session.offered("tool "), ["v1"]);
+    assert_eq!(session.runs(), 1);
+}
+
 #[test]
 fn refresh_live_runs_a_provider_every_time() {
     let mut session = Session::new(counting("@refresh live"));
