@@ -930,6 +930,8 @@ impl Router<'_> {
         let params: Vec<(String, Vec<String>)> = (table.params.iter())
             .filter_map(|p| Some((p.name.clone(), param(p)?)))
             .collect();
+        // A provider that matched what is typed itself is not narrowed by it again.
+        let mut narrows = false;
         let (rows, source) = match &table.source {
             TableSource::Const(rows) => (Arc::clone(rows), "const".to_owned()),
             TableSource::Provider(name) => {
@@ -948,6 +950,7 @@ impl Router<'_> {
                     section.verdict = Verdict::Empty("refreshing");
                     return;
                 }
+                narrows = self.catalog.narrows(name);
                 (provided.table, name.clone())
             }
         };
@@ -1006,7 +1009,7 @@ impl Router<'_> {
                 let Some(value) = rows.cell(row, column) else {
                     continue;
                 };
-                if !(cx.fits)(typed, value) || !offered.insert(value.to_owned()) {
+                if !(narrows || (cx.fits)(typed, value)) || !offered.insert(value.to_owned()) {
                     continue;
                 }
                 let description = (column != "description")

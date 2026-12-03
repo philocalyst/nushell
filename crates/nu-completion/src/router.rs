@@ -230,6 +230,12 @@ pub trait Catalog {
     ) -> Option<Provided> {
         None
     }
+    /// Whether the provider `name` matches what is typed itself (it is handed the typed text,
+    /// as `token`): its rows are offered as they come, and it is asked even for a word that
+    /// begins like an option.
+    fn narrows(&self, _name: &str) -> bool {
+        false
+    }
     /// The words an unknown subcommand `word` stands for, by the expanding provider `provider`
     /// (`@expand git-aliases`: `co` → `checkout`).
     fn expand(&self, _provider: &str, _word: &str) -> Option<Vec<String>> {
@@ -1312,7 +1318,12 @@ impl<'a> Router<'a> {
         let Some(slot) = positionals.get(taken).copied().or(rest) else {
             return;
         };
-        if !words[hole].is_some_and(|w| w.starts_with('-')) {
+        let narrows = matches!(
+            spec.domain(slot),
+            Some(Domain::Table(TableDomain { source: TableSource::Provider(name), .. }))
+                if self.catalog.narrows(name)
+        );
+        if narrows || !words[hole].is_some_and(|w| w.starts_with('-')) {
             let whole = 0..words[hole].map_or(0, str::len);
             self.answer_value(
                 spec,

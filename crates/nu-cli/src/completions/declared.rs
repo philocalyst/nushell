@@ -262,29 +262,32 @@ impl<'a> NuCatalog<'a> {
     /// of what its answer is kept by: only what it declares, so a provider that takes none is
     /// kept across keystrokes.
     fn asked_key(&self, decl_id: DeclId, asked: &Asked<'_>) -> Option<(String, Vec<String>)> {
-        let signature = self.working_set.get_decl(decl_id).signature();
-        let declared: Vec<&str> = (signature.required_positional.iter())
-            .chain(&signature.optional_positional)
-            .map(|p| p.name.as_str())
-            .chain(signature.named.iter().map(|f| f.long.as_str()))
-            .collect();
         let mut key = Vec::new();
         let span = |key: &mut Vec<String>| {
             key.push(format!("{}..{}", asked.span.start, asked.span.end));
         };
-        if declared.contains(&"token") {
+        if self.declares(decl_id, "token") {
             key.push(asked.typed.to_owned());
             span(&mut key);
         }
-        if declared.contains(&"place") {
+        if self.declares(decl_id, "place") {
             key.extend(asked.words.iter().map(|w| (*w).to_owned()));
             key.push(self.buffer.len().to_string());
             span(&mut key);
         }
-        if declared.contains(&"buffer") {
+        if self.declares(decl_id, "buffer") {
             key.push(self.buffer.to_owned());
         }
         (!key.is_empty()).then(|| ("(asked)".to_owned(), key))
+    }
+
+    /// Whether the provider `decl_id` declares a parameter (positional or flag) `name`.
+    fn declares(&self, decl_id: DeclId, name: &str) -> bool {
+        let signature = self.working_set.get_decl(decl_id).signature();
+        (signature.required_positional.iter())
+            .chain(&signature.optional_positional)
+            .any(|p| p.name == name)
+            || signature.named.iter().any(|f| f.long == name)
     }
 
     /// The provider an `extern` names `name`: the declaration it was lowered with, else the
@@ -384,6 +387,12 @@ impl Catalog for NuCatalog<'_> {
             table: Arc::new(table),
             freshness: fetched.freshness,
         })
+    }
+
+    /// A provider that declares `token` is handed what is typed and matches it itself.
+    fn narrows(&self, name: &str) -> bool {
+        self.provider(name)
+            .is_some_and(|decl_id| self.declares(decl_id, "token"))
     }
 
     /// `@expand PROVIDER`: the provider is handed the word as its parameter `word` if it

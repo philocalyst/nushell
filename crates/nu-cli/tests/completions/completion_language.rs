@@ -386,3 +386,18 @@ fn bare_providers_and_classic_externs() {
     assert_eq!(offered(source, "plain --mode "), ["from-completer"]);
     assert!(why(source, "plain --mode ").contains("no declared completion spec"));
 }
+
+/// A provider handed the token matches it itself: its rows are offered as they come, also for a
+/// word that begins like an option.
+#[test]
+fn providers_handed_the_token_match_it_themselves() {
+    let source = r#"
+        def fuzzy [token: record] {
+            let typed = $token.text | str trim -c '-'
+            [alpha beta gamma -dashed] | where {|it| $it | str contains $typed }
+        }
+        extern tool [-v, target: string@fuzzy.value]
+    "#;
+    assert_eq!(offered(source, "tool lph"), ["alpha"]);
+    assert_eq!(offered(source, "tool -das"), ["-dashed"]);
+}
