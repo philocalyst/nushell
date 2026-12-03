@@ -239,6 +239,27 @@ fn find_and_ffmpeg_read_flags_inside_types() {
     );
 }
 
+/// A quoted `]` in a form's list is one of its words, not the list's end.
+#[test]
+fn a_forms_list_ends_outside_its_quotes() {
+    let source = r#"
+        extern tool [...args: string@(command --until ["]" ";"] --repeat)]
+    "#;
+    let shapes = shapes(source);
+    assert_has(
+        &shapes,
+        &[
+            ("command", "keyword"),
+            ("--until", "flag"),
+            ("[", "list"),
+            ("\"]\"", "string"),
+            ("\";\"", "string"),
+            ("]", "list"),
+            ("--repeat", "flag"),
+        ],
+    );
+}
+
 #[test]
 fn sources_name_their_tables_and_forms() {
     let source = "

@@ -399,8 +399,15 @@ impl<'a> Parts<'a> {
             match text[at] {
                 b'(' | b')' => at += 1,
                 b'[' => {
-                    let close = (text[at..].iter().position(|byte| *byte == b']'))
-                        .map_or(text.len(), |offset| at + offset + 1);
+                    // The list ends at the first `]` outside its quoted words: `["]"]`.
+                    let mut close = at + 1;
+                    while close < text.len() && text[close] != b']' {
+                        close = match text[close] {
+                            byte if byte.is_ascii_whitespace() || byte == b',' => close + 1,
+                            _ => word_end(&text, close),
+                        };
+                    }
+                    let close = (close + 1).min(text.len());
                     self.words(Span::new(span.start + at, span.start + close));
                     at = close;
                 }
