@@ -248,7 +248,8 @@ fn untraced(working_set: &StateWorkingSet, block: &Block, depth: usize) -> bool 
 }
 
 /// What a source called `name` is known by: its name and, for a custom command, a fingerprint
-/// of its definition, so that a changed definition is asked again.
+/// of its definition (its body and the names and shapes of its parameters), so that a changed
+/// definition is asked again.
 pub(crate) fn source_name(working_set: &StateWorkingSet, decl_id: DeclId, name: &str) -> String {
     let decl = working_set.get_decl(decl_id);
     let Some(block_id) = decl.block_id() else {
@@ -259,34 +260,55 @@ pub(crate) fn source_name(working_set: &StateWorkingSet, decl_id: DeclId, name: 
     if let Some(span) = block.span {
         working_set.get_span_contents(span).hash(&mut hasher);
     }
-    format!("{:?}", decl.signature()).hash(&mut hasher);
+    let signature = working_set.get_decl_signature_shared(decl_id);
+    let positionals = (signature.required_positional.iter())
+        .chain(&signature.optional_positional)
+        .chain(&signature.rest_positional);
+    for positional in positionals {
+        positional.name.hash(&mut hasher);
+        positional.shape.to_string().hash(&mut hasher);
+    }
+    for flag in &signature.named {
+        (&flag.long, flag.short).hash(&mut hasher);
+        flag.arg.as_ref().map(ToString::to_string).hash(&mut hasher);
+    }
     format!("{name}#{:x}", hasher.finish())
 }
 
-/// A signature of the environment sources run in: the commands in scope, the configuration and
-/// the environment variables, but not those that change at every prompt.
+/// A signature of the environment sources run in: the configuration and the environment
+/// variables, but not those that change at every prompt. The variables are combined in any
+/// order, so nothing is sorted or copied.
 pub(crate) fn env_signature(engine_state: &EngineState, stack: &Stack) -> u64 {
     let mut hasher = DefaultHasher::new();
-    engine_state.num_decls().hash(&mut hasher);
     engine_state.config_epoch().hash(&mut hasher);
-    let mut vars: Vec<(String, String)> = (stack.get_env_vars(engine_state).into_iter())
-        .filter(|(name, _)| !VOLATILE.contains(&name.as_str()))
-        .filter_map(|(name, value)| Some((name, text_of(&value)?)))
-        .collect();
-    vars.sort();
+    let mut vars = 0u64;
+    for (name, value) in stack.get_env_vars(engine_state) {
+        if VOLATILE.contains(&name.as_str()) {
+            continue;
+        }
+        let mut var = DefaultHasher::new();
+        name.hash(&mut var);
+        if hash_text(&value, &mut var) {
+            vars = vars.wrapping_add(var.finish());
+        }
+    }
     vars.hash(&mut hasher);
     hasher.finish()
 }
 
-/// The text of a variable's value, if it is text or a list of texts (`PATH`).
-fn text_of(value: &Value) -> Option<String> {
+/// Hash the text of a variable's value, if it is text or a list of texts (`PATH`); whether it
+/// was.
+fn hash_text(value: &Value, hasher: &mut DefaultHasher) -> bool {
     match value {
         Value::List { vals, .. } => {
-            let texts: Option<Vec<String>> = vals.iter().map(text_of).collect();
-            texts.map(|texts| texts.join("\u{1f}"))
+            vals.len().hash(hasher);
+            vals.iter().all(|value| hash_text(value, hasher))
         }
-        Value::String { val, .. } => Some(val.clone()),
-        _ => None,
+        Value::String { val, .. } => {
+            val.hash(hasher);
+            true
+        }
+        _ => false,
     }
 }
 
