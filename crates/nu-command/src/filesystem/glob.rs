@@ -316,6 +316,10 @@ impl Command for Glob {
             ));
         }
 
+        if let Ok(cwd) = engine_state.cwd(Some(stack)) {
+            super::util::record_glob_read(engine_state, cwd.as_std_path(), &glob_pattern);
+        }
+
         match nu_experimental::DC_GLOB.get() {
             true => {
                 let ignore_case = call.has_flag(engine_state, stack, "ignore-case")?;

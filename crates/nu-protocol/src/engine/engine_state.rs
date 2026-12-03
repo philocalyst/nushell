@@ -5,9 +5,9 @@ use crate::{
     ast::{Block, Expr, Traverse},
     debugger::{Debugger, NoopDebugger},
     engine::{
-        CachedFile, Command, DEFAULT_OVERLAY_NAME, EnvName, EnvVars, JobOutput, JobOutputWriter,
-        OverlayFrame, PromptState, ScopeFrame, Stack, StateDelta, StateWorkingSet, Variable,
-        VisibilityStack,
+        CachedFile, Command, CompletionState, DEFAULT_OVERLAY_NAME, EnvName, EnvVars, JobOutput,
+        JobOutputWriter, OverlayFrame, PromptState, ScopeFrame, Stack, StateDelta, StateWorkingSet,
+        Variable, VisibilityStack,
         description::{Doccomments, build_desc},
         signature_cache::SignatureCache,
     },
@@ -161,6 +161,12 @@ pub struct EngineState {
     pub(super) completion_exports: Arc<Vec<CompletionExport>>,
     /// Session-scoped completion world inventory (relations, worlds, admissions).
     pub inventory: nu_completion::Inventory,
+    /// What completion keeps for the session: its sources' rows, and what it derives from the
+    /// declarations in scope.
+    pub completion: CompletionState,
+    /// Where the files this state's runs read are noted, while completion watches a provider
+    /// run (see [`EngineState::record_file_read`]).
+    file_reads: Option<nu_completion::FileReads>,
     pub spans: Arc<Vec<Span>>,
     doccomments: Doccomments,
     /// Use [`Arc::make_mut`] to change it.
@@ -315,6 +321,8 @@ impl EngineState {
             type_aliases: Arc::new(vec![]),
             completion_exports: Arc::new(vec![]),
             inventory: nu_completion::Inventory::default(),
+            completion: CompletionState::default(),
+            file_reads: None,
             spans: Arc::new(vec![Span::unknown()]),
             doccomments: Doccomments::new(),
             // make sure we have some default overlay:
@@ -414,6 +422,21 @@ impl EngineState {
 
     pub fn set_signals(&mut self, signals: Signals) {
         self.signals = signals;
+    }
+
+    /// Note in `reads` every file that runs on this state read, as [`Self::record_file_read`]
+    /// is told.
+    pub fn watch_file_reads(&mut self, reads: nu_completion::FileReads) {
+        self.file_reads = Some(reads);
+    }
+
+    /// Note that `path` was read, by a command that reads files (`open`, `ls`, `glob`), for
+    /// whoever watches what this state's runs read: completion stamps them, and offers a
+    /// provider's rows again when one changes.
+    pub fn record_file_read(&self, path: &std::path::Path) {
+        if let Some(reads) = &self.file_reads {
+            reads.record(path);
+        }
     }
 
     /// Merges a `StateDelta` onto the current state. These deltas come from a system, like the parser, that

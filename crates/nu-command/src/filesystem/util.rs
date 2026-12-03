@@ -4,10 +4,25 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode},
 };
+use nu_protocol::engine::EngineState;
 use std::{
     error::Error,
     io::{self, Write},
+    path::{Path, PathBuf},
 };
+
+/// Note, for whoever watches what a run reads (completion's providers), the directory a glob
+/// `pattern` lists from: its leading components without glob characters, under `cwd`.
+pub fn record_glob_read(engine_state: &EngineState, cwd: &Path, pattern: &str) {
+    let mut base = PathBuf::new();
+    for component in Path::new(pattern).components() {
+        if nu_glob::is_glob(&component.as_os_str().to_string_lossy()) {
+            break;
+        }
+        base.push(component);
+    }
+    engine_state.record_file_read(&nu_path::expand_path_with(base, cwd, true));
+}
 
 pub fn try_interaction(
     interactive: bool,
