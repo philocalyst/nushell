@@ -439,6 +439,14 @@ impl EngineState {
         }
     }
 
+    /// Note that the whole tree below the directory `path` was read (`glob **/*`), as
+    /// [`Self::record_file_read`] notes a file or a directory's entries.
+    pub fn record_tree_read(&self, path: &std::path::Path) {
+        if let Some(reads) = &self.file_reads {
+            reads.record_tree(path);
+        }
+    }
+
     /// Merges a `StateDelta` onto the current state. These deltas come from a system, like the parser, that
     /// creates a new set of definitions and visible symbols in the current scope. We make this transactional
     /// as there are times when we want to run the parser and immediately throw away the results (namely:

@@ -10,10 +10,10 @@
 //!
 //! How long rows stay fresh is the source's [`Refresh`]: a provider's `@refresh`, or by default
 //! as long as the files it reads (`open`, `ls`, `glob`) do not change, or [`UNTRACED_TTL`] when
-//! it runs an external command or reads what cannot be traced.
+//! it runs an external command, reads what cannot be traced, or reads more files than are.
 
 use super::{EVALUATION_STACK_SIZE, host};
-use nu_completion::{FileReads, Freshness, Kept, Refresh, SourceKey, TableCache, Ticket};
+use nu_completion::{FileRead, FileReads, Freshness, Kept, Refresh, SourceKey, TableCache, Ticket};
 use nu_protocol::{
     DeclId, Purity, RefreshPolicy, Value,
     ast::{Block, Expr, Traverse},
@@ -114,9 +114,9 @@ struct Running {
 }
 
 impl Running {
-    fn finish(mut self, fetched: Option<(SourceRows, Refresh, Vec<std::path::PathBuf>)>) {
+    fn finish(mut self, fetched: Option<(SourceRows, Refresh, Option<Vec<FileRead>>)>) {
         if let Some(ticket) = self.ticket.take() {
-            self.cache.finish(ticket, fetched);
+            self.cache.finish(ticket, fetched, UNTRACED_TTL);
         }
     }
 }
@@ -124,7 +124,7 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         if let Some(ticket) = self.ticket.take() {
-            self.cache.finish(ticket, None);
+            self.cache.finish(ticket, None, UNTRACED_TTL);
         }
     }
 }
@@ -163,7 +163,7 @@ fn spawn(
             };
             running.finish(
                 rows.map(|rows| (refresh(&rows), rows))
-                    .map(|(refresh, rows)| (rows, refresh, reads.paths())),
+                    .map(|(refresh, rows)| (rows, refresh, reads.traced())),
             );
         });
 }

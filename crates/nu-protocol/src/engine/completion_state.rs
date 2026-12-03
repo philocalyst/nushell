@@ -1,4 +1,5 @@
 use crate::Value;
+pub use nu_completion::{FileRead, FileReads};
 use std::{
     any::Any,
     fmt,

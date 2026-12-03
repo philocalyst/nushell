@@ -29,6 +29,8 @@ use std::{
 const CAPACITY: usize = 256;
 /// The most entries of a watched directory stamped, at any depth.
 const DIRECTORY_ENTRIES: usize = 2_048;
+/// The most files a run is traced reading; past it, its reads are not traced at all.
+const TRACED_READS: usize = 64;
 
 /// When the rows a source gave go stale. Whatever it says, a change to a file the source was
 /// seen to read makes them stale too.
@@ -61,6 +63,20 @@ impl Refresh {
         match self {
             Self::Watch { paths, .. } => paths,
             _ => &[],
+        }
+    }
+
+    /// This refresh for rows whose reads could not be traced: they go stale after `ttl` at
+    /// the latest.
+    pub fn untraced(self, ttl: Duration) -> Self {
+        match self {
+            Self::Once => Self::Ttl(ttl),
+            Self::Ttl(own) => Self::Ttl(own.min(ttl)),
+            Self::Watch { paths, ttl: own } => Self::Watch {
+                paths,
+                ttl: Some(own.map_or(ttl, |own| own.min(ttl))),
+            },
+            Self::Live => Self::Live,
         }
     }
 }
@@ -110,48 +126,89 @@ impl fmt::Display for SourceKey {
     }
 }
 
-/// The files a run reads, as the commands that read them say (`open`, `ls`, `glob`).
+/// A file or directory a run read, and whether it read the whole tree below a directory
+/// (`glob **/*`) or only what the directory holds (`ls`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRead {
+    pub path: PathBuf,
+    pub deep: bool,
+}
+
+#[derive(Debug, Default)]
+struct Reads {
+    reads: Vec<FileRead>,
+    /// More were read than are traced.
+    overflowed: bool,
+}
+
+/// The files a run reads, as the commands that read them say (`open`, `ls`, `glob`). At most
+/// [`TRACED_READS`] are traced; a run that reads more is not traced at all.
 #[derive(Debug, Clone, Default)]
-pub struct FileReads(Arc<Mutex<Vec<PathBuf>>>);
+pub struct FileReads(Arc<Mutex<Reads>>);
 
 impl FileReads {
-    /// Note that `path` was read.
+    /// Note that `path` was read: a file, or what a directory holds.
     pub fn record(&self, path: &Path) {
+        self.note(path, false);
+    }
+
+    /// Note that the tree below `path` was read.
+    pub fn record_tree(&self, path: &Path) {
+        self.note(path, true);
+    }
+
+    fn note(&self, path: &Path, deep: bool) {
         let mut reads = lock(&self.0);
-        if !reads.iter().any(|read| read == path) {
-            reads.push(path.to_owned());
+        if reads.overflowed {
+            return;
+        }
+        if let Some(read) = reads.reads.iter_mut().find(|read| read.path == path) {
+            read.deep |= deep;
+        } else if reads.reads.len() >= TRACED_READS {
+            reads.overflowed = true;
+            reads.reads = Vec::new();
+        } else {
+            reads.reads.push(FileRead {
+                path: path.to_owned(),
+                deep,
+            });
         }
     }
 
-    /// The files read so far.
-    pub fn paths(&self) -> Vec<PathBuf> {
-        lock(&self.0).clone()
+    /// The files read so far, or `None` when more were read than are traced.
+    pub fn traced(&self) -> Option<Vec<FileRead>> {
+        let reads = lock(&self.0);
+        (!reads.overflowed).then(|| reads.reads.clone())
     }
 }
 
 /// A file or directory as it was when rows were fetched: its modification time and size, and
-/// for a directory those of what it holds.
+/// for a directory those of what it holds (`deep`: at any depth).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stamp {
     path: PathBuf,
+    deep: bool,
     seen: Option<u64>,
 }
 
 impl Stamp {
-    fn of(path: &Path) -> Self {
+    fn of(read: FileRead) -> Self {
+        let seen = seen(&read.path, read.deep);
         Self {
-            path: path.to_owned(),
-            seen: seen(path),
+            path: read.path,
+            deep: read.deep,
+            seen,
         }
     }
 
     fn changed(&self) -> bool {
-        seen(&self.path) != self.seen
+        seen(&self.path, self.deep) != self.seen
     }
 }
 
-/// A fingerprint of `path` as it is now, `None` if it is not there.
-fn seen(path: &Path) -> Option<u64> {
+/// A fingerprint of `path` as it is now, `None` if it is not there: of a directory, its own
+/// metadata and its entries', those of its subdirectories too when `deep`.
+fn seen(path: &Path, deep: bool) -> Option<u64> {
     let metadata = std::fs::metadata(path).ok()?;
     let mut hasher = DefaultHasher::new();
     stamp_into(&metadata, &mut hasher);
@@ -172,7 +229,7 @@ fn seen(path: &Path) -> Option<u64> {
                 entry.hash(&mut hasher);
                 if let Ok(metadata) = std::fs::symlink_metadata(&entry) {
                     stamp_into(&metadata, &mut hasher);
-                    if metadata.is_dir() {
+                    if deep && metadata.is_dir() {
                         pending.push(entry);
                     }
                 }
@@ -232,14 +289,38 @@ struct Entry<V> {
     request: u64,
 }
 
+/// How fresh an entry is, as far as can be told without touching the file system.
+enum Timely {
+    Fresh,
+    Stale,
+    /// Fresh unless one of these changed: checked outside the cache's lock.
+    Unless(Vec<Stamp>),
+}
+
+impl Timely {
+    fn is_fresh(self) -> bool {
+        match self {
+            Self::Fresh => true,
+            Self::Stale => false,
+            Self::Unless(stamps) => !stamps.iter().any(Stamp::changed),
+        }
+    }
+}
+
 impl<V> Entry<V> {
-    fn is_fresh(&self, request: u64) -> bool {
+    fn timely(&self, request: u64) -> Timely {
         match &self.refresh {
-            Refresh::Live => self.request == request,
-            refresh => {
-                refresh.ttl().is_none_or(|ttl| self.fetched.elapsed() < ttl)
-                    && !self.stamps.iter().any(Stamp::changed)
+            Refresh::Live if self.request == request => Timely::Fresh,
+            Refresh::Live => Timely::Stale,
+            refresh
+                if refresh
+                    .ttl()
+                    .is_some_and(|ttl| self.fetched.elapsed() >= ttl) =>
+            {
+                Timely::Stale
             }
+            _ if self.stamps.is_empty() => Timely::Fresh,
+            _ => Timely::Unless(self.stamps.clone()),
         }
     }
 }
@@ -326,11 +407,19 @@ impl<V: Clone> TableCache<V> {
         if let Some(run) = inner.runs.get_mut(key) {
             run.wanted = request;
         }
-        match inner.entries.get(key) {
-            Some(entry) if entry.is_fresh(request) => Kept::Fresh(entry.value.clone()),
-            Some(entry) if entry.refresh == Refresh::Live => Kept::Missing,
-            Some(entry) => Kept::Stale(entry.value.clone()),
-            None => Kept::Missing,
+        let Some(entry) = inner.entries.get(key) else {
+            return Kept::Missing;
+        };
+        let (value, live, timely) = (
+            entry.value.clone(),
+            entry.refresh == Refresh::Live,
+            entry.timely(request),
+        );
+        drop(inner);
+        match timely.is_fresh() {
+            true => Kept::Fresh(value),
+            false if live => Kept::Missing,
+            false => Kept::Stale(value),
         }
     }
 
@@ -358,8 +447,36 @@ impl<V: Clone> TableCache<V> {
     }
 
     /// End the run of `ticket`, keeping what it fetched, if anything, as `refresh` says, with the
-    /// files it `read` stamped. A cancelled run keeps nothing.
-    pub fn finish(&self, ticket: Ticket, fetched: Option<(V, Refresh, Vec<PathBuf>)>) {
+    /// files it read stamped (`None`: its reads were not traced, so the rows go stale after
+    /// `untraced` at the latest). A cancelled run keeps nothing.
+    pub fn finish(
+        &self,
+        ticket: Ticket,
+        fetched: Option<(V, Refresh, Option<Vec<FileRead>>)>,
+        untraced: Duration,
+    ) {
+        // Stamping touches the file system: done before the lock is taken.
+        let fetched = fetched
+            .filter(|_| !ticket.cancel.load(Ordering::Relaxed))
+            .map(|(value, refresh, reads)| {
+                let refresh = match reads.is_some() {
+                    true => refresh,
+                    false => refresh.untraced(untraced),
+                };
+                let mut watched: Vec<FileRead> = (refresh.paths().iter())
+                    .map(|path| FileRead {
+                        path: path.clone(),
+                        deep: true,
+                    })
+                    .collect();
+                for read in reads.into_iter().flatten() {
+                    if !watched.iter().any(|seen| seen.path == read.path) {
+                        watched.push(read);
+                    }
+                }
+                let stamps: Vec<Stamp> = watched.into_iter().map(Stamp::of).collect();
+                (value, refresh, stamps)
+            });
         let mut inner = self.inner();
         let wanted = match inner.runs.get(&ticket.key) {
             Some(run) if Arc::ptr_eq(&run.cancel, &ticket.cancel) => {
@@ -369,13 +486,9 @@ impl<V: Clone> TableCache<V> {
             }
             _ => None,
         };
-        if let (Some(wanted), Some((value, refresh, read))) = (wanted, fetched)
+        if let (Some(wanted), Some((value, refresh, stamps))) = (wanted, fetched)
             && !ticket.cancel.load(Ordering::Relaxed)
         {
-            let stamps = (refresh.paths().iter())
-                .chain(&read)
-                .map(|path| Stamp::of(path))
-                .collect();
             if inner.entries.len() >= CAPACITY && !inner.entries.contains_key(&ticket.key) {
                 let oldest = (inner.entries.iter())
                     .min_by_key(|(_, entry)| entry.fetched)
@@ -467,46 +580,50 @@ impl<V: Clone> TableCache<V> {
     pub fn freshness(&self, key: &SourceKey) -> Option<Freshness> {
         let inner = self.inner();
         let running = inner.runs.contains_key(key);
-        match inner.entries.get(key) {
-            _ if running => Some(Freshness::Refreshing),
-            Some(entry) if entry.refresh == Refresh::Live => Some(Freshness::Live),
-            Some(entry) if entry.is_fresh(inner.request) => Some(Freshness::Fresh),
-            Some(_) => Some(Freshness::Stale),
-            None => None,
-        }
+        let entry = inner.entries.get(key)?;
+        let (live, timely) = (entry.refresh == Refresh::Live, entry.timely(inner.request));
+        drop(inner);
+        Some(freshness(running, live, timely))
     }
 
     /// Every source kept or running, the most recently fetched first.
     pub fn entries(&self) -> Vec<CacheEntry> {
         let inner = self.inner();
-        let mut out: Vec<CacheEntry> = (inner.entries.iter())
-            .map(|(key, entry)| CacheEntry {
-                key: key.clone(),
-                freshness: match () {
-                    _ if inner.runs.contains_key(key) => Freshness::Refreshing,
-                    _ if entry.refresh == Refresh::Live => Freshness::Live,
-                    _ if entry.is_fresh(inner.request) => Freshness::Fresh,
-                    _ => Freshness::Stale,
-                },
-                refresh: entry.refresh.clone(),
-                age: Some(entry.fetched.elapsed()),
-                watched: entry.stamps.iter().map(|s| s.path.clone()).collect(),
+        let kept: Vec<(CacheEntry, bool, Timely)> = (inner.entries.iter())
+            .map(|(key, entry)| {
+                let shown = CacheEntry {
+                    key: key.clone(),
+                    freshness: Freshness::Fresh,
+                    refresh: entry.refresh.clone(),
+                    age: Some(entry.fetched.elapsed()),
+                    watched: entry.stamps.iter().map(|s| s.path.clone()).collect(),
+                };
+                (
+                    shown,
+                    inner.runs.contains_key(key),
+                    entry.timely(inner.request),
+                )
             })
             .collect();
-        out.sort_by_key(|entry| entry.age);
-        for key in inner
-            .runs
-            .keys()
-            .filter(|k| !inner.entries.contains_key(*k))
-        {
-            out.push(CacheEntry {
+        let running: Vec<CacheEntry> = (inner.runs.keys())
+            .filter(|key| !inner.entries.contains_key(*key))
+            .map(|key| CacheEntry {
                 key: key.clone(),
                 freshness: Freshness::Refreshing,
                 refresh: Refresh::Once,
                 age: None,
                 watched: Vec::new(),
-            });
-        }
+            })
+            .collect();
+        drop(inner);
+        let mut out: Vec<CacheEntry> = (kept.into_iter())
+            .map(|(mut shown, running, timely)| {
+                shown.freshness = freshness(running, shown.refresh == Refresh::Live, timely);
+                shown
+            })
+            .collect();
+        out.sort_by_key(|entry| entry.age);
+        out.extend(running);
         out
     }
 
@@ -523,9 +640,21 @@ impl<V: Clone> TableCache<V> {
     }
 }
 
+/// How fresh an entry is shown: refreshing while a run for it goes, live if never kept.
+fn freshness(running: bool, live: bool, timely: Timely) -> Freshness {
+    match () {
+        _ if running => Freshness::Refreshing,
+        _ if live => Freshness::Live,
+        _ if timely.is_fresh() => Freshness::Fresh,
+        _ => Freshness::Stale,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const UNTRACED: Duration = Duration::from_secs(2);
 
     fn key(source: &str) -> SourceKey {
         SourceKey {
@@ -538,7 +667,7 @@ mod tests {
 
     fn fetch(cache: &TableCache<u32>, key: &SourceKey, value: u32, refresh: Refresh) {
         let ticket = cache.start(key).expect("not running");
-        cache.finish(ticket, Some((value, refresh, Vec::new())));
+        cache.finish(ticket, Some((value, refresh, Some(Vec::new()))), UNTRACED);
     }
 
     #[test]
@@ -566,7 +695,7 @@ mod tests {
         assert_eq!(cache.freshness(&key("ttl")), Some(Freshness::Refreshing));
         // A second asker does not start another run.
         assert!(cache.start(&key("ttl")).is_none());
-        cache.finish(ticket, Some((2, ttl, Vec::new())));
+        cache.finish(ticket, Some((2, ttl, Some(Vec::new()))), UNTRACED);
         assert_eq!(cache.kept(&key("ttl")), Kept::Fresh(2));
     }
 
@@ -579,7 +708,11 @@ mod tests {
         std::fs::write(&file, "1").expect("written");
         let cache = TableCache::default();
         let ticket = cache.start(&key("read")).expect("a run");
-        cache.finish(ticket, Some((1, Refresh::Once, vec![file.clone()])));
+        let read = FileRead {
+            path: file.clone(),
+            deep: false,
+        };
+        cache.finish(ticket, Some((1, Refresh::Once, Some(vec![read]))), UNTRACED);
         let watched = Refresh::Watch {
             paths: vec![dir.join("refs")],
             ttl: None,
@@ -592,6 +725,43 @@ mod tests {
         assert_eq!(cache.kept(&key("read")), Kept::Stale(1));
         assert_eq!(cache.kept(&key("watch")), Kept::Stale(1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_listed_directory_is_stamped_one_level_deep() {
+        let dir =
+            std::env::temp_dir().join(format!("nu-completion-shallow-{}", std::process::id()));
+        let inner = dir.join("nested").join("inner");
+        std::fs::create_dir_all(&inner).expect("a directory");
+        let cache = TableCache::default();
+        for (name, deep) in [("listed", false), ("tree", true)] {
+            let ticket = cache.start(&key(name)).expect("a run");
+            let read = FileRead {
+                path: dir.clone(),
+                deep,
+            };
+            cache.finish(ticket, Some((1, Refresh::Once, Some(vec![read]))), UNTRACED);
+        }
+        // Changes what `nested/inner` holds, not what `dir` or `nested` do.
+        std::fs::write(inner.join("deeper"), "x").expect("written");
+        assert_eq!(cache.kept(&key("listed")), Kept::Fresh(1));
+        assert_eq!(cache.kept(&key("tree")), Kept::Stale(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_that_reads_too_much_is_not_traced() {
+        let reads = FileReads::default();
+        for i in 0..=TRACED_READS {
+            reads.record(Path::new(&format!("/nowhere/{i}")));
+        }
+        assert_eq!(reads.traced(), None);
+        let cache = TableCache::default();
+        let ticket = cache.start(&key("many")).expect("a run");
+        cache.finish(ticket, Some((1, Refresh::Once, reads.traced())), UNTRACED);
+        let entry = cache.entries().pop().expect("kept");
+        assert_eq!(entry.refresh, Refresh::Ttl(UNTRACED));
+        assert!(entry.watched.is_empty());
     }
 
     #[test]
@@ -608,7 +778,7 @@ mod tests {
         assert!(old.cancel.load(Ordering::Relaxed));
         assert!(!kept.cancel.load(Ordering::Relaxed));
         // What a cancelled run fetched is not kept.
-        cache.finish(old, Some((1, Refresh::Once, Vec::new())));
+        cache.finish(old, Some((1, Refresh::Once, Some(Vec::new()))), UNTRACED);
         assert_eq!(cache.kept(&key("old")), Kept::Missing);
         // Waiting for what the request is owed ends when its run finishes.
         let seen = cache.runs_finished();
@@ -617,7 +787,7 @@ mod tests {
             std::thread::spawn(move || cache.wait_for_runs(second, seen, Duration::from_secs(5)))
         };
         std::thread::sleep(Duration::from_millis(20));
-        cache.finish(kept, Some((2, Refresh::Once, Vec::new())));
+        cache.finish(kept, Some((2, Refresh::Once, Some(Vec::new()))), UNTRACED);
         assert!(waiter.join().expect("joined"));
         assert_eq!(cache.kept(&key("kept")), Kept::Fresh(2));
         assert!(!cache.owes(second));

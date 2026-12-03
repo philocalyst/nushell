@@ -328,6 +328,10 @@ fn one_completer_streams_provisionally_and_asks_again() {
     assert!(provisional, "the streaming answer was offered as final");
     session.write("version", "v2");
     let (second, provisional) = settled(&mut completer, "tool ");
-    assert_eq!(second, ["v2"], "a live source was answered from the first request");
+    assert_eq!(
+        second,
+        ["v2"],
+        "a live source was answered from the first request"
+    );
     assert!(provisional);
 }

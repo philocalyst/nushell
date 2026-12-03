@@ -12,16 +12,26 @@ use std::{
 };
 
 /// Note, for whoever watches what a run reads (completion's providers), the directory a glob
-/// `pattern` lists from: its leading components without glob characters, under `cwd`.
+/// `pattern` lists from: its leading components without glob characters, under `cwd`. A
+/// pattern that matches below that directory (`**`, `*/x`) reads the tree below it, any other
+/// only what the directory holds.
 pub fn record_glob_read(engine_state: &EngineState, cwd: &Path, pattern: &str) {
     let mut base = PathBuf::new();
-    for component in Path::new(pattern).components() {
-        if nu_glob::is_glob(&component.as_os_str().to_string_lossy()) {
+    let mut components = Path::new(pattern).components();
+    let mut deep = false;
+    while let Some(component) = components.next() {
+        let text = component.as_os_str().to_string_lossy();
+        if nu_glob::is_glob(&text) {
+            deep = text.contains("**") || components.next().is_some();
             break;
         }
         base.push(component);
     }
-    engine_state.record_file_read(&nu_path::expand_path_with(base, cwd, true));
+    let base = nu_path::expand_path_with(base, cwd, true);
+    match deep {
+        true => engine_state.record_tree_read(&base),
+        false => engine_state.record_file_read(&base),
+    }
 }
 
 pub fn try_interaction(
@@ -110,5 +120,34 @@ fn get_interactive_confirmation(prompt: String) -> Result<bool, Box<dyn Error>> 
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nu_protocol::engine::{FileRead, FileReads};
+
+    #[test]
+    fn a_glob_read_is_deep_only_when_it_descends() {
+        let mut engine_state = EngineState::new();
+        let cwd = Path::new("/work");
+        let reads = FileReads::default();
+        engine_state.watch_file_reads(reads.clone());
+        record_glob_read(&engine_state, cwd, "src/*.rs");
+        record_glob_read(&engine_state, cwd, "crates/**/*.toml");
+        record_glob_read(&engine_state, cwd, "docs/*/index.md");
+        let read = |path: &str, deep| FileRead {
+            path: cwd.join(path),
+            deep,
+        };
+        assert_eq!(
+            reads.traced(),
+            Some(vec![
+                read("src", false),
+                read("crates", true),
+                read("docs", true)
+            ])
+        );
     }
 }
