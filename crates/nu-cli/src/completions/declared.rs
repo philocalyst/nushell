@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 
 use nu_completion::{
     Admission, Answer, Asked, Atom, Catalog, FileReads, Found, Grammar, Inventory, Provided,
-    Relation, Router, SourceKey, Spec, Table, World,
+    Relation, RequestKind, Router, SourceKey, Spec, Table, World,
 };
 use nu_engine::eval_ir_call;
 use nu_parser::{
@@ -855,7 +855,9 @@ pub(crate) fn answer_line(
     line: &str,
     cursor_pos: usize,
 ) -> Option<Answer> {
-    // A script asked: it waits for the providers it needs, whatever the line editor would.
+    // A script asked: it waits for the providers it needs, whatever the line editor would, and
+    // its request is its own, so live sources run again and the line editor's runs go on.
+    let _request = (engine_state.completion.tables).begin_request(RequestKind::Script);
     crate::completions::host::patiently(|| answer_line_now(engine_state, stack, line, cursor_pos))
 }
 

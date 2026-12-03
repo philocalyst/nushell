@@ -156,6 +156,16 @@ fn refresh_live_runs_a_provider_every_time() {
     assert_eq!(session.previewed("tool "), ["v1 live"]);
 }
 
+/// Each `completion preview` is a request of its own: a live source runs for every one.
+#[test]
+fn refresh_live_runs_for_every_preview() {
+    let mut session = Session::new(counting("@refresh live"));
+    assert_eq!(session.previewed("tool "), ["v1 live"]);
+    session.write("version", "v2");
+    assert_eq!(session.previewed("tool "), ["v2 live"]);
+    assert_eq!(session.runs(), 2);
+}
+
 #[test]
 fn refresh_after_a_time_to_live() {
     let session = Session::new(counting("@refresh 300ms"));

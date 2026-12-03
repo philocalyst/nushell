@@ -24,7 +24,10 @@ pub use earley::{
 };
 pub use grammar::{Alphabet, Captured, Completion as GrammarCompletion, Grammar, Input, Pool};
 pub use pack::{Change, Generated, Route};
-pub use refresh::{CacheEntry, FileRead, FileReads, Kept, Refresh, SourceKey, TableCache, Ticket};
+pub use refresh::{
+    CacheEntry, FileRead, FileReads, Kept, Refresh, Request, RequestKind, SourceKey, TableCache,
+    Ticket,
+};
 pub use router::{
     Admission, Answer, Asked, Atom, Catalog, Deferred, Found, Freshness, Inventory, Note, Offer,
     Owner, Part, Provided, Published, Relation, RelationError, Router, Section, Unpublished,

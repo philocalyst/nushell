@@ -7,20 +7,24 @@
 //! change to any of them makes the rows stale.
 //!
 //! Stale rows are still offered while a run fetches them again in the background
-//! (stale-while-revalidate). A run that nobody asked for since a newer request began is
-//! cancelled ([`TableCache::cancel_unwanted`]). Whoever answers a request may wait for the runs
-//! it is owed ([`TableCache::wait_for_runs`]) and answer again with their rows.
+//! (stale-while-revalidate). Lookups belong to the [`Request`] begun on their thread: the line
+//! editor's requests supersede one another, and a run that no line editor request asked for
+//! since a newer one began, and no script's request is waiting for, is cancelled
+//! ([`Request::cancel_unwanted`]). A script's request (`completion preview`, a blocking
+//! completion) never cancels the line editor's runs. Whoever answers a request may wait for the
+//! runs it is owed ([`Request::wait_for_runs`]) and answer again with their rows.
 
 use crate::router::Freshness;
 use nu_utils::time::Instant;
 use std::{
+    cell::Cell,
     collections::HashMap,
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -285,8 +289,8 @@ struct Entry<V> {
     fetched: Instant,
     refresh: Refresh,
     stamps: Vec<Stamp>,
-    /// The request whose run fetched it: live rows serve only that request.
-    request: u64,
+    /// The requests that wanted the run that fetched it: live rows serve only those.
+    requests: Vec<u64>,
 }
 
 /// How fresh an entry is, as far as can be told without touching the file system.
@@ -310,7 +314,7 @@ impl Timely {
 impl<V> Entry<V> {
     fn timely(&self, request: u64) -> Timely {
         match &self.refresh {
-            Refresh::Live if self.request == request => Timely::Fresh,
+            Refresh::Live if self.requests.contains(&request) => Timely::Fresh,
             Refresh::Live => Timely::Stale,
             refresh
                 if refresh
@@ -327,17 +331,69 @@ impl<V> Entry<V> {
 
 struct Run {
     cancel: Arc<AtomicBool>,
-    /// The last request that wanted what the run fetches.
-    wanted: u64,
+    /// The last line editor request that wanted what the run fetches, 0 if none.
+    editor: u64,
+    /// The scripts' requests, still going, that wanted it.
+    scripts: Vec<u64>,
+}
+
+impl Run {
+    fn want(&mut self, current: Current) {
+        match current.kind {
+            RequestKind::Editor => self.editor = self.editor.max(current.id),
+            RequestKind::Script if !self.scripts.contains(&current.id) => {
+                self.scripts.push(current.id)
+            }
+            RequestKind::Script => {}
+        }
+    }
+
+    fn is_wanted_by(&self, current: Current) -> bool {
+        match current.kind {
+            RequestKind::Editor => self.editor >= current.id,
+            RequestKind::Script => self.scripts.contains(&current.id),
+        }
+    }
 }
 
 struct Inner<V> {
     entries: HashMap<SourceKey, Entry<V>>,
     runs: HashMap<SourceKey, Run>,
-    /// The request being answered.
-    request: u64,
+    /// The line editor's newest request.
+    editor: u64,
     /// How many runs have finished, so that waiting can tell whether one did.
     finished: u64,
+}
+
+/// Who asks: the line editor, whose newer request supersedes an older one, or a script
+/// (`completion preview`, a blocking completion), whose request lasts until it is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestKind {
+    Editor,
+    Script,
+}
+
+/// The request lookups on a thread belong to, and the cache it was begun on.
+#[derive(Debug, Clone, Copy)]
+struct Current {
+    cache: usize,
+    id: u64,
+    kind: RequestKind,
+}
+
+static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static CURRENT: Cell<Option<Current>> = const { Cell::new(None) };
+}
+
+/// A request begun by [`TableCache::begin_request`]: the lookups made on its thread until it is
+/// dropped belong to it.
+pub struct Request<V: Clone> {
+    cache: TableCache<V>,
+    current: Current,
+    /// The request this one interrupts on its thread, current again once it ends.
+    previous: Option<Current>,
 }
 
 struct Shared<V> {
@@ -367,7 +423,7 @@ impl<V> Default for TableCache<V> {
                 inner: Mutex::new(Inner {
                     entries: HashMap::new(),
                     runs: HashMap::new(),
-                    request: 0,
+                    editor: 0,
                     finished: 0,
                 }),
                 finished: Condvar::new(),
@@ -391,21 +447,44 @@ impl<V: Clone> TableCache<V> {
         lock(&self.shared.inner)
     }
 
-    /// Begin a new request, such as a keystroke's completion: runs that no later lookup wants
-    /// may be cancelled once it is answered. Returns the request.
-    pub fn begin_request(&self) -> u64 {
-        let mut inner = self.inner();
-        inner.request += 1;
-        inner.request
+    /// Begin a request on this thread, such as a keystroke's completion: the lookups made on it
+    /// belong to the request until it is dropped.
+    pub fn begin_request(&self, kind: RequestKind) -> Request<V> {
+        let current = Current {
+            cache: self.identity(),
+            id: NEXT_REQUEST.fetch_add(1, Ordering::Relaxed),
+            kind,
+        };
+        if kind == RequestKind::Editor {
+            self.inner().editor = current.id;
+        }
+        let previous = CURRENT.replace(Some(current));
+        Request {
+            cache: self.clone(),
+            current,
+            previous,
+        }
+    }
+
+    fn identity(&self) -> usize {
+        Arc::as_ptr(&self.shared) as *const () as usize
+    }
+
+    /// The request begun on this thread for this cache, if any.
+    fn current(&self) -> Option<Current> {
+        CURRENT
+            .get()
+            .filter(|current| current.cache == self.identity())
     }
 
     /// What is kept for `key`, and how fresh it is. A run for `key` in flight is wanted by the
     /// current request.
     pub fn kept(&self, key: &SourceKey) -> Kept<V> {
+        let current = self.current();
+        let request = current.map_or(0, |current| current.id);
         let mut inner = self.inner();
-        let request = inner.request;
-        if let Some(run) = inner.runs.get_mut(key) {
-            run.wanted = request;
+        if let (Some(run), Some(current)) = (inner.runs.get_mut(key), current) {
+            run.want(current);
         }
         let Some(entry) = inner.entries.get(key) else {
             return Kept::Missing;
@@ -426,20 +505,24 @@ impl<V: Clone> TableCache<V> {
     /// Start a run for `key`, unless one is running already. Either way the current request
     /// wants it.
     pub fn start(&self, key: &SourceKey) -> Option<Ticket> {
+        let current = self.current();
         let mut inner = self.inner();
-        let request = inner.request;
         if let Some(run) = inner.runs.get_mut(key) {
-            run.wanted = request;
+            if let Some(current) = current {
+                run.want(current);
+            }
             return None;
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        inner.runs.insert(
-            key.clone(),
-            Run {
-                cancel: Arc::clone(&cancel),
-                wanted: request,
-            },
-        );
+        let mut run = Run {
+            cancel: Arc::clone(&cancel),
+            editor: 0,
+            scripts: Vec::new(),
+        };
+        if let Some(current) = current {
+            run.want(current);
+        }
+        inner.runs.insert(key.clone(), run);
         Some(Ticket {
             key: key.clone(),
             cancel,
@@ -480,7 +563,8 @@ impl<V: Clone> TableCache<V> {
         let mut inner = self.inner();
         let wanted = match inner.runs.get(&ticket.key) {
             Some(run) if Arc::ptr_eq(&run.cancel, &ticket.cancel) => {
-                let wanted = run.wanted;
+                let mut wanted = run.scripts.clone();
+                wanted.extend((run.editor > 0).then_some(run.editor));
                 inner.runs.remove(&ticket.key);
                 Some(wanted)
             }
@@ -502,7 +586,7 @@ impl<V: Clone> TableCache<V> {
                 fetched: Instant::now(),
                 refresh,
                 stamps,
-                request: wanted,
+                requests: wanted,
             };
             inner.entries.insert(ticket.key, entry);
         }
@@ -511,50 +595,9 @@ impl<V: Clone> TableCache<V> {
         self.shared.finished.notify_all();
     }
 
-    /// Cancel the runs no lookup has wanted since `request` began.
-    pub fn cancel_unwanted(&self, request: u64) {
-        let mut inner = self.inner();
-        inner.runs.retain(|_, run| {
-            let wanted = run.wanted >= request;
-            if !wanted {
-                run.cancel.store(true, Ordering::Relaxed);
-            }
-            wanted
-        });
-        drop(inner);
-        self.shared.finished.notify_all();
-    }
-
-    /// Whether a run that `request` wants is still going.
-    pub fn owes(&self, request: u64) -> bool {
-        self.inner().runs.values().any(|run| run.wanted >= request)
-    }
-
-    /// How many runs have finished so far, for [`Self::wait_for_runs`].
+    /// How many runs have finished so far, for [`Request::wait_for_runs`].
     pub fn runs_finished(&self) -> u64 {
         self.inner().finished
-    }
-
-    /// Wait until a run finishes after the `seen`th ([`Self::runs_finished`]), while one that
-    /// `request` wants is going, `request` is the current one and `timeout` has not passed.
-    /// Whether one finished.
-    pub fn wait_for_runs(&self, request: u64, seen: u64, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let mut inner = self.inner();
-        loop {
-            if inner.finished != seen {
-                return true;
-            }
-            let owed = inner.runs.values().any(|run| run.wanted >= request);
-            let now = Instant::now();
-            if !owed || inner.request != request || now >= deadline {
-                return false;
-            }
-            inner = (self.shared.finished)
-                .wait_timeout(inner, deadline - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
     }
 
     /// Wait until the run for `key` finishes or `timeout` passes. Whether it finished.
@@ -578,16 +621,18 @@ impl<V: Clone> TableCache<V> {
 
     /// How fresh what is kept for `key` is: [`Freshness::Refreshing`] while a run for it goes.
     pub fn freshness(&self, key: &SourceKey) -> Option<Freshness> {
+        let request = self.current().map_or(0, |current| current.id);
         let inner = self.inner();
         let running = inner.runs.contains_key(key);
         let entry = inner.entries.get(key)?;
-        let (live, timely) = (entry.refresh == Refresh::Live, entry.timely(inner.request));
+        let (live, timely) = (entry.refresh == Refresh::Live, entry.timely(request));
         drop(inner);
         Some(freshness(running, live, timely))
     }
 
     /// Every source kept or running, the most recently fetched first.
     pub fn entries(&self) -> Vec<CacheEntry> {
+        let request = self.current().map_or(0, |current| current.id);
         let inner = self.inner();
         let kept: Vec<(CacheEntry, bool, Timely)> = (inner.entries.iter())
             .map(|(key, entry)| {
@@ -598,11 +643,7 @@ impl<V: Clone> TableCache<V> {
                     age: Some(entry.fetched.elapsed()),
                     watched: entry.stamps.iter().map(|s| s.path.clone()).collect(),
                 };
-                (
-                    shown,
-                    inner.runs.contains_key(key),
-                    entry.timely(inner.request),
-                )
+                (shown, inner.runs.contains_key(key), entry.timely(request))
             })
             .collect();
         let running: Vec<CacheEntry> = (inner.runs.keys())
@@ -640,6 +681,72 @@ impl<V: Clone> TableCache<V> {
     }
 }
 
+impl<V: Clone> Request<V> {
+    /// Cancel the runs that no line editor request has wanted since this one began and that no
+    /// script is waiting for. A script's request cancels nothing.
+    pub fn cancel_unwanted(&self) {
+        if self.current.kind == RequestKind::Script {
+            return;
+        }
+        let mut inner = self.cache.inner();
+        let request = self.current.id;
+        inner.runs.retain(|_, run| {
+            let wanted = run.editor >= request || !run.scripts.is_empty();
+            if !wanted {
+                run.cancel.store(true, Ordering::Relaxed);
+            }
+            wanted
+        });
+        drop(inner);
+        self.cache.shared.finished.notify_all();
+    }
+
+    /// Whether a run this request wants is still going.
+    pub fn owes(&self) -> bool {
+        let inner = self.cache.inner();
+        inner
+            .runs
+            .values()
+            .any(|run| run.is_wanted_by(self.current))
+    }
+
+    /// Wait until a run finishes after the `seen`th ([`TableCache::runs_finished`]), while one
+    /// this request wants is going, no newer line editor request superseded it and `timeout`
+    /// has not passed. Whether one finished.
+    pub fn wait_for_runs(&self, seen: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut inner = self.cache.inner();
+        loop {
+            if inner.finished != seen {
+                return true;
+            }
+            let owed = (inner.runs.values()).any(|run| run.is_wanted_by(self.current));
+            let superseded =
+                self.current.kind == RequestKind::Editor && inner.editor != self.current.id;
+            let now = Instant::now();
+            if !owed || superseded || now >= deadline {
+                return false;
+            }
+            inner = (self.cache.shared.finished)
+                .wait_timeout(inner, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+impl<V: Clone> Drop for Request<V> {
+    fn drop(&mut self) {
+        if self.current.kind == RequestKind::Script {
+            let mut inner = self.cache.inner();
+            for run in inner.runs.values_mut() {
+                run.scripts.retain(|id| *id != self.current.id);
+            }
+        }
+        CURRENT.set(self.previous);
+    }
+}
+
 /// How fresh an entry is shown: refreshing while a run for it goes, live if never kept.
 fn freshness(running: bool, live: bool, timely: Timely) -> Freshness {
     match () {
@@ -673,11 +780,12 @@ mod tests {
     #[test]
     fn once_stays_fresh_and_live_serves_only_its_request() {
         let cache = TableCache::default();
-        cache.begin_request();
+        let first = cache.begin_request(RequestKind::Editor);
         fetch(&cache, &key("once"), 1, Refresh::Once);
         fetch(&cache, &key("live"), 2, Refresh::Live);
         assert_eq!(cache.kept(&key("live")), Kept::Fresh(2));
-        cache.begin_request();
+        drop(first);
+        let _second = cache.begin_request(RequestKind::Script);
         assert_eq!(cache.kept(&key("once")), Kept::Fresh(1));
         assert_eq!(cache.kept(&key("live")), Kept::Missing);
         assert_eq!(cache.freshness(&key("live")), Some(Freshness::Live));
@@ -767,14 +875,15 @@ mod tests {
     #[test]
     fn runs_no_request_wants_are_cancelled() {
         let cache: TableCache<u32> = TableCache::default();
-        let first = cache.begin_request();
+        let first = cache.begin_request(RequestKind::Editor);
         let old = cache.start(&key("old")).expect("a run");
         let kept = cache.start(&key("kept")).expect("a run");
-        assert!(cache.owes(first));
-        let second = cache.begin_request();
+        assert!(first.owes());
+        drop(first);
+        let second = cache.begin_request(RequestKind::Editor);
         // The newer request still wants `kept`.
         assert!(matches!(cache.kept(&key("kept")), Kept::Missing));
-        cache.cancel_unwanted(second);
+        second.cancel_unwanted();
         assert!(old.cancel.load(Ordering::Relaxed));
         assert!(!kept.cancel.load(Ordering::Relaxed));
         // What a cancelled run fetched is not kept.
@@ -782,14 +891,54 @@ mod tests {
         assert_eq!(cache.kept(&key("old")), Kept::Missing);
         // Waiting for what the request is owed ends when its run finishes.
         let seen = cache.runs_finished();
-        let waiter = {
-            let cache = cache.clone();
-            std::thread::spawn(move || cache.wait_for_runs(second, seen, Duration::from_secs(5)))
-        };
-        std::thread::sleep(Duration::from_millis(20));
-        cache.finish(kept, Some((2, Refresh::Once, Some(Vec::new()))), UNTRACED);
-        assert!(waiter.join().expect("joined"));
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| second.wait_for_runs(seen, Duration::from_secs(5)));
+            std::thread::sleep(Duration::from_millis(20));
+            cache.finish(kept, Some((2, Refresh::Once, Some(Vec::new()))), UNTRACED);
+            assert!(waiter.join().expect("joined"));
+        });
         assert_eq!(cache.kept(&key("kept")), Kept::Fresh(2));
-        assert!(!cache.owes(second));
+        assert!(!second.owes());
+    }
+
+    #[test]
+    fn a_script_request_neither_cancels_nor_is_cancelled_by_the_line_editor() {
+        let cache: TableCache<u32> = TableCache::default();
+        let cache = &cache;
+        let editor = cache.begin_request(RequestKind::Editor);
+        let editors = cache.start(&key("editor's")).expect("a run");
+        drop(editor);
+        // A script's request, on a thread of its own, cancels none of the line editor's runs.
+        let scripts = std::thread::scope(|scope| {
+            let script = scope.spawn(|| {
+                let script = cache.begin_request(RequestKind::Script);
+                let run = cache.start(&key("script's")).expect("a run");
+                script.cancel_unwanted();
+                run
+            });
+            script.join().expect("joined")
+        });
+        assert!(!editors.cancel.load(Ordering::Relaxed));
+        // Once the script's request ended, nothing waits for what it started.
+        cache.begin_request(RequestKind::Editor).cancel_unwanted();
+        assert!(editors.cancel.load(Ordering::Relaxed));
+        assert!(scripts.cancel.load(Ordering::Relaxed));
+        // While a script waits for a run, a newer line editor request leaves it be.
+        let waited = std::thread::scope(|scope| {
+            let (started, go) = std::sync::mpsc::channel();
+            let (done, finish) = std::sync::mpsc::channel::<()>();
+            let script = scope.spawn(move || {
+                let _script = cache.begin_request(RequestKind::Script);
+                let run = cache.start(&key("waited")).expect("a run");
+                started.send(()).expect("sent");
+                finish.recv().expect("told");
+                run
+            });
+            go.recv().expect("started");
+            cache.begin_request(RequestKind::Editor).cancel_unwanted();
+            done.send(()).expect("sent");
+            script.join().expect("joined")
+        });
+        assert!(!waited.cancel.load(Ordering::Relaxed));
     }
 }

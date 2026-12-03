@@ -10,6 +10,7 @@ use crate::completions::{
     usage::{HistoryReader, UsageIndex},
 };
 use crate::syntax_highlight::{LineParseCache, NuHighlighter};
+use nu_completion::RequestKind;
 use nu_parser::{
     cursor::{self as syntax, CursorSite, Frame, Wants},
     flow::{self as piped, Flow, Nest},
@@ -1520,37 +1521,45 @@ impl<'engine> CompletionEngine<'engine> {
         Answer { items, message }
     }
 
-    /// Answer `query`, and again each time a run of a source the answer waits for ends (at
-    /// most [`STREAMED`] more times), so that rows the session's table cache did not have in
-    /// time stream in. Each answer is handed to `answered` with whether more may come; it says
-    /// whether to go on. Each wait lasts at most `slice`, after which `superseded` says whether a
-    /// newer request ends this one. Runs no request since this one wants are cancelled.
+    /// Answer `query` as a request of `kind`, once: the line editor's supersedes its last one.
+    fn answer_once(&self, query: &CompletionQuery, kind: RequestKind) -> Answer {
+        let _request = self.engine_state.completion.tables.begin_request(kind);
+        self.answer(query)
+    }
+
+    /// Answer `query` as a request of `kind`, and again each time a run of a source the answer
+    /// waits for ends (at most [`STREAMED`] more times), so that rows the session's table cache
+    /// did not have in time stream in. Each answer is handed to `answered` with whether more may
+    /// come; it says whether to go on. Each wait lasts at most `slice`, after which `superseded`
+    /// says whether a newer request ends this one. A line editor request cancels the runs no
+    /// request since it wants.
     fn answer_streaming(
         &self,
         query: &CompletionQuery,
+        kind: RequestKind,
         slice: std::time::Duration,
         mut answered: impl FnMut(Answer, bool) -> bool,
         superseded: impl Fn() -> bool,
     ) {
         let cache = &self.engine_state.completion.tables;
-        let request = cache.begin_request();
+        let request = cache.begin_request(kind);
         let mut seen = cache.runs_finished();
         let mut answer = self.answer(query);
         let mut streamed = 0;
         loop {
-            cache.cancel_unwanted(request);
-            let more = streamed < STREAMED && cache.owes(request);
+            request.cancel_unwanted();
+            let more = streamed < STREAMED && request.owes();
             if !answered(answer, more) || !more {
                 return;
             }
             loop {
-                if cache.wait_for_runs(request, seen, slice) {
+                if request.wait_for_runs(seen, slice) {
                     break;
                 }
                 if superseded() {
                     return;
                 }
-                if !cache.owes(request) {
+                if !request.owes() {
                     answered(self.answer(query), false);
                     return;
                 }
@@ -3530,6 +3539,7 @@ impl NuCompleter {
                     let mut gone = false;
                     engine.answer_streaming(
                         &query,
+                        RequestKind::Editor,
                         STREAM_SLICE,
                         |answer, more| {
                             gone = answer_tx.send((query.clone(), answer.items, more)).is_err();
@@ -3604,6 +3614,7 @@ impl NuCompleter {
         let mut last = None;
         self.engine(!interactive).answer_streaming(
             &query,
+            RequestKind::Script,
             super::tables::RUN_LIMIT,
             |answer, _| {
                 last = Some(answer);
@@ -3645,7 +3656,10 @@ impl ReedlineCompleter for NuCompleter {
 
         // Interactive completers run on the UI thread, which owns the terminal.
         if self.is_interactive_at(query.typed(), query.cursor()) {
-            let items = self.engine(false).answer(&query).items;
+            let items = self
+                .engine(false)
+                .answer_once(&query, RequestKind::Editor)
+                .items;
             // An empty answer is a cancelled picker; kept, it would answer the next Tab on
             // this line instead of running the picker again.
             self.picked = (!items.is_empty()).then(|| (query, items.clone()));
@@ -3658,7 +3672,8 @@ impl ReedlineCompleter for NuCompleter {
         }
         let usage = self.cache.usage();
         let Some(worker) = self.worker.as_mut() else {
-            return CompletionResult::fresh(self.engine(false).answer(&query).items);
+            let answer = self.engine(false).answer_once(&query, RequestKind::Editor);
+            return CompletionResult::fresh(answer.items);
         };
         if worker.pending.as_ref() != Some(&query) {
             if worker.requests.send((query.clone(), usage)).is_ok() {
