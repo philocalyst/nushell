@@ -1,0 +1,556 @@
+//! Externs and types written in the completion language, lowered onto completion specs and
+//! answered at the cursor (`⌶`) by the completion router, providers answering from tables.
+
+use nu_completion::{
+    Admission, Answer, Asked, Atom, Catalog, Found, Freshness, Provided, Router, RuleKind, Spec,
+    Table, World,
+};
+use nu_parser::{extern_spec::DeclaredExterns, parse};
+use nu_protocol::engine::StateWorkingSet;
+use std::{collections::HashMap, sync::Arc};
+
+/// The lowered externs of `source`, and the tables their providers answer with, by provider
+/// name and the parameters they are given (`"jq-keys file=data.json"`), or by name alone.
+struct Shelf {
+    specs: Vec<Arc<Spec>>,
+    tables: HashMap<String, Table>,
+    expansions: HashMap<String, Vec<String>>,
+}
+
+impl Catalog for Shelf {
+    fn family(&self, head: &str) -> Vec<&Spec> {
+        (self.specs.iter())
+            .filter(|spec| spec.route().first().is_some_and(|w| w == head))
+            .map(Arc::as_ref)
+            .collect()
+    }
+    fn relation(&self, _: &World, _: &str) -> Found<'_> {
+        Found::Missing
+    }
+    fn world(&self, _: &str) -> Admission {
+        Admission::Unresolved
+    }
+    fn provide_table(
+        &self,
+        name: &str,
+        params: &[(String, Vec<String>)],
+        _: &Asked<'_>,
+    ) -> Option<Provided> {
+        let keyed: String = (params.iter())
+            .map(|(k, v)| format!(" {k}={}", v.join(",")))
+            .collect();
+        let table =
+            (self.tables.get(&format!("{name}{keyed}"))).or_else(|| self.tables.get(name))?;
+        Some(Provided {
+            table: Arc::new(table.clone()),
+            freshness: Freshness::Fresh,
+        })
+    }
+    fn expand(&self, _: &str, word: &str) -> Option<Vec<String>> {
+        self.expansions.get(word).cloned()
+    }
+}
+
+impl Shelf {
+    /// The externs `source` declares, which must parse cleanly.
+    fn of(source: &str) -> Self {
+        let engine_state = nu_cmd_lang::create_default_context();
+        let mut working_set = StateWorkingSet::new(&engine_state);
+        let _ = parse(&mut working_set, None, source.as_bytes(), false);
+        assert!(
+            working_set.parse_errors.is_empty(),
+            "{:#?}",
+            working_set.parse_errors
+        );
+        Self {
+            specs: DeclaredExterns::of(&working_set).specs,
+            tables: HashMap::new(),
+            expansions: HashMap::new(),
+        }
+    }
+
+    fn table(mut self, name: &str, columns: &[&str], rows: &[&[&str]]) -> Self {
+        let owned = |cells: &[&str]| cells.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>();
+        let table = Table::new(owned(columns), rows.iter().map(|r| owned(r))).expect("a table");
+        self.tables.insert(name.into(), table);
+        self
+    }
+
+    /// The answer at `⌶` in `line`, its words split at spaces.
+    fn answer(&self, line: &str) -> (Answer, String) {
+        let (before, after) = line.split_once('⌶').unwrap_or((line, ""));
+        let text = format!("{before}{after}");
+        let mut atoms = Vec::new();
+        let (mut hole, mut typed, mut at) = (0, 0, 0);
+        for word in text.split(' ') {
+            if (at..=at + word.len()).contains(&before.len()) && atoms.len() >= hole {
+                hole = atoms.len();
+                typed = before.len() - at;
+            }
+            atoms.push(Atom::bare(word, at..at + word.len()));
+            at += word.len() + 1;
+        }
+        let router = Router {
+            catalog: self,
+            world: &World::Local,
+        };
+        let fits = |typed: &str, candidate: &str| candidate.starts_with(typed);
+        (router.answer(&atoms, hole, typed, &fits), text)
+    }
+
+    /// What is offered at `⌶`, sorted.
+    fn offered(&self, line: &str) -> Vec<String> {
+        let mut out: Vec<String> = (self.answer(line).0.offers())
+            .map(|(_, offer)| offer.value.clone())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// What `completion why` says at `⌶`.
+    fn why(&self, line: &str) -> Vec<String> {
+        let (answer, text) = self.answer(line);
+        answer.lines(&text)
+    }
+
+    /// The readings declared for `route`.
+    fn readings(&self, route: &str) -> Vec<&Spec> {
+        (self.specs.iter())
+            .filter(|spec| spec.route().join(" ") == route && spec.meta().keys.is_empty())
+            .map(Arc::as_ref)
+            .collect()
+    }
+}
+
+#[test]
+fn ssh_targets_options_and_jumps() {
+    let shelf = Shelf::of(
+        r#"
+        def ssh-hosts [] { [] }
+        type ssh-target = [(user: string@ssh-hosts.user "@")? host: string@ssh-hosts.host (":" port: int)?]
+        extern ssh [
+          destination: ssh-target
+          -J: list<ssh-target>
+          -o*: record<ControlMaster: string@[yes no ask auto autoask], Compression: bool, IdentityFile: path>
+          -i*: path, -p: int, -v*
+          ...command: string@(remote destination)
+        ]
+        "#,
+    )
+    .table(
+        "ssh-hosts",
+        &["user", "host"],
+        &[&["alice", "prod"], &["alice", "dev"], &["bob", "staging"]],
+    );
+    assert_eq!(shelf.offered("ssh alice@⌶"), ["dev", "prod"]);
+    // A user or a host may begin the word.
+    assert_eq!(
+        shelf.offered("ssh ⌶"),
+        ["alice", "bob", "dev", "prod", "staging"]
+    );
+    assert_eq!(shelf.offered("ssh -o Contr⌶"), ["ControlMaster="]);
+    assert_eq!(
+        shelf.offered("ssh -o ControlMaster=a⌶"),
+        ["ask", "auto", "autoask"]
+    );
+    assert_eq!(shelf.offered("ssh -o Compression=⌶"), ["false", "true"]);
+    assert_eq!(shelf.offered("ssh -J bob@⌶"), ["staging"]);
+    // `-o*` may be given again; `-p` once.
+    let offered = shelf.offered("ssh -o Compression=yes -p 22 -⌶");
+    assert!(offered.contains(&"-o".to_owned()) && !offered.contains(&"-p".to_owned()));
+}
+
+const FFMPEG: &str = r#"
+    def ff-codecs []: nothing -> table<ext: string, stream: string, codec: string> { [] }
+    extern "ff-output -f mp4" [-movflags: string@[faststart frag_keyframe]]
+    type ff-output = [
+      ("-c:<stream: string@[v a s d]>": string@ff-codecs.codec | -f: string@[mp4 webm mp3])*
+      out: [text "." ext: string@ff-codecs.ext]
+    ]
+    extern ffmpeg [-i*: path, -y, ...outputs: ff-output]
+"#;
+
+fn ffmpeg() -> Shelf {
+    Shelf::of(FFMPEG).table(
+        "ff-codecs",
+        &["ext", "stream", "codec"],
+        &[
+            &["webm", "v", "libvpx-vp9"],
+            &["webm", "a", "libopus"],
+            &["mp4", "v", "libx264"],
+            &["mp4", "a", "aac"],
+            &["mp3", "a", "libmp3lame"],
+        ],
+    )
+}
+
+/// The output file right of the cursor narrows the codecs left of it, by its extension (the
+/// last dot's); a section scoped to the output type opens with `-f mp4` in that output.
+#[test]
+fn ffmpeg_outputs_join_codecs_and_open_scoped_sections() {
+    let shelf = ffmpeg();
+    assert_eq!(
+        shelf.offered("ffmpeg -i in.mkv -c:v ⌶ out.webm"),
+        ["libvpx-vp9"]
+    );
+    assert_eq!(
+        shelf.offered("ffmpeg -i in.mkv -c:a ⌶ my.song.mp3"),
+        ["libmp3lame"]
+    );
+    assert_eq!(shelf.offered("ffmpeg -i in.mkv -c:⌶"), ["a", "d", "s", "v"]);
+    assert_eq!(
+        shelf.offered("ffmpeg -i in.mkv out.⌶"),
+        ["mp3", "mp4", "webm"]
+    );
+    let why = shelf.why("ffmpeg -i in.mkv -c:a ⌶ my.song.mp3");
+    assert!(
+        why.iter()
+            .any(|l| l.contains("ext=mp3") && l.contains("rows=1")),
+        "{why:?}"
+    );
+    // `-movflags` belongs to an mp4 output only.
+    assert!(
+        shelf
+            .offered("ffmpeg -i in.mkv -f mp4 -mov⌶")
+            .contains(&"-movflags".to_owned())
+    );
+    assert!(!(shelf.offered("ffmpeg -i in.mkv -f webm -mov⌶")).contains(&"-movflags".to_owned()));
+    assert!(
+        shelf
+            .offered("ffmpeg -i in.mkv -f mp4 -movflags ⌶")
+            .contains(&"faststart".to_owned())
+    );
+    // The section's literal value is offered for its flag.
+    assert!(
+        shelf
+            .offered("ffmpeg -i in.mkv -f ⌶")
+            .contains(&"mp4".to_owned())
+    );
+}
+
+/// Two `extern ps` are two readings; `-u` narrows the pids `-p` offers, by list membership.
+#[test]
+fn ps_readings_and_list_joins() {
+    let shelf = Shelf::of(
+        r#"
+        def procs [] { [] }
+        extern ps [-e, -f, -u: list<string@procs.user>, -p: list<int@procs.pid>]
+        extern ps [bundle: [(string@[a u x e f l w])+], ...pids: int@procs.pid]
+        "#,
+    )
+    .table(
+        "procs",
+        &["pid", "user", "name"],
+        &[
+            &["1", "root", "init"],
+            &["42", "alice", "vim"],
+            &["43", "alice", "zsh"],
+            &["77", "bob", "top"],
+        ],
+    );
+    assert_eq!(shelf.readings("ps").len(), 2);
+    assert_eq!(shelf.offered("ps -u alice -p ⌶"), ["42", "43"]);
+    assert_eq!(shelf.offered("ps -u alice,bob -p ⌶"), ["42", "43", "77"]);
+    assert_eq!(shelf.offered("ps -u bob -p 1,⌶"), ["77"]);
+    assert_eq!(shelf.offered("ps aux ⌶"), ["1", "42", "43", "77"]);
+    assert!(shelf.offered("ps au⌶").contains(&"x".to_owned()));
+    let why = shelf.why("ps -⌶");
+    assert!(why.contains(&"reading=1/2".to_owned()), "{why:?}");
+}
+
+/// Flag-keyed sections open with their flag's value and add their flags, cumulatively or,
+/// with `@last-wins`, replacing the earlier one; a section name's value completes the flag.
+#[test]
+fn iptables_sections_accumulate_or_replace() {
+    let source = |attribute: &str| {
+        format!(
+            r#"
+            def ipt-chains [] {{ [] }}
+            {attribute}
+            extern iptables [--table(-t): string@ipt-chains.table, --append(-A): string@ipt-chains.chain, --match(-m)*: string, --protocol(-p): string]
+            extern "iptables -m state" [--state: list<string@[NEW ESTABLISHED RELATED INVALID]>]
+            extern "iptables -m comment" [--comment: string]
+            extern "iptables -p tcp" [--dport: int, --sport: int]
+            "#
+        )
+    };
+    let chains = |shelf: Shelf| {
+        shelf.table(
+            "ipt-chains",
+            &["table", "chain"],
+            &[
+                &["filter", "INPUT"],
+                &["filter", "OUTPUT"],
+                &["nat", "PREROUTING"],
+            ],
+        )
+    };
+    let cumulative = chains(Shelf::of(&source("")));
+    assert_eq!(cumulative.offered("iptables -t nat -A ⌶"), ["PREROUTING"]);
+    assert_eq!(cumulative.offered("iptables -m ⌶"), ["comment", "state"]);
+    assert_eq!(
+        cumulative.offered("iptables -m state --state NEW,⌶"),
+        ["ESTABLISHED", "INVALID", "NEW", "RELATED"]
+    );
+    assert_eq!(cumulative.offered("iptables -p tcp --dp⌶"), ["--dport"]);
+    assert!(cumulative.offered("iptables --dp⌶").is_empty());
+    let both = cumulative.offered("iptables -m state -m comment --⌶");
+    assert!(both.contains(&"--state".to_owned()) && both.contains(&"--comment".to_owned()));
+    let why = cumulative.why("iptables -m state --st⌶");
+    assert!(
+        why.contains(&"section=iptables -m state".to_owned()),
+        "{why:?}"
+    );
+
+    let replacing = chains(Shelf::of(&source("@last-wins [-m]")));
+    let last = replacing.offered("iptables -m state -m comment --⌶");
+    assert!(!last.contains(&"--state".to_owned()) && last.contains(&"--comment".to_owned()));
+}
+
+const GIT: &str = r#"
+    @refresh --watch [.git/HEAD]
+    def git-refs []: nothing -> table<name: string, kind: string, description: string> { [] }
+    def git-aliases [] { [] }
+    @expand git-aliases
+    extern git [-C: directory, --version]
+    extern "git switch" [branch?: string@git-refs.name(kind: branch), (--create(-c): string | --detach(-d))?, --[no-]track(-t)]
+    extern "git checkout" [branch?: string@git-refs.name, --force(-f)]
+    extern "git checkout --" [...files: path]
+"#;
+
+/// Fixed cells, cardinality, negation, alias expansion and the `--` reading of git.
+#[test]
+fn git_refs_rules_and_aliases() {
+    let mut shelf = Shelf::of(GIT).table(
+        "git-refs",
+        &["name", "kind", "description"],
+        &[
+            &["main", "branch", "the default"],
+            &["dev", "branch", "work"],
+            &["v1.0", "tag", "a release"],
+        ],
+    );
+    shelf
+        .expansions
+        .insert("co".into(), vec!["checkout".into()]);
+    assert_eq!(shelf.offered("git switch ⌶"), ["dev", "main"]);
+    assert_eq!(shelf.offered("git checkout ⌶"), ["dev", "main", "v1.0"]);
+    assert_eq!(shelf.offered("git co m⌶"), ["main"]);
+    assert_eq!(shelf.offered("git -C . switch d⌶"), ["dev"]);
+    assert_eq!(
+        shelf.offered("git switch -c x --⌶"),
+        ["--no-track", "--track"]
+    );
+    let why = shelf.why("git switch -c x --⌶");
+    assert!(
+        why.iter().any(|l| l.contains("blocked=--detach")
+            && l.contains("by=(--create(-c): string | --detach(-d))?")),
+        "{why:?}"
+    );
+    let switch = &shelf.readings("git switch")[0];
+    let kinds: Vec<RuleKind> = switch.rules().iter().map(|r| r.kind).collect();
+    assert_eq!(kinds, [RuleKind::AtMostOne, RuleKind::Overrides]);
+    // Two readings of `git checkout`: a branch, or files after `--`.
+    assert_eq!(shelf.readings("git checkout").len(), 2);
+}
+
+/// A provider parameter binds to a slot right of the cursor; `ws` may lead the filter.
+#[test]
+fn jq_keys_come_from_the_data_file() {
+    let shelf = Shelf::of(
+        r#"
+        def jq-keys [file?: path] { [] }
+        type jq-filter = [ws "." key: string@jq-keys]
+        extern jq [--raw-output(-r), filter: jq-filter, file?: path]
+        "#,
+    )
+    .table(
+        "jq-keys file=data.json",
+        &["key"],
+        &[&["name"], &["version"]],
+    )
+    .table("jq-keys file=other.json", &["key"], &[&["other"]]);
+    assert_eq!(shelf.offered("jq .⌶ data.json"), ["name", "version"]);
+    assert_eq!(shelf.offered("jq -r .⌶ other.json"), ["other"]);
+}
+
+const TMUX: &str = r##"
+    def tmux-variables [] { [] }
+    type tmux-format = [(text | "#{" tmux-expr "}")*]
+    type tmux-expr = string@tmux-variables
+                   | ["#{" tmux-expr "}"]
+                   | ["?" tmux-expr "," tmux-format "," tmux-format]
+                   | [("==" | "!=") ":" tmux-expr "," tmux-expr]
+    def tmux-panes [--socket(-L): string] { [] }
+    type tmux-target = [session: string@tmux-panes.session (":" window: string@tmux-panes.window ("." pane: string@tmux-panes.pane)?)?]
+    @prefix
+    extern tmux [-L: string, ...commands: string@(command --until [";"] --repeat)]
+    @alias [neww]
+    extern "tmux new-window" [-d, -t: tmux-target, -F: tmux-format]
+    extern "tmux split-window" [-h, -t: tmux-target]
+"##;
+
+/// Recursive formats, targets narrowing by session, aliases, prefixes and command lists.
+#[test]
+fn tmux_formats_targets_and_command_lists() {
+    let shelf = Shelf::of(TMUX)
+        .table(
+            "tmux-variables",
+            &["value"],
+            &[&["pane_current_command"], &["session_name"]],
+        )
+        .table(
+            "tmux-panes",
+            &["session", "window", "pane"],
+            &[
+                &["work", "1", "0"],
+                &["work", "2", "0"],
+                &["play", "1", "0"],
+            ],
+        );
+    assert_eq!(
+        shelf.offered("tmux neww -F #{?#{==:#{pane_c⌶"),
+        ["pane_current_command"]
+    );
+    assert_eq!(shelf.offered("tmux neww -t work:⌶"), ["1", "2"]);
+    assert_eq!(shelf.offered("tmux neww -t ⌶"), ["play", "work"]);
+    assert_eq!(shelf.offered("tmux new-w -⌶"), ["-F", "-d", "-t"]);
+    assert_eq!(
+        shelf.offered("tmux neww -d ; split-window -⌶"),
+        ["-h", "-t"]
+    );
+    assert_eq!(
+        shelf.offered("tmux neww ; ⌶"),
+        ["new-window", "split-window"]
+    );
+}
+
+/// A provider's parameter binds to an option of a parent route; a fixed cell narrows.
+#[test]
+fn databricks_clusters_by_profile_and_state() {
+    let shelf = Shelf::of(
+        r#"
+        def dbx-profiles [] { [] }
+        def dbx-clusters [--profile: string] { [] }
+        extern databricks [--profile(-p): string@dbx-profiles.name, --output(-o): string@[text json]]
+        extern "databricks clusters start" [cluster_id: string@dbx-clusters.cluster_id(state: TERMINATED)]
+        "#,
+    )
+    .table("dbx-profiles", &["name"], &[&["work"], &["home"]])
+    .table(
+        "dbx-clusters profile=work",
+        &["cluster_id", "state"],
+        &[&["c1", "TERMINATED"], &["c2", "RUNNING"]],
+    );
+    assert_eq!(
+        shelf.offered("databricks --profile work clusters start ⌶"),
+        ["c1"]
+    );
+    assert_eq!(shelf.offered("databricks -p work clusters start ⌶"), ["c1"]);
+    assert_eq!(shelf.offered("databricks -p ⌶"), ["home", "work"]);
+    assert_eq!(shelf.offered("databricks -o ⌶"), ["json", "text"]);
+}
+
+/// `+<toolchain>` is a glued option of its own leader; a subcommand's flag offers a column.
+#[test]
+fn cargo_toolchains_and_binaries() {
+    let shelf = Shelf::of(
+        r#"
+        def cargo-toolchains [] { [] }
+        def cargo-bins [] { [] }
+        extern cargo [+<toolchain>: string@cargo-toolchains, --verbose(-v)]
+        extern "cargo run" [--bin: string@cargo-bins.name, --release]
+        "#,
+    )
+    .table("cargo-toolchains", &["value"], &[&["stable"], &["nightly"]])
+    .table("cargo-bins", &["name"], &[&["app"], &["tool"]]);
+    assert_eq!(shelf.offered("cargo +n⌶"), ["nightly"]);
+    assert_eq!(shelf.offered("cargo +nightly run --bin ⌶"), ["app", "tool"]);
+    assert_eq!(shelf.offered("cargo -⌶"), ["--verbose", "-v"]);
+}
+
+/// `kind/name`: the name narrows by the kind in the same word, and the namespace of the
+/// parent route reaches the provider.
+#[test]
+fn kubectl_names_narrow_by_kind_and_namespace() {
+    let shelf = Shelf::of(
+        r#"
+        def kube-resources [--namespace: string] { [] }
+        type kube-ref = [kind: string@kube-resources.kind "/" name: string@kube-resources.name]
+        extern kubectl [--namespace(-n): string@[default kube-system]]
+        extern "kubectl get" [resource: kube-ref]
+        "#,
+    )
+    .table(
+        "kube-resources",
+        &["kind", "name"],
+        &[&["pod", "web-1"], &["pod", "web-2"], &["svc", "web"]],
+    )
+    .table(
+        "kube-resources namespace=kube-system",
+        &["kind", "name"],
+        &[&["pod", "dns"]],
+    );
+    assert_eq!(shelf.offered("kubectl get pod/⌶"), ["web-1", "web-2"]);
+    assert_eq!(shelf.offered("kubectl get svc/⌶"), ["web"]);
+    assert_eq!(shelf.offered("kubectl -n kube-system get pod/⌶"), ["dns"]);
+    assert_eq!(shelf.offered("kubectl get ⌶"), ["pod", "svc"]);
+}
+
+const FIND: &str = r#"
+    type find-expr = [find-term (("-o" | "-a")? find-term)*]
+    type find-term = ["!" find-term] | ["(" find-expr ")"] | [-name: glob] | [-type: string@[f d l]]
+                   | [-newer: path] | [-exec: string@(command --until [";" "+"])] | [-print] | [-delete]
+    extern find [...start: path, ...expr: find-expr]
+"#;
+
+/// A recursive expression of words after the start paths.
+#[test]
+fn find_expressions() {
+    let shelf = Shelf::of(FIND);
+    assert_eq!(shelf.offered("find . -ty⌶"), ["-type"]);
+    assert_eq!(shelf.offered("find . -type ⌶"), ["d", "f", "l"]);
+    let flags = ["-delete", "-exec", "-name", "-newer", "-print", "-type"];
+    assert_eq!(shelf.offered("find . ( -name x -o -⌶"), flags);
+    let after_exec = shelf.offered("find . -exec ls ; -⌶");
+    assert!(flags.iter().all(|f| after_exec.contains(&(*f).to_owned())));
+    assert!(after_exec.contains(&"-o".to_owned()));
+    // The command of `-exec` is a command line of its own.
+    let why = shelf.why("find . -exec l⌶");
+    assert!(
+        why.iter().any(|l| l.contains("defer=command-line")),
+        "{why:?}"
+    );
+}
+
+/// `...ops: record<…>`: several `key=value` words.
+#[test]
+fn dd_operands() {
+    let shelf = Shelf::of(
+        r#"
+        extern dd [...ops: record<if: path, of: path, bs: string@[512 1K 4M], status: string@[none noxfer progress]>]
+        "#,
+    );
+    assert_eq!(shelf.offered("dd st⌶"), ["status="]);
+    assert_eq!(
+        shelf.offered("dd if=x status=⌶"),
+        ["none", "noxfer", "progress"]
+    );
+    assert_eq!(shelf.offered("dd ⌶"), ["bs=", "if=", "of=", "status="]);
+}
+
+/// An extern that uses nothing of the language keeps Nushell's own completion; one reading
+/// of the language brings its whole family.
+#[test]
+fn only_families_in_the_language_are_lowered() {
+    let shelf = Shelf::of(
+        r#"
+        extern plain [--verbose(-v), file: path]
+        extern tool [--verbose(-v)]
+        extern "tool sub" [--[no-]color]
+        "#,
+    );
+    let routes: Vec<String> = (shelf.specs.iter()).map(|s| s.route().join(" ")).collect();
+    assert_eq!(routes, ["tool", "tool sub"]);
+}

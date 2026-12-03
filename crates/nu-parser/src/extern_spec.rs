@@ -1,0 +1,1247 @@
+//! Lowering of `extern` declarations and `type` sequences written in the completion language
+//! onto [`nu_completion`] specs.
+//!
+//! Every reading of every `extern` of a command family (the command, its subcommands and its
+//! flag-keyed sections) becomes one [`Spec`]; the readings of a family share one
+//! [`SeqGrammar`], into which every `type` they reach is lowered as a named rule (so types may
+//! refer to each other and to themselves) and every inline sequence, `list<T>` and `record<…>`
+//! as an anonymous one.
+//!
+//! How the written forms lower:
+//! - Flags become option slots spelled as written; `--[no-]x` adds `--no-x` and an `overrides`
+//!   rule; `-I*` may be given again; a spelling with holes (`-I<dir>`, `"-c:<stream: T>"`) reads
+//!   its word with a rule of its own; `--color[=]` takes only an attached value; `--files:
+//!   ...path` takes words up to the next option; `--arg: [k: T, v: U]` takes that many words.
+//! - Groups are cardinality: `(a | b)` exactly one, `( … )?` at most one, `( … )+` at least
+//!   one, `(a | b)*` the last one wins; each branch is represented by its first flag.
+//! - A word slot's sequence reads characters, a rest slot's reads words; several rests read as
+//!   one words sequence, one after the other.
+//! - Sources: `@[a b]` words, `@src.col(k: v)` a table column narrowed by fixed cells and by the
+//!   other named holes of the same declaration, builtins as system domains, delegations as
+//!   command lines, `argv-of`, scripts and remote worlds, `(labels …)` as ledgers.
+//! - A bare `@name` is a provider without a column: it offers its only column, the one named
+//!   like the hole, or `value`, so that a custom completer's list or records work unchanged.
+//!   Its parameters are bound by name like any provider's.
+//! - A section scoped to a word-level type (`"ff-output -f mp4"`) is folded into the type's
+//!   rule: an instance that gives the opening flag and value may also give the section's flags
+//!   after it.
+
+use nu_completion::{
+    Arity, Domain, ExternMeta as SpecMeta, Granularity, Hole as SeqHole, HoleId, Join, LedgerOp,
+    Lexeme, RouteKey, Rule, RuleKind, SeqAtom, SeqFlag, SeqGrammar, SeqId, Slot, SlotKind, Spec,
+    Table, TableDomain, TableSource, Terminator, Values, WordItem,
+};
+use nu_protocol::{
+    BuiltinCompletion, BuiltinTable, Completion, DeclId, Delegation, Element, ElementKind,
+    ExternMeta, FlagSpec, FlagValue, Hole, LedgerOp as WrittenLedgerOp, Repeat, RoutePart,
+    Sequence, SequenceBuiltin, Signature, Span, SpellingPart, SyntaxShape, TableRef, TypeAliasId,
+    TypeExpr, TypeKind, Value, engine::StateWorkingSet,
+};
+use nu_utils::NuCow;
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
+
+/// The parameters a provider is handed by the host rather than by the line.
+const ASKED: [&str; 3] = ["token", "place", "buffer"];
+
+/// The `extern` declarations of a working set that are written in the completion language,
+/// lowered: what the completion router reads them by.
+#[derive(Debug, Default)]
+pub struct DeclaredExterns {
+    /// One spec per reading of every command family that uses the language.
+    pub specs: Vec<Arc<Spec>>,
+    /// The providers the specs name ([`TableSource::Provider`], `@expand`), by that name.
+    pub providers: HashMap<String, DeclId>,
+}
+
+impl DeclaredExterns {
+    /// The `extern`s visible in `working_set`. A command family (an extern, its subcommands and
+    /// its sections) is lowered when any of its readings uses the completion language; others
+    /// keep Nushell's own completion of their signatures.
+    pub fn of(working_set: &StateWorkingSet) -> Self {
+        let mut seen = BTreeSet::new();
+        let mut families: HashMap<String, Vec<Signature>> = HashMap::new();
+        let mut scoped: HashMap<TypeAliasId, Vec<Signature>> = HashMap::new();
+        working_set.traverse_commands(|name, decl_id| {
+            if !seen.insert(name.to_vec()) {
+                return;
+            }
+            let decl = working_set.get_decl(decl_id);
+            if !decl.is_known_external() {
+                return;
+            }
+            let signature = decl.signature();
+            let Some(meta) = signature.extern_meta.as_deref() else {
+                return;
+            };
+            match meta.route.first() {
+                Some(RoutePart::Word(word)) => {
+                    let family = word.item.clone();
+                    families.entry(family).or_default().push(signature)
+                }
+                Some(RoutePart::Type(alias)) => {
+                    let alias = alias.item;
+                    scoped.entry(alias).or_default().push(signature)
+                }
+                _ => {}
+            }
+        });
+        let mut out = Self::default();
+        let mut names: Vec<&String> = families.keys().collect();
+        names.sort();
+        for name in names {
+            let family = &families[name];
+            let declared = family.iter().any(|signature| {
+                (signature.extern_meta.as_deref())
+                    .is_some_and(|meta| uses_completion_language(working_set, meta))
+            });
+            if !declared {
+                continue;
+            }
+            let lowered = lower_family(working_set, family, &scoped);
+            out.specs.extend(lowered.specs.into_iter().map(Arc::new));
+            out.providers.extend(lowered.providers);
+        }
+        out
+    }
+
+    /// Whether a family of the command `command` is declared.
+    pub fn covers(&self, command: &str) -> bool {
+        (self.specs.iter()).any(|spec| spec.route().first().is_some_and(|w| w == command))
+    }
+}
+
+/// A command family, lowered.
+#[derive(Debug, Default)]
+pub struct LoweredFamily {
+    /// One spec per reading, in the order declared.
+    pub specs: Vec<Spec>,
+    /// The providers the specs name, by that name.
+    pub providers: Vec<(String, DeclId)>,
+}
+
+/// Lower every reading of the `extern` signatures of one command family, with the sections
+/// `scoped` to the types they use.
+pub fn lower_family(
+    working_set: &StateWorkingSet,
+    family: &[Signature],
+    scoped: &HashMap<TypeAliasId, Vec<Signature>>,
+) -> LoweredFamily {
+    let mut lowerer = Lowerer {
+        working_set,
+        grammar: SeqGrammar::default(),
+        rules: HashMap::new(),
+        pending: Vec::new(),
+        providers: Vec::new(),
+        scoped,
+    };
+    let mut readings = Vec::new();
+    for signature in family {
+        let Some(meta) = signature.extern_meta.as_deref() else {
+            continue;
+        };
+        for earlier in &meta.readings {
+            if let Some(meta) = earlier.extern_meta.as_deref() {
+                readings.extend(lowerer.reading(meta));
+            }
+        }
+        readings.extend(lowerer.reading(meta));
+    }
+    lowerer.define_pending();
+    let grammar = Arc::new(lowerer.grammar);
+    let specs = readings
+        .into_iter()
+        .map(|reading| {
+            let mut spec = Spec::of_extern(
+                reading.route,
+                reading.slots,
+                reading.meta,
+                Arc::clone(&grammar),
+            );
+            for (slot, domain) in reading.domains {
+                spec.bind(slot, domain);
+            }
+            for rule in reading.rules {
+                spec.add_rule(rule);
+            }
+            spec
+        })
+        .collect();
+    LoweredFamily {
+        specs,
+        providers: lowerer.providers,
+    }
+}
+
+/// Whether an `extern` needs the completion language to be completed: it has readings,
+/// sections, route holes or attributes of the language, or its body uses anything beyond a
+/// classic signature (`--long(-s): type@completer`, `name?: type`, `...rest: type`).
+pub fn uses_completion_language(working_set: &StateWorkingSet, meta: &ExternMeta) -> bool {
+    !meta.readings.is_empty()
+        || (meta.route.iter()).any(|part| !matches!(part, RoutePart::Word(_)))
+        || !meta.aliases.is_empty()
+        || meta.prefix
+        || meta.no_terminator
+        || meta.expand.is_some()
+        || meta.bundle
+        || !meta.at_most_one.is_empty()
+        || !meta.last_wins.is_empty()
+        || (meta.body.iter()).any(|element| element_uses_language(working_set, element))
+}
+
+fn element_uses_language(working_set: &StateWorkingSet, element: &Element) -> bool {
+    match &element.kind {
+        ElementKind::Hole(hole) => type_uses_language(working_set, &hole.ty),
+        ElementKind::Flag(flag) => {
+            let text = flag.leading_text();
+            let classic = match text.strip_prefix("--") {
+                Some(long) => !long.is_empty(),
+                None => text.starts_with('-') && text.chars().count() == 2,
+            };
+            !classic
+                || flag.is_glued()
+                || flag.negatable.is_some()
+                || flag.optional_attached.is_some()
+                || flag.repeatable.is_some()
+                || match &flag.value {
+                    FlagValue::Switch => false,
+                    FlagValue::Value(ty) => type_uses_language(working_set, ty),
+                    FlagValue::Glued { .. } | FlagValue::Variadic(_) | FlagValue::Words(_) => true,
+                }
+        }
+        ElementKind::Literal(_)
+        | ElementKind::Group(_)
+        | ElementKind::BackRef(_)
+        | ElementKind::Terminator => true,
+    }
+}
+
+fn type_uses_language(working_set: &StateWorkingSet, ty: &TypeExpr) -> bool {
+    let language_source = |completion: Option<&Completion>| {
+        matches!(
+            completion,
+            Some(Completion::Table(_) | Completion::Delegation(_) | Completion::Ledger(_))
+        )
+    };
+    match &ty.kind {
+        TypeKind::Shape(_) => language_source(ty.completion.as_ref()),
+        TypeKind::Alias(id) => {
+            let alias = working_set.get_type_alias(*id);
+            alias.sequence.is_some()
+                || language_source(ty.completion.as_ref().or(alias.completion.as_ref()))
+        }
+        TypeKind::Builtin(_)
+        | TypeKind::Command(_)
+        | TypeKind::List(_)
+        | TypeKind::Record(_)
+        | TypeKind::Sequence(_) => true,
+    }
+}
+
+/// The rows of a `const` table or list, or of what a provider answered: records give their
+/// columns, other values a `value` column. `None` if it is no list or its rows don't fit a
+/// table.
+pub fn table_of_value(value: &Value) -> Option<Table> {
+    let Value::List { vals, .. } = value else {
+        return None;
+    };
+    let mut columns: Vec<String> = Vec::new();
+    for val in vals {
+        match val {
+            Value::Record { val, .. } => {
+                for column in val.columns() {
+                    if !columns.contains(column) {
+                        columns.push(column.clone());
+                    }
+                }
+            }
+            _ if !columns.iter().any(|c| c == "value") => columns.push("value".into()),
+            _ => {}
+        }
+    }
+    let cell = |val: Option<&Value>| {
+        val.and_then(|v| v.coerce_str().ok())
+            .map(|s| s.into_owned())
+            .unwrap_or_default()
+    };
+    let rows = vals.iter().map(|val| match val {
+        Value::Record { val, .. } => columns.iter().map(|c| cell(val.get(c))).collect(),
+        other => (columns.iter())
+            .map(|c| match c.as_str() {
+                "value" => cell(Some(other)),
+                _ => String::new(),
+            })
+            .collect(),
+    });
+    Table::new(columns.clone(), rows).ok()
+}
+
+/// One reading before its grammar is complete.
+struct Reading {
+    route: Vec<String>,
+    slots: Vec<Slot>,
+    domains: Vec<(usize, Domain)>,
+    rules: Vec<Rule>,
+    meta: SpecMeta,
+}
+
+impl Reading {
+    fn push(&mut self, slot: Slot, domain: Option<Domain>) -> usize {
+        self.slots.push(slot);
+        let at = self.slots.len() - 1;
+        if let Some(domain) = domain {
+            self.domains.push((at, domain));
+        }
+        at
+    }
+}
+
+/// Where the walk of an extern body is: past a literal `--`, and the rests met so far, which
+/// are lowered together at the end.
+#[derive(Default)]
+struct BodyWalk {
+    after_terminator: bool,
+    rests: Vec<(Hole, String)>,
+}
+
+/// The names the holes and flags of one declaration bind by, which the rows of its sources
+/// are narrowed by.
+#[derive(Debug, Clone, Default)]
+struct Scope {
+    keys: Vec<String>,
+}
+
+impl Scope {
+    fn add(&mut self, key: &str) {
+        if !key.is_empty() && !self.keys.iter().any(|k| k == key) {
+            self.keys.push(key.to_owned());
+        }
+    }
+
+    /// The keys of `elements`, through inline sequences, lists and records but not into named
+    /// types, which are declarations of their own.
+    fn of(elements: &[Element]) -> Self {
+        let mut scope = Self::default();
+        for element in elements {
+            element.visit(&mut |element| match &element.kind {
+                ElementKind::Hole(hole) => scope.hole(hole),
+                ElementKind::Flag(flag) => scope.flag(flag),
+                _ => {}
+            });
+        }
+        scope
+    }
+
+    fn of_sequence(sequence: &Sequence) -> Self {
+        let elements: Vec<Element> = (sequence.branches.iter())
+            .flat_map(|branch| branch.elements.iter().cloned())
+            .collect();
+        Self::of(&elements)
+    }
+
+    fn hole(&mut self, hole: &Hole) {
+        if let Some(key) = hole.join_key() {
+            self.add(key);
+        }
+        self.ty(&hole.ty);
+    }
+
+    fn flag(&mut self, flag: &FlagSpec) {
+        self.add(&flag.name());
+        for part in &flag.spelling {
+            if let SpellingPart::Hole(hole) = part {
+                self.hole(hole);
+            }
+        }
+        match &flag.value {
+            // The value is an unnamed hole: it also binds by its source's column
+            // (`-u: list<string@procs.user>` holds users).
+            FlagValue::Value(ty) | FlagValue::Variadic(ty) => {
+                if let Some(column) = ty.column() {
+                    self.add(column);
+                }
+                self.ty(ty);
+            }
+            FlagValue::Words(holes) => holes.iter().for_each(|hole| self.hole(hole)),
+            FlagValue::Switch | FlagValue::Glued { .. } => {}
+        }
+    }
+
+    fn ty(&mut self, ty: &TypeExpr) {
+        match &ty.kind {
+            TypeKind::List(inner) => self.ty(inner),
+            TypeKind::Record(fields) => {
+                for field in fields {
+                    self.add(&field.key.item);
+                    self.ty(&field.ty);
+                }
+            }
+            TypeKind::Sequence(sequence) => {
+                for key in Self::of_sequence(sequence).keys {
+                    self.add(&key);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Lowerer<'a> {
+    working_set: &'a StateWorkingSet<'a>,
+    grammar: SeqGrammar,
+    /// The rule each `type` reached is lowered to.
+    rules: HashMap<TypeAliasId, SeqId>,
+    /// Types declared but not yet defined.
+    pending: Vec<TypeAliasId>,
+    providers: Vec<(String, DeclId)>,
+    scoped: &'a HashMap<TypeAliasId, Vec<Signature>>,
+}
+
+impl Lowerer<'_> {
+    /// One reading of an extern. A section scoped to a type is lowered with the type instead.
+    fn reading(&mut self, meta: &ExternMeta) -> Option<Reading> {
+        if matches!(meta.route.first(), Some(RoutePart::Type(_))) {
+            return None;
+        }
+        let expand = meta.expand.as_ref().map(|decl| self.provider(decl.item));
+        let mut reading = Reading {
+            route: Vec::new(),
+            slots: Vec::new(),
+            domains: Vec::new(),
+            rules: Vec::new(),
+            meta: SpecMeta {
+                aliases: meta.aliases.iter().map(|a| a.item.clone()).collect(),
+                prefix_match: meta.prefix,
+                no_terminator: meta.no_terminator,
+                expand,
+                bundle: meta.bundle,
+                last_wins: meta.last_wins.iter().map(|s| s.item.clone()).collect(),
+                ..SpecMeta::default()
+            },
+        };
+        let mut scope = Scope::of(&meta.body);
+        for part in &meta.route {
+            if let RoutePart::Hole(hole) = part {
+                scope.hole(hole);
+            }
+        }
+        let mut body = BodyWalk::default();
+        for part in &meta.route {
+            match part {
+                RoutePart::Word(word) => reading.route.push(word.item.clone()),
+                RoutePart::Type(_) => {}
+                RoutePart::Flag { flag, value } => reading.meta.keys.push(RouteKey::Flag {
+                    name: flag.item.clone(),
+                    value: value.as_ref().map(|v| v.item.clone()),
+                }),
+                RoutePart::Hole(hole) => {
+                    let slot = self.positional(&mut reading, hole, &scope, false, false);
+                    reading.meta.keys.push(RouteKey::Hole(slot));
+                }
+                RoutePart::Terminator(_) => body.after_terminator = true,
+            }
+        }
+        self.elements(&mut reading, &meta.body, &scope, &mut body, None);
+        self.rests(&mut reading, &body, &scope);
+        for group in &meta.at_most_one {
+            let slots: Vec<usize> = (group.item.iter())
+                .filter_map(|spelling| option_slot(&reading.slots, spelling))
+                .collect();
+            let label = format!("@at-most-one [{}]", group.item.join(" "));
+            let rule = Rule::new(RuleKind::AtMostOne, slots).labelled(label);
+            reading.rules.push(rule);
+        }
+        Some(reading)
+    }
+
+    /// Lower `elements` of an extern body; `group` is the cardinality of the group they are
+    /// in. Returns the first option slot they lowered, which stands for them in the group's
+    /// rule.
+    fn elements(
+        &mut self,
+        reading: &mut Reading,
+        elements: &[Element],
+        scope: &Scope,
+        body: &mut BodyWalk,
+        group: Option<Repeat>,
+    ) -> Option<usize> {
+        let mut first = None;
+        let optional = matches!(group, Some(Repeat::Optional | Repeat::ZeroOrMore));
+        let repeated = matches!(group, Some(Repeat::ZeroOrMore | Repeat::OneOrMore));
+        for element in elements {
+            match &element.kind {
+                ElementKind::Flag(flag) => {
+                    let slot = self.flag(reading, flag, &element.description, scope, repeated);
+                    first.get_or_insert(slot);
+                }
+                ElementKind::Hole(hole) if hole.rest => {
+                    body.rests.push((hole.clone(), element.description.clone()));
+                }
+                ElementKind::Hole(hole) => {
+                    let after = body.after_terminator;
+                    let slot = self.positional(reading, hole, scope, optional, after);
+                    if !element.description.is_empty() {
+                        reading.slots[slot].description = Some(element.description.clone());
+                    }
+                }
+                ElementKind::Literal(word) => {
+                    let kind = match optional {
+                        true => SlotKind::Optional,
+                        false => SlotKind::Required,
+                    };
+                    let slot = Slot {
+                        post_terminator: body.after_terminator,
+                        ..Slot::valued(word.clone(), kind)
+                    };
+                    reading.push(slot, Some(Domain::Words(vec![WordItem::plain(word)])));
+                }
+                ElementKind::Group(inner) => {
+                    let mut firsts = Vec::new();
+                    for branch in &inner.body.branches {
+                        let repeat = Some(inner.repeat);
+                        if let Some(slot) =
+                            self.elements(reading, &branch.elements, scope, body, repeat)
+                        {
+                            firsts.push(slot);
+                        }
+                    }
+                    first = first.or(firsts.first().copied());
+                    let kind = match inner.repeat {
+                        Repeat::Once if firsts.len() > 1 => Some(RuleKind::ExactlyOne),
+                        Repeat::Optional if firsts.len() > 1 => Some(RuleKind::AtMostOne),
+                        Repeat::OneOrMore if !firsts.is_empty() => Some(RuleKind::AtLeastOne),
+                        Repeat::ZeroOrMore if firsts.len() > 1 => Some(RuleKind::Overrides),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        let rule = Rule::new(kind, firsts).labelled(self.text(element.span));
+                        reading.rules.push(rule);
+                    }
+                }
+                ElementKind::Terminator => body.after_terminator = true,
+                // A back-reference at the top of an extern repeats a word; nothing offers it.
+                ElementKind::BackRef(_) => {}
+            }
+        }
+        first
+    }
+
+    /// An option slot (and its negation) for `flag`, returning the slot.
+    fn flag(
+        &mut self,
+        reading: &mut Reading,
+        flag: &FlagSpec,
+        description: &str,
+        scope: &Scope,
+        repeated: bool,
+    ) -> usize {
+        let short = flag.short.as_ref().map(|s| format!("-{}", s.item));
+        let mut slot = Slot::option(flag.leading_text(), short, false);
+        slot.once = flag.repeatable.is_none() && !repeated;
+        if !description.is_empty() {
+            slot.description = Some(description.to_owned());
+        }
+        let key = flag.name();
+        let mut domain = None;
+        match &flag.value {
+            FlagValue::Switch | FlagValue::Glued { .. } => {}
+            FlagValue::Value(ty) => {
+                slot.arity = match flag.optional_attached {
+                    Some(_) => Arity::OptionalAttached,
+                    None => Arity::Value,
+                };
+                domain = self.slot_domain(ty, None, Some(&key), scope);
+            }
+            FlagValue::Variadic(ty) => {
+                slot.arity = Arity::Value;
+                slot.values = Values::UntilOption;
+                domain = self.slot_domain(ty, None, Some(&key), scope);
+            }
+            FlagValue::Words(holes) => {
+                slot.arity = Arity::Value;
+                slot.values = Values::Words(holes.len());
+                let atoms = (holes.iter())
+                    .map(|hole| self.word_hole(hole_name(hole), &hole.ty, scope))
+                    .collect();
+                let id = self.grammar.anonymous(SeqAtom::Group(atoms));
+                domain = Some(Domain::Sequence {
+                    id,
+                    granularity: Granularity::Words,
+                });
+            }
+        }
+        if flag.is_glued() {
+            let spelled = self.spelling_atom(flag, scope);
+            slot.glued = Some(self.grammar.anonymous(spelled));
+            slot.name = flag.text();
+        }
+        let at = reading.push(slot, domain);
+        if flag.negatable.is_some()
+            && let Some(name) = flag.leading_text().strip_prefix("--")
+        {
+            let negation = Slot {
+                negated_of: Some(at),
+                once: reading.slots[at].once,
+                ..Slot::option(format!("--no-{name}"), None, false)
+            };
+            let no = reading.push(negation, None);
+            let rule =
+                Rule::new(RuleKind::Overrides, vec![at, no]).labelled(format!("--[no-]{name}"));
+            reading.rules.push(rule);
+        }
+        at
+    }
+
+    /// The word a spelling with holes is (`-c:v`, `-I/usr/include`): its texts and holes.
+    fn spelling_atom(&mut self, flag: &FlagSpec, scope: &Scope) -> SeqAtom {
+        let parts = (flag.spelling.iter())
+            .map(|part| match part {
+                SpellingPart::Text(text) => SeqAtom::lit(text.item.clone()),
+                SpellingPart::Hole(hole) => self.hole_atom(hole_name(hole), &hole.ty, scope),
+            })
+            .collect();
+        SeqAtom::Group(parts)
+    }
+
+    /// A positional slot for `hole`.
+    fn positional(
+        &mut self,
+        reading: &mut Reading,
+        hole: &Hole,
+        scope: &Scope,
+        optional: bool,
+        after_terminator: bool,
+    ) -> usize {
+        let name = hole_name(hole)
+            .map_or_else(|| format!("arg{}", reading.slots.len()), ToOwned::to_owned);
+        let kind = match hole.optional || optional {
+            true => SlotKind::Optional,
+            false => SlotKind::Required,
+        };
+        let domain = self.word_domain(&hole.ty, Some(&name), scope);
+        let slot = Slot {
+            post_terminator: after_terminator,
+            ..Slot::valued(name, kind)
+        };
+        reading.push(slot, domain)
+    }
+
+    /// The rest slot: one rest of an ordinary type or a delegation is read word by word; a
+    /// rest of a sequence type, or several rests, as one words sequence (`find [...start:
+    /// path, ...expr: find-expr]`).
+    fn rests(&mut self, reading: &mut Reading, body: &BodyWalk, scope: &Scope) {
+        let Some((first, description)) = body.rests.first() else {
+            return;
+        };
+        let name = hole_name(first).unwrap_or("rest").to_owned();
+        let mut slot = Slot {
+            post_terminator: body.after_terminator,
+            ..Slot::valued(name.clone(), SlotKind::Rest)
+        };
+        if !description.is_empty() {
+            slot.description = Some(description.clone());
+        }
+        let domain = if body.rests.len() > 1 || self.is_sequence(&first.ty) {
+            let atoms = (body.rests.iter())
+                .map(|(hole, _)| self.rest_atom(hole, scope))
+                .collect();
+            let id = self.grammar.anonymous(SeqAtom::Group(atoms));
+            Some(Domain::Sequence {
+                id,
+                granularity: Granularity::Words,
+            })
+        } else {
+            (self.word_domain(&first.ty, Some(&name), scope))
+                .map(|domain| remote(domain, &first.ty, reading))
+        };
+        reading.push(slot, domain);
+    }
+
+    /// What one rest reads among the words of a words sequence: any number of its type, a
+    /// sequence type's instances reading words (`...outputs: ff-output`), any other type's
+    /// one word each.
+    fn rest_atom(&mut self, hole: &Hole, scope: &Scope) -> SeqAtom {
+        if let TypeKind::Alias(id) = &hole.ty.kind
+            && let Some(rule) = self.alias_rule(*id)
+        {
+            return SeqAtom::star(SeqAtom::TypeRef(rule));
+        }
+        match &hole.ty.kind {
+            TypeKind::Sequence(sequence) => SeqAtom::star(self.sequence_atom(sequence, scope)),
+            _ => SeqAtom::star(self.word_hole(hole_name(hole), &hole.ty, scope)),
+        }
+    }
+
+    /// Whether `ty` reads a sequence (the characters of a word, or the words of a rest).
+    fn is_sequence(&self, ty: &TypeExpr) -> bool {
+        match &ty.kind {
+            TypeKind::Alias(id) => self.working_set.get_type_alias(*id).sequence.is_some(),
+            TypeKind::Sequence(_) | TypeKind::Record(_) => true,
+            TypeKind::List(inner) => !matches!(inner.kind, TypeKind::Command(_)),
+            TypeKind::Shape(_) | TypeKind::Builtin(_) | TypeKind::Command(_) => false,
+        }
+    }
+
+    /// What a word slot of type `ty` offers: its sequence read as characters, or its source.
+    /// `key` is what the slot binds by; a positional's name also names the items of its list
+    /// (`hosts: list<string>`), a flag's does not (`-u: list<string@procs.user>` holds users).
+    fn word_domain(&mut self, ty: &TypeExpr, key: Option<&str>, scope: &Scope) -> Option<Domain> {
+        self.slot_domain(ty, key, key, scope)
+    }
+
+    fn slot_domain(
+        &mut self,
+        ty: &TypeExpr,
+        name: Option<&str>,
+        key: Option<&str>,
+        scope: &Scope,
+    ) -> Option<Domain> {
+        match &ty.kind {
+            TypeKind::List(inner) if let TypeKind::Command(command) = &inner.kind => {
+                Some(Domain::ArgvOf {
+                    command: command.clone(),
+                    split: ",".into(),
+                })
+            }
+            TypeKind::Builtin(_) => Some(Domain::Text),
+            _ if self.is_sequence(ty) => {
+                let id = self.rule_of(ty, name, scope);
+                Some(Domain::Sequence {
+                    id,
+                    granularity: Granularity::Chars,
+                })
+            }
+            _ => self.source(ty, key, scope),
+        }
+    }
+
+    /// The rule a sequence-reading type is lowered to.
+    fn rule_of(&mut self, ty: &TypeExpr, name: Option<&str>, scope: &Scope) -> SeqId {
+        if let TypeKind::Alias(id) = &ty.kind
+            && let Some(rule) = self.alias_rule(*id)
+        {
+            return rule;
+        }
+        let atom = self.hole_atom(name, ty, scope);
+        self.grammar.anonymous(atom)
+    }
+
+    /// The rule of a sequence `type`, declared now and defined once every reading is lowered.
+    fn alias_rule(&mut self, id: TypeAliasId) -> Option<SeqId> {
+        if let Some(rule) = self.rules.get(&id) {
+            return Some(*rule);
+        }
+        let alias = self.working_set.get_type_alias(id);
+        alias.sequence.as_ref()?;
+        let name = match self.grammar.find(&alias.name) {
+            Some(_) => format!("{}#{}", alias.name, id.get()),
+            None => alias.name.clone(),
+        };
+        let rule = self.grammar.declare(&name);
+        self.rules.insert(id, rule);
+        self.pending.push(id);
+        Some(rule)
+    }
+
+    /// Define every type declared, and those their bodies reach.
+    fn define_pending(&mut self) {
+        while let Some(id) = self.pending.pop() {
+            let alias = self.working_set.get_type_alias(id);
+            let Some(sequence) = alias.sequence.clone() else {
+                continue;
+            };
+            let scope = Scope::of_sequence(&sequence);
+            let mut body = self.sequence_atom(&sequence, &scope);
+            if let Some(sections) = self.scoped.get(&id) {
+                body = self.with_scoped_sections(body, sections);
+            }
+            self.grammar.define(self.rules[&id], body);
+        }
+    }
+
+    /// Fold the sections scoped to a type into its rule: besides the rule as written, an
+    /// instance may give a section's opening flag (with its value) where the type's repeated
+    /// group of flags is, and after it the section's flags along with the group's.
+    fn with_scoped_sections(&mut self, body: SeqAtom, sections: &[Signature]) -> SeqAtom {
+        let SeqAtom::Group(items) = &body else {
+            return body;
+        };
+        let Some((at, repeated)) = items.iter().enumerate().find_map(|(i, item)| match item {
+            SeqAtom::Repeat { atom, .. } => Some((i, (**atom).clone())),
+            _ => None,
+        }) else {
+            return body;
+        };
+        let mut variants = vec![body.clone()];
+        for section in sections {
+            let Some(meta) = section.extern_meta.as_deref() else {
+                continue;
+            };
+            let Some((flag, value)) = meta.route.iter().find_map(|part| match part {
+                RoutePart::Flag { flag, value } => Some((flag, value)),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let opens = SeqAtom::Flag(self.grammar.add_flag(SeqFlag {
+                spelling: flag.item.clone(),
+                value: None,
+                description: None,
+            }));
+            let value = match value {
+                Some(value) => SeqAtom::lit(value.item.clone()),
+                None => SeqAtom::Hole(self.grammar.add_hole(SeqHole::new(None, Lexeme::Free))),
+            };
+            let mut alternatives = match &repeated {
+                SeqAtom::Alt(items) => items.clone(),
+                other => vec![other.clone()],
+            };
+            let scope = Scope::of(&meta.body);
+            for element in &meta.body {
+                alternatives.push(self.element_atom(element, &scope));
+            }
+            let mut variant = items[..at].to_vec();
+            variant.push(SeqAtom::star(repeated.clone()));
+            variant.push(SeqAtom::Group(vec![opens, value]));
+            variant.push(SeqAtom::star(SeqAtom::Alt(alternatives)));
+            variant.extend(items[at + 1..].iter().cloned());
+            variants.push(SeqAtom::Group(variant));
+        }
+        SeqAtom::Alt(variants)
+    }
+
+    /// The atom of a sequence: its branches, as alternatives.
+    fn sequence_atom(&mut self, sequence: &Sequence, scope: &Scope) -> SeqAtom {
+        let mut branches: Vec<SeqAtom> = (sequence.branches.iter())
+            .map(|branch| self.elements_atom(&branch.elements, scope))
+            .collect();
+        match branches.len() {
+            1 => branches.pop().expect("one branch"),
+            _ => SeqAtom::Alt(branches),
+        }
+    }
+
+    /// The elements of a branch in order. An unnamed `text` before a one-character literal
+    /// that something follows reads up to that literal's last occurrence: `[text "." ext]`
+    /// reads `my.clip.webm` as `my.clip` and `webm`.
+    fn elements_atom(&mut self, elements: &[Element], scope: &Scope) -> SeqAtom {
+        let mut items: Vec<SeqAtom> = (elements.iter())
+            .map(|element| self.element_atom(element, scope))
+            .collect();
+        let mut i = 0;
+        while i + 2 < items.len() {
+            if items[i] == SeqAtom::Text
+                && let SeqAtom::Literal(lit) = &items[i + 1]
+                && lit.chars().count() == 1
+            {
+                let stem = SeqAtom::Group(items.drain(i..i + 2).collect());
+                items.insert(i, SeqAtom::plus(stem));
+            }
+            i += 1;
+        }
+        SeqAtom::Group(items)
+    }
+
+    fn element_atom(&mut self, element: &Element, scope: &Scope) -> SeqAtom {
+        match &element.kind {
+            ElementKind::Literal(text) => SeqAtom::lit(text.clone()),
+            ElementKind::Hole(hole) if hole.rest => {
+                SeqAtom::star(self.word_hole(hole_name(hole), &hole.ty, scope))
+            }
+            ElementKind::Hole(hole) => self.hole_atom(hole_name(hole), &hole.ty, scope),
+            ElementKind::Flag(flag) => self.flag_atom(flag, &element.description, scope),
+            ElementKind::Group(group) => {
+                let inner = self.sequence_atom(&group.body, scope);
+                match group.repeat {
+                    Repeat::Once => inner,
+                    Repeat::Optional => SeqAtom::opt(inner),
+                    Repeat::ZeroOrMore => SeqAtom::star(inner),
+                    Repeat::OneOrMore => SeqAtom::plus(inner),
+                }
+            }
+            ElementKind::BackRef(name) => SeqAtom::BackRef(name.item.clone()),
+            ElementKind::Terminator => SeqAtom::lit("--"),
+        }
+    }
+
+    /// A flag inside a sequence (`[-name: glob]`): each of its spellings, then its value. A
+    /// spelling with holes is a word read by a rule of its own (`-c:v`).
+    fn flag_atom(&mut self, flag: &FlagSpec, description: &str, scope: &Scope) -> SeqAtom {
+        let description = (!description.is_empty()).then(|| description.to_owned());
+        let mut after = Vec::new();
+        let mut value = None;
+        let key = flag.name();
+        match &flag.value {
+            FlagValue::Switch | FlagValue::Glued { .. } => {}
+            // `-exec: string@(command --until [";" "+"])`: a command and its arguments, up to
+            // one of the words that end it.
+            FlagValue::Value(TypeExpr {
+                completion: Some(Completion::Delegation(Delegation::Command { until, lazy, .. })),
+                ..
+            }) if !until.is_empty() => {
+                let command = SeqHole::new(Some(&key), Lexeme::Free).offering(Domain::Command {
+                    until: Vec::new(),
+                    lazy: *lazy,
+                    repeat: false,
+                });
+                after.push(SeqAtom::Hole(self.grammar.add_hole(command)));
+                let argument = self.grammar.add_hole(SeqHole::new(None, Lexeme::Free));
+                after.push(SeqAtom::star(SeqAtom::Hole(argument)));
+                let ends = until
+                    .iter()
+                    .map(|word| SeqAtom::lit(word.clone()))
+                    .collect();
+                after.push(SeqAtom::Alt(ends));
+            }
+            FlagValue::Value(ty) => {
+                let atom = self.word_hole(Some(&key), ty, scope);
+                value = Some(self.hole_id(atom));
+            }
+            FlagValue::Variadic(ty) => {
+                after.push(SeqAtom::star(self.word_hole(Some(&key), ty, scope)));
+            }
+            FlagValue::Words(holes) => {
+                for hole in holes {
+                    after.push(self.word_hole(hole_name(hole), &hole.ty, scope));
+                }
+            }
+        }
+        let spelled = if flag.is_glued() {
+            let spelled = self.spelling_atom(flag, scope);
+            let rule = self.grammar.anonymous(spelled);
+            let word = SeqAtom::Hole(self.grammar.add_hole(SeqHole::new(None, Lexeme::Seq(rule))));
+            match value {
+                Some(value) => SeqAtom::Group(vec![word, SeqAtom::Hole(value)]),
+                None => word,
+            }
+        } else {
+            let mut spellings: Vec<SeqAtom> = (flag.spellings().into_iter())
+                .map(|spelling| {
+                    SeqAtom::Flag(self.grammar.add_flag(SeqFlag {
+                        spelling,
+                        value,
+                        description: description.clone(),
+                    }))
+                })
+                .collect();
+            match spellings.len() {
+                1 => spellings.pop().expect("one spelling"),
+                _ => SeqAtom::Alt(spellings),
+            }
+        };
+        match after.is_empty() {
+            true => spelled,
+            false => SeqAtom::Group(std::iter::once(spelled).chain(after).collect()),
+        }
+    }
+
+    /// A hole that is one word among words: a sequence type's word is read by its rule.
+    fn word_hole(&mut self, name: Option<&str>, ty: &TypeExpr, scope: &Scope) -> SeqAtom {
+        if !self.is_sequence(ty) {
+            return self.hole_atom(name, ty, scope);
+        }
+        let rule = self.rule_of(ty, name, scope);
+        SeqAtom::Hole(self.grammar.add_hole(SeqHole::new(name, Lexeme::Seq(rule))))
+    }
+
+    /// The hole `atom` is, or a new one reading it.
+    fn hole_id(&mut self, atom: SeqAtom) -> HoleId {
+        match atom {
+            SeqAtom::Hole(id) => id,
+            other => {
+                let rule = self.grammar.anonymous(other);
+                self.grammar.add_hole(SeqHole::new(None, Lexeme::Seq(rule)))
+            }
+        }
+    }
+
+    /// A named hole reading `atom` with a rule of its own, or `atom` itself when unnamed.
+    fn named(&mut self, name: Option<&str>, atom: SeqAtom) -> SeqAtom {
+        if name.is_none() {
+            return atom;
+        }
+        let rule = self.grammar.anonymous(atom);
+        SeqAtom::Hole(self.grammar.add_hole(SeqHole::new(name, Lexeme::Seq(rule))))
+    }
+
+    /// A hole of type `ty` inside a sequence.
+    fn hole_atom(&mut self, name: Option<&str>, ty: &TypeExpr, scope: &Scope) -> SeqAtom {
+        match &ty.kind {
+            TypeKind::Builtin(builtin) => match (name, builtin) {
+                (None, SequenceBuiltin::Ws) => SeqAtom::Ws,
+                (None, SequenceBuiltin::Text) => SeqAtom::Text,
+                (_, SequenceBuiltin::Quoted) => self.named(name, SeqAtom::Quoted),
+                (Some(_), _) => {
+                    let mut hole = SeqHole::new(name, Lexeme::Free);
+                    hole.domain = self.source(ty, name, scope);
+                    SeqAtom::Hole(self.grammar.add_hole(hole))
+                }
+            },
+            TypeKind::Alias(id) if let Some(rule) = self.alias_rule(*id) => match name {
+                Some(_) => {
+                    SeqAtom::Hole(self.grammar.add_hole(SeqHole::new(name, Lexeme::Seq(rule))))
+                }
+                None => SeqAtom::TypeRef(rule),
+            },
+            TypeKind::Sequence(sequence) => {
+                let atom = self.sequence_atom(sequence, scope);
+                self.named(name, atom)
+            }
+            // `list<ld>`: the comma-separated words are `ld`'s command line.
+            TypeKind::List(inner) if let TypeKind::Command(command) = &inner.kind => {
+                self.argv_of(name, command)
+            }
+            TypeKind::Command(command) => self.argv_of(name, command),
+            // `a,b,c`: each item binds by the list's name, or its source's column.
+            TypeKind::List(inner) => {
+                let item = self.hole_atom(name, inner, scope);
+                let more = SeqAtom::Group(vec![SeqAtom::lit(","), item.clone()]);
+                SeqAtom::Group(vec![item, SeqAtom::star(more)])
+            }
+            // `k=v`: one of the fields, its value binding by its key.
+            TypeKind::Record(fields) => {
+                let pairs = (fields.iter())
+                    .map(|field| {
+                        let key = &field.key.item;
+                        let value = self.hole_atom(Some(key), &field.ty, scope);
+                        SeqAtom::Group(vec![SeqAtom::lit(format!("{key}=")), value])
+                    })
+                    .collect();
+                self.named(name, SeqAtom::Alt(pairs))
+            }
+            TypeKind::Shape(_) | TypeKind::Alias(_) => {
+                let (shape, completion) = self.shape_and_completion(ty);
+                let lexeme = match (&completion, &shape) {
+                    (Some(Completion::List(words)), _) => Lexeme::OneOf(list_words(words)),
+                    (_, SyntaxShape::Int) => Lexeme::Int,
+                    (_, SyntaxShape::Boolean) => Lexeme::OneOf(vec!["true".into(), "false".into()]),
+                    _ => Lexeme::Free,
+                };
+                let mut hole = SeqHole::new(name, lexeme);
+                if !matches!(completion, Some(Completion::List(_))) {
+                    hole.domain = self.source(ty, name, scope);
+                }
+                SeqAtom::Hole(self.grammar.add_hole(hole))
+            }
+        }
+    }
+
+    /// A hole whose text, split at commas, is `command`'s command line.
+    fn argv_of(&mut self, name: Option<&str>, command: &str) -> SeqAtom {
+        let hole = SeqHole::new(name, Lexeme::Free).offering(Domain::ArgvOf {
+            command: command.to_owned(),
+            split: ",".into(),
+        });
+        SeqAtom::Hole(self.grammar.add_hole(hole))
+    }
+
+    /// The shape and completion of an ordinary type: its own, or those of the alias it names.
+    fn shape_and_completion(&self, ty: &TypeExpr) -> (SyntaxShape, Option<Completion>) {
+        match &ty.kind {
+            TypeKind::Alias(id) => {
+                let alias = self.working_set.get_type_alias(*id);
+                let completion = ty.completion.clone().or_else(|| alias.completion.clone());
+                (alias.shape.clone(), completion)
+            }
+            TypeKind::Shape(shape) => (shape.clone(), ty.completion.clone()),
+            _ => (SyntaxShape::String, ty.completion.clone()),
+        }
+    }
+
+    /// What an ordinary type offers: its `@source`, else what its shape implies (paths,
+    /// directories, booleans).
+    fn source(&mut self, ty: &TypeExpr, key: Option<&str>, scope: &Scope) -> Option<Domain> {
+        let (shape, completion) = self.shape_and_completion(ty);
+        if let Some(completion) = completion {
+            return self.completion_domain(&completion, key, scope);
+        }
+        match shape {
+            SyntaxShape::Filepath | SyntaxShape::GlobPattern => Some(Domain::Path),
+            SyntaxShape::Directory => Some(Domain::Dir),
+            SyntaxShape::Boolean => Some(Domain::Words(vec![
+                WordItem::plain("true"),
+                WordItem::plain("false"),
+            ])),
+            _ => None,
+        }
+    }
+
+    fn completion_domain(
+        &mut self,
+        completion: &Completion,
+        key: Option<&str>,
+        scope: &Scope,
+    ) -> Option<Domain> {
+        let key = key.map(|k| k.trim_start_matches(['-', '+', '/']));
+        Some(match completion {
+            Completion::List(words) => {
+                Domain::Words(list_words(words).into_iter().map(WordItem::plain).collect())
+            }
+            // A bare `@name`: a provider offering its only column, the one named like the
+            // hole, or `value`.
+            Completion::Command(decl) => Domain::Table(TableDomain {
+                source: TableSource::Provider(self.provider(*decl)),
+                column: None,
+                fixed: Vec::new(),
+                joins: joins(scope, key, None),
+                params: self.params(*decl),
+            }),
+            Completion::Table(source) => {
+                let column = source.column.as_ref().map(|c| c.item.clone());
+                let fixed = (source.fixed.iter())
+                    .map(|f| (f.column.item.clone(), f.value.item.clone()))
+                    .collect();
+                let joins = joins(scope, key, column.as_deref());
+                let (source, params) = match &source.table {
+                    TableRef::Provider(decl) => (
+                        TableSource::Provider(self.provider(*decl)),
+                        self.params(*decl),
+                    ),
+                    TableRef::Const(value) => (
+                        TableSource::Const(Arc::new(table_of_value(value)?)),
+                        Vec::new(),
+                    ),
+                    TableRef::Builtin(builtin) => return Some(builtin_domain(*builtin)),
+                };
+                Domain::Table(TableDomain {
+                    source,
+                    column,
+                    fixed,
+                    joins,
+                    params,
+                })
+            }
+            Completion::Builtin(builtin) => match builtin {
+                BuiltinCompletion::Path { dirs: true, .. } => Domain::Dir,
+                BuiltinCompletion::Path { dirs: false, .. } => Domain::Path,
+                BuiltinCompletion::EnvVar => Domain::System("env".into()),
+                BuiltinCompletion::Process => Domain::System("processes".into()),
+                _ => return None,
+            },
+            Completion::Delegation(delegation) => match delegation {
+                Delegation::Command {
+                    until,
+                    repeat,
+                    lazy,
+                } => Domain::Command {
+                    until: (until.iter())
+                        .map(|word| Terminator {
+                            word: word.clone(),
+                            after: None,
+                        })
+                        .collect(),
+                    lazy: *lazy,
+                    repeat: *repeat,
+                },
+                Delegation::ArgvOf { command, split } => Domain::ArgvOf {
+                    command: command.item.clone(),
+                    split: split.clone().unwrap_or_else(|| ",".into()),
+                },
+                Delegation::Script { .. } | Delegation::Remote { .. } => Domain::Script {
+                    world: None,
+                    with: Vec::new(),
+                },
+            },
+            Completion::Ledger(ledger) => Domain::Ledger {
+                name: ledger.name.item.clone(),
+                op: match ledger.op {
+                    WrittenLedgerOp::Available => LedgerOp::Available,
+                    WrittenLedgerOp::Declare => LedgerOp::Declare,
+                    WrittenLedgerOp::Consume => LedgerOp::Consume,
+                },
+            },
+        })
+    }
+
+    /// The name a provider is run by, recorded with its declaration.
+    fn provider(&mut self, decl: DeclId) -> String {
+        let name = self.working_set.get_decl(decl).name().to_owned();
+        if !self.providers.iter().any(|(known, _)| *known == name) {
+            self.providers.push((name.clone(), decl));
+        }
+        name
+    }
+
+    /// The parameters of a provider that the line binds by name.
+    fn params(&self, decl: DeclId) -> Vec<String> {
+        let signature = self.working_set.get_decl(decl).signature();
+        let positionals = (signature.required_positional.iter())
+            .chain(&signature.optional_positional)
+            .chain(&signature.rest_positional)
+            .map(|p| p.name.clone());
+        let flags = (signature.named.iter())
+            .filter(|f| f.long != "help")
+            .map(|f| match (f.long.is_empty(), f.short) {
+                (true, Some(short)) => short.to_string(),
+                _ => f.long.clone(),
+            });
+        (positionals.chain(flags))
+            .filter(|name| !ASKED.contains(&name.as_str()))
+            .collect()
+    }
+
+    /// The source text at `span`.
+    fn text(&self, span: Span) -> String {
+        String::from_utf8_lossy(self.working_set.get_span_contents(span)).into_owned()
+    }
+}
+
+/// `...command: string@(remote destination)`: the command runs in the world the slot named
+/// `destination` points to.
+fn remote(domain: Domain, ty: &TypeExpr, reading: &Reading) -> Domain {
+    match (&ty.completion, domain) {
+        (
+            Some(Completion::Delegation(Delegation::Remote {
+                destination: Some(destination),
+            })),
+            Domain::Script { with, .. },
+        ) => Domain::Script {
+            world: (reading.slots.iter()).position(|s| s.name == destination.item),
+            with,
+        },
+        (_, domain) => domain,
+    }
+}
+
+fn hole_name(hole: &Hole) -> Option<&str> {
+    hole.name.as_ref().map(|name| name.item.as_str())
+}
+
+fn option_slot(slots: &[Slot], spelling: &str) -> Option<usize> {
+    slots.iter().position(|s| {
+        s.kind == SlotKind::Option && (s.name == spelling || s.short.as_deref() == Some(spelling))
+    })
+}
+
+/// The columns rows are narrowed by: the keys of the declaration other than the hole's own
+/// and the column offered.
+fn joins(scope: &Scope, own: Option<&str>, column: Option<&str>) -> Vec<Join> {
+    (scope.keys.iter())
+        .filter(|k| Some(k.as_str()) != own && Some(k.as_str()) != column)
+        .map(|k| Join {
+            column: k.clone(),
+            key: k.clone(),
+        })
+        .collect()
+}
+
+fn builtin_domain(builtin: BuiltinTable) -> Domain {
+    match builtin {
+        BuiltinTable::Hosts => Domain::System("hosts".into()),
+        BuiltinTable::Users => Domain::System("users".into()),
+        BuiltinTable::Groups => Domain::System("groups".into()),
+        BuiltinTable::Signals => Domain::System("signals".into()),
+        BuiltinTable::Env => Domain::System("env".into()),
+        BuiltinTable::Cwd => Domain::Path,
+        BuiltinTable::None => Domain::Text,
+    }
+}
+
+fn list_words(words: &NuCow<&'static [&'static str], Vec<String>>) -> Vec<String> {
+    match words {
+        NuCow::Borrowed(words) => words.iter().map(|w| (*w).to_owned()).collect(),
+        NuCow::Owned(words) => words.clone(),
+    }
+}

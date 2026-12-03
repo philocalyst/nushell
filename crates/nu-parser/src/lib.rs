@@ -2,6 +2,7 @@
 pub mod cursor;
 mod deparse;
 mod exportable;
+pub mod extern_spec;
 mod flatten;
 pub mod flow;
 mod known_external;
