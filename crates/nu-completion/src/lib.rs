@@ -7,6 +7,7 @@
 //! the workspace graph and `nu-protocol`, `nu-parser`, and `nu-cli` share one source of truth.
 
 pub mod earley;
+pub mod highlight;
 pub mod refresh;
 pub mod router;
 pub mod rules;
@@ -17,9 +18,10 @@ pub mod table;
 mod values;
 
 pub use earley::{
-    Binding, Candidate, Cursor, Expect, FlagId, Granularity, Hole, HoleId, Input, Lexeme, Overflow,
-    Parse, Reading, SeqAtom, SeqFlag, SeqGrammar, SeqId, SeqRule,
+    Binding, Candidate, Cursor, Derivation, Expect, FlagId, Granularity, Hole, HoleId, Input,
+    Lexeme, Overflow, Parse, Piece, Read, Reading, SeqAtom, SeqFlag, SeqGrammar, SeqId, SeqRule,
 };
+pub use highlight::{Highlight, Highlights, Role, highlight};
 pub use refresh::{
     CacheEntry, FileRead, FileReads, Kept, Refresh, Request, RequestKind, SourceKey, TableCache,
     Ticket,

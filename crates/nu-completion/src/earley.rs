@@ -2203,7 +2203,7 @@ mod tests {
     fn a_derivation_past_its_deadline_gives_up() {
         let (g, id) = tmux();
         let text = "#{?".repeat(400);
-        let past = Instant::now() - std::time::Duration::from_millis(1);
+        let past = Instant::now();
         assert_eq!(g.derive(id, Input::Chars(&text), Some(past)), Err(Overflow));
     }
 
