@@ -616,3 +616,26 @@ fn rests_before_and_after_the_terminator() {
     assert_eq!(paths_in(&shelf, "git diff main -- ⌶"), Some(None));
     assert_eq!(shelf.offered("git diff main -- d⌶"), Vec::<String>::new());
 }
+
+/// A section scoped to a type of several branches opens in each branch that repeats flags.
+#[test]
+fn scoped_sections_open_in_every_branch() {
+    let shelf = Shelf::of(
+        r#"
+        extern "ff-output -f mp4" [-movflags: string@[faststart frag_keyframe]]
+        type ff-output = [(-f: string@[mp4 webm] | -y)* out: path] | ["-"]
+        extern ffmpeg [-i*: path, ...outputs: ff-output]
+        "#,
+    );
+    assert!(
+        shelf
+            .offered("ffmpeg -i in.mkv -f mp4 -mov⌶")
+            .contains(&"-movflags".to_owned())
+    );
+    assert!(
+        shelf
+            .offered("ffmpeg -i in.mkv -f mp4 -movflags ⌶")
+            .contains(&"faststart".to_owned())
+    );
+    assert!(!(shelf.offered("ffmpeg -i in.mkv -f webm -mov⌶")).contains(&"-movflags".to_owned()));
+}

@@ -795,9 +795,18 @@ impl Lowerer<'_> {
     /// Fold the sections scoped to a type into its rule: besides the rule as written, an
     /// instance may give a section's opening flag (with its value) where the type's repeated
     /// group of flags is, and after it the section's flags along with the group's.
+    /// A type of several branches (`[…] | […]`) gets them in each branch.
     fn with_scoped_sections(&mut self, body: SeqAtom, sections: &[Signature]) -> SeqAtom {
-        let SeqAtom::Group(items) = &body else {
-            return body;
+        let items = match body {
+            SeqAtom::Alt(branches) => {
+                return SeqAtom::Alt(
+                    (branches.into_iter())
+                        .map(|branch| self.with_scoped_sections(branch, sections))
+                        .collect(),
+                );
+            }
+            SeqAtom::Group(ref items) => items,
+            _ => return body,
         };
         let Some((at, repeated)) = items.iter().enumerate().find_map(|(i, item)| match item {
             SeqAtom::Repeat { atom, .. } => Some((i, (**atom).clone())),
