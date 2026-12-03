@@ -552,10 +552,11 @@ fn spelled_glued(spec: &Spec, s: &str) -> Option<Spelled> {
         .filter_map(|(i, slot)| Some((i, spec.sequences().leading_literal(slot.glued?)?)))
         .filter(|(_, lead)| s.starts_with(lead))
         .max_by_key(|(_, lead)| lead.len())?;
-    let mut parts = vec![(Kind::Option { slot }, 0..lead.len())];
-    if s.len() > lead.len() {
-        parts.push((Kind::Attached { slot }, lead.len()..s.len()));
-    }
+    // What follows the spelling, even nothing yet, is the glued part (`-c:` awaits a stream).
+    let parts = vec![
+        (Kind::Option { slot }, 0..lead.len()),
+        (Kind::Attached { slot }, lead.len()..s.len()),
+    ];
     let waits = (spec.slots()[slot].arity == Arity::Value).then_some(slot);
     Some((parts, waits))
 }

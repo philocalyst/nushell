@@ -115,6 +115,15 @@ impl Hole {
         self.domain = Some(domain);
         self
     }
+
+    /// The name the hole's value joins and binds by: its own, or for an unnamed hole offering
+    /// a table column, that column's (`list<string@procs.user>` holds users).
+    pub fn key(&self) -> Option<&str> {
+        self.name.as_deref().or(match &self.domain {
+            Some(Domain::Table(table)) => table.column.as_deref(),
+            _ => None,
+        })
+    }
 }
 
 /// A flag inside a sequence: its spelling and the hole of its value, if it takes one.
@@ -379,7 +388,7 @@ impl fmt::Debug for Cursor<'_> {
     }
 }
 
-/// What a named hole matched in one reading.
+/// What a keyed hole (see [`Hole::key`]) matched in one reading.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Binding {
     pub hole: HoleId,
@@ -396,13 +405,13 @@ pub struct Reading {
 }
 
 impl Reading {
-    /// The bindings of holes called `name`.
-    pub fn named<'r>(
+    /// The bindings of holes keyed `key` (see [`Hole::key`]).
+    pub fn keyed<'r>(
         &'r self,
         grammar: &'r SeqGrammar,
-        name: &'r str,
+        key: &'r str,
     ) -> impl Iterator<Item = &'r Binding> + 'r {
-        (self.bindings.iter()).filter(move |b| grammar.hole(b.hole).name.as_deref() == Some(name))
+        (self.bindings.iter()).filter(move |b| grammar.hole(b.hole).key() == Some(key))
     }
 }
 
@@ -468,7 +477,7 @@ enum Sym<'g> {
 struct Prod<'g> {
     lhs: u32,
     rhs: Vec<Sym<'g>>,
-    /// A named hole whose characters a rule reads: its binding is recorded on completion.
+    /// A keyed hole whose characters a rule reads: its binding is recorded on completion.
     capture: Option<HoleId>,
 }
 
@@ -633,7 +642,7 @@ impl<'g> Compiled<'g> {
         match (self.mode, &hole.lexeme) {
             (Granularity::Chars, Lexeme::Seq(rule)) => {
                 let inner = self.rule(*rule);
-                if hole.name.is_some() {
+                if hole.key().is_some() {
                     let nt = self.nt();
                     self.prod(nt, vec![Sym::Nt(inner)], Some(id));
                     out.push(Sym::Nt(nt));
@@ -899,7 +908,7 @@ impl<'g, 'i> Chart<'g, 'i> {
             return None;
         }
         let wild = match (parent.wild, child.wild) {
-            (Some(_), Some(_)) => return None,
+            (Some(a), Some(b)) if a != b => return None,
             (a, b) => a.or(b),
         };
         let mut env = child.env.clone();
@@ -947,7 +956,9 @@ impl<'g, 'i> Chart<'g, 'i> {
                     dot: 0,
                     origin: at as u32,
                     inherited: item.env.len() as u16,
-                    wild: None,
+                    // A derivation reads the cursor's token once: what it predicts after doing so
+                    // carries that on, and reads no other.
+                    wild: item.wild,
                     env: item.env.clone(),
                 },
             )?;
@@ -1008,7 +1019,7 @@ impl<'g, 'i> Chart<'g, 'i> {
         let grammar = self.c.grammar;
         let stop = || &self.c.stops[&(item.prod, item.dot)];
         let bind = |hole: HoleId, atom: usize, start: usize, end: usize| -> Vec<Bind> {
-            (grammar.hole(hole).name.iter())
+            (grammar.hole(hole).key().iter())
                 .map(|_| Bind {
                     hole,
                     atom: atom as u32,

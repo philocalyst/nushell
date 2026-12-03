@@ -479,11 +479,29 @@ fn format_note(note: &Note) -> String {
             candidate,
             rule,
             other,
-        } => format!("blocked `{candidate}` by {} with `{other}`", rule.name()),
+            label,
+        } => match label {
+            Some(label) => format!("blocked `{candidate}` by {label} with `{other}`"),
+            None => format!("blocked `{candidate}` by {} with `{other}`", rule.name()),
+        },
         Note::AlreadyGiven(opt) => format!("already given `{opt}`"),
         Note::MissingObligation(rule, group) => {
             format!("missing {} obligation: {}", rule.name(), group.join(", "))
         }
         Note::Spent { candidate } => format!("spent `{candidate}`"),
+        Note::Reading { index, of } => format!("reading {index} of {of}"),
+        Note::Opened(section) => format!("section `{section}` is open"),
+        Note::Joined {
+            source,
+            column,
+            filters,
+            rows,
+        } => {
+            let filters: Vec<String> = filters.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            format!(
+                "{source}.{column} where {} ({rows} rows)",
+                filters.join(", ")
+            )
+        }
     }
 }

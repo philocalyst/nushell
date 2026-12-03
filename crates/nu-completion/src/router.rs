@@ -4,10 +4,13 @@
 //! `completion why` / `completion preview` / `completion check`.
 
 use crate::{
+    earley::Granularity,
     grammar::{Alphabet, Grammar, Pool},
     scan::{Kind, Scan, is_dashed, spelling_of},
     script::{Quoting, encode_for_quoting, split_simple_command},
-    spec::{Domain, Lookup, Mount, Provider, RuleKind, SlotKind, Spec},
+    spec::{Domain, Lookup, Mount, Provider, RouteKey, RuleKind, SlotKind, Spec},
+    table::Table,
+    values::{Call, slot_key},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -232,6 +235,49 @@ pub trait Catalog {
     fn system(&self, _kind: &str, _world: &World) -> Option<Vec<(String, Option<String>)>> {
         None
     }
+    /// Run the provider `name` (a `def` whose pipeline ends in a table) in the local world, with
+    /// its parameters bound by name, and what it is `asked`.
+    fn provide_table(
+        &self,
+        _name: &str,
+        _params: &[(String, String)],
+        _asked: &Asked<'_>,
+    ) -> Option<Provided> {
+        None
+    }
+    /// The words an unknown subcommand `word` stands for, by the expanding provider `provider`
+    /// (`@expand git-aliases`: `co` → `checkout`).
+    fn expand(&self, _provider: &str, _word: &str) -> Option<Vec<String>> {
+        None
+    }
+}
+
+/// How fresh a provider's answer is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Freshness {
+    #[default]
+    Fresh,
+    /// Past its time to live; shown while a refresh runs.
+    Stale,
+    /// Being run again in the background.
+    Refreshing,
+}
+
+impl fmt::Display for Freshness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Fresh => "fresh",
+            Self::Stale => "stale",
+            Self::Refreshing => "refreshing",
+        })
+    }
+}
+
+/// A table a provider answered with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Provided {
+    pub table: Arc<Table>,
+    pub freshness: Freshness,
 }
 
 /// What a provider is asked besides its inputs: what is typed and the call it is typed in.
@@ -250,7 +296,7 @@ pub struct Asked<'a> {
 
 impl<'a> Asked<'a> {
     /// What is asked at `hole`, where `typed` is typed in `range` of the word.
-    fn at(atoms: &[Atom<'a>], hole: usize, range: Range<usize>, typed: &'a str) -> Self {
+    pub(crate) fn at(atoms: &[Atom<'a>], hole: usize, range: Range<usize>, typed: &'a str) -> Self {
         let mut words: Vec<&'a str> = atoms[..hole].iter().map(|a| a.text.unwrap_or("")).collect();
         let word = atoms[hole].text.unwrap_or("");
         let end = (range.start + typed.len()).min(word.len());
@@ -354,11 +400,28 @@ pub enum Note {
         candidate: String,
         rule: RuleKind,
         other: String,
+        /// The rule as written (`(--create | --extract | --list)`), when known.
+        label: Option<String>,
     },
     AlreadyGiven(String),
     MissingObligation(RuleKind, Vec<String>),
     Spent {
         candidate: String,
+    },
+    /// The section answers for reading `index` (from 1) of `of` same-named readings the line
+    /// still allows.
+    Reading {
+        index: usize,
+        of: usize,
+    },
+    /// A flag-keyed section the line opened (`iptables -m state`).
+    Opened(String),
+    /// Offers from `source.column`, narrowed to `rows` rows by these column values.
+    Joined {
+        source: String,
+        column: String,
+        filters: Vec<(String, String)>,
+        rows: usize,
     },
 }
 
@@ -467,14 +530,34 @@ impl Answer {
                         candidate,
                         rule,
                         other,
+                        label,
                     } => {
-                        out.push(format!("blocked={candidate} rule={rule}({other})"));
+                        let mut line = format!("blocked={candidate} rule={rule}({other})");
+                        if let Some(label) = label {
+                            let _ = write!(line, " by={label}");
+                        }
+                        out.push(line);
                     }
                     Note::AlreadyGiven(c) => out.push(format!("already-given={c}")),
                     Note::MissingObligation(r, g) => {
                         out.push(format!("pending={r}({})", g.join(",")));
                     }
                     Note::Spent { candidate } => out.push(format!("spent={candidate}")),
+                    Note::Reading { index, of } => out.push(format!("reading={index}/{of}")),
+                    Note::Opened(section) => out.push(format!("section={section}")),
+                    Note::Joined {
+                        source,
+                        column,
+                        filters,
+                        rows,
+                    } => {
+                        let filters: Vec<String> =
+                            (filters.iter()).map(|(k, v)| format!("{k}={v}")).collect();
+                        out.push(format!(
+                            "join={source}.{column} where {} rows={rows}",
+                            filters.join(",")
+                        ));
+                    }
                 }
             }
             for offer in &s.offers {
@@ -490,6 +573,14 @@ impl Answer {
 }
 
 // --- Router ---
+
+/// What a call inherits from the routes it is under: the directory one names (`git -C dir`)
+/// and the values their options give (`databricks --profile p`), by key.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Inherited<'a> {
+    pub(crate) cwd: Option<&'a str>,
+    pub(crate) values: &'a [(String, String)],
+}
 
 pub struct Router<'a> {
     pub catalog: &'a dyn Catalog,
@@ -533,7 +624,7 @@ impl<'a> Router<'a> {
             hole,
             typed_in_hole,
             &BTreeSet::new(),
-            None,
+            Inherited::default(),
             fits,
             0,
             &mut sections,
@@ -542,7 +633,7 @@ impl<'a> Router<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn route_call(
+    pub(crate) fn route_call(
         &self,
         atoms: &[Atom<'_>],
         base: usize,
@@ -563,13 +654,19 @@ impl<'a> Router<'a> {
             return;
         }
 
+        // A section (`"iptables -m state"`) is keyed by a flag of a reading of the same route.
+        let is_section =
+            |s: &Spec| (s.meta().keys.iter()).any(|k| matches!(k, RouteKey::Flag { .. }));
+
         // Skip leading global options belonging to the root spec (`git -C /repo switch ...`,
         // `tmux -L sock kill-pane ...`, `virsh -c uri start ...`) to find where subcommand
         // routing begins!
-        let root_spec = family.iter().copied().find(|s| s.route().len() == 1);
+        let root_spec = (family.iter().copied()).find(|s| s.route().len() == 1 && !is_section(s));
         let mut sub_start = base + 1;
         let mut root_cwd: Option<&str> = None;
         let mut root_claims_hole = false;
+        // Values the options of the routes above the call give, for providers' parameters.
+        let mut ancestors: Vec<(String, String)> = Vec::new();
         if let Some(root) = root_spec {
             let root_scan = Scan::of(root, &words, &spreads, base + 1, hole);
             root_claims_hole = root_scan.pending.is_some()
@@ -596,12 +693,48 @@ impl<'a> Router<'a> {
                 .rev()
                 .find(|(_, sl)| sl.cwd)
                 .and_then(|(s, _)| bound_slot_value(&words, &root_scan, s, hole));
+            ancestors.extend(option_values(root, &words, &root_scan, sub_start));
+
+            // `@expand`: an unknown subcommand word stands for the words a provider says.
+            if let Some(provider) = &root.meta().expand
+                && sub_start < hole
+                && let Some(word) = words[sub_start]
+                && !(family.iter()).any(|s| s.route().get(1).is_some_and(|w| w == word))
+                && let Some(expansion) = self.catalog.expand(provider, word)
+                && !expansion.is_empty()
+            {
+                let alias = &atoms[sub_start];
+                let expanded: Vec<Atom<'_>> = (atoms[..sub_start].iter().cloned())
+                    .chain(expansion.iter().map(|w| Atom {
+                        text: Some(w),
+                        spread: false,
+                        span: alias.span.clone(),
+                        inner: None,
+                        quoting: alias.quoting,
+                    }))
+                    .chain(atoms[sub_start + 1..].iter().cloned())
+                    .collect();
+                let hole = hole + expansion.len() - 1;
+                self.route_call(
+                    &expanded,
+                    base,
+                    hole,
+                    typed_in_hole,
+                    fits,
+                    depth + 1,
+                    sections,
+                );
+                return;
+            }
         }
 
         // Past the options a call of `route` gives before its next word, from `from`: a
         // subcommand may follow its parent's options (`git config -f x.cfg get`).
+        let parent_of = |route: &[String]| -> Option<&Spec> {
+            (family.iter().copied()).find(|s| s.route() == route && !is_section(s))
+        };
         let past_options = |route: &[String], from: usize| -> usize {
-            let Some(parent) = family.iter().find(|s| s.route() == route) else {
+            let Some(parent) = parent_of(route) else {
                 return from;
             };
             let mut next = from;
@@ -618,6 +751,27 @@ impl<'a> Router<'a> {
             }
             next
         };
+        // Whether `word` names word `k` of `spec`'s route: as spelled, by an alias of the
+        // reading it ends (`@alias [neww]`), or by a prefix no sibling shares where the parent
+        // allows them (`@prefix`).
+        let names = |spec: &Spec, k: usize, word: &str| -> bool {
+            let route = spec.route();
+            if route[k] == word
+                || (k + 1 == route.len() && spec.meta().aliases.iter().any(|a| a == word))
+            {
+                return true;
+            }
+            let prefixes = parent_of(&route[..k]).is_some_and(|p| p.meta().prefix_match);
+            if !prefixes || word.is_empty() || !route[k].starts_with(word) {
+                return false;
+            }
+            let siblings: BTreeSet<&str> = (family.iter())
+                .filter(|s| s.route().len() > k && s.route()[..k] == route[..k])
+                .map(|s| s.route()[k].as_str())
+                .filter(|w| w.starts_with(word))
+                .collect();
+            siblings.len() == 1
+        };
         // How many words of `spec`'s route the call gives before `hole` (with `head` as word 0),
         // and where the next one would be.
         let matched = |spec: &Spec| -> (usize, usize) {
@@ -626,8 +780,14 @@ impl<'a> Router<'a> {
                 return (0, sub_start);
             }
             let (mut m, mut next) = (1, sub_start);
-            for (k, word) in r.iter().enumerate().skip(1) {
-                if next < hole && words.get(next).copied().flatten() == Some(word.as_str()) {
+            for k in 1..r.len() {
+                if next < hole
+                    && words
+                        .get(next)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|w| names(spec, k, w))
+                {
                     m += 1;
                     next = past_options(&r[..=k], next + 1);
                 } else {
@@ -683,40 +843,79 @@ impl<'a> Router<'a> {
             }
         }
 
-        // Longest fully committed spec whose route matches before `hole`.
-        let committed = family
-            .iter()
-            .copied()
-            .filter(|s| matched(s).0 == s.route().len())
-            .max_by_key(|s| s.route().len());
-
-        if let Some(spec) = committed {
-            // Right after the last word of the route, which the parents' options may have moved.
-            let scan_from = if spec.route().len() == 1 {
-                base + 1
-            } else {
-                let route = spec.route();
-                let mut at = sub_start;
-                for k in 1..route.len() - 1 {
-                    at = past_options(&route[..=k], at + 1);
+        // Every reading of the longest route the call gives in full before `hole`: same-named
+        // externs are alternative readings, all kept until the line rules one out.
+        let full = |s: &Spec| !is_section(s) && matched(s).0 == s.route().len();
+        let Some(longest) = (family.iter())
+            .filter(|s| full(s))
+            .map(|s| s.route().len())
+            .max()
+        else {
+            return;
+        };
+        let readings: Vec<&Spec> = (family.iter().copied())
+            .filter(|s| full(s) && s.route().len() == longest)
+            .collect();
+        let route = readings[0].route();
+        // Right after the last word of the route, which the parents' options may have moved.
+        let scan_from = if route.len() == 1 {
+            base + 1
+        } else {
+            let mut at = sub_start;
+            for k in 1..route.len() - 1 {
+                let next = past_options(&route[..=k], at + 1);
+                if let Some(parent) = parent_of(&route[..=k]) {
+                    let scan = Scan::of(parent, &words, &spreads, at + 1, hole);
+                    ancestors.extend(option_values(parent, &words, &scan, next));
                 }
-                at + 1
-            };
-            let scan = Scan::of(spec, &words, &spreads, scan_from, hole);
+                at = next;
+            }
+            at + 1
+        };
+        let inherited = Inherited {
+            cwd: root_cwd,
+            values: &ancestors,
+        };
+        let keyed: Vec<&Spec> = (family.iter().copied())
+            .filter(|s| is_section(s) && s.route() == route)
+            .collect();
+        let mut answers = Vec::with_capacity(readings.len());
+        for reading in &readings {
+            let (spec, opened) = open_sections(reading, &keyed, &words, &spreads, scan_from, hole);
+            let scan = Scan::of(&spec, &words, &spreads, scan_from, hole);
+            let alive = ruled_out(&spec, &words, &scan, hole).is_none();
+            let mut own = Vec::new();
             self.answer_site(
-                spec,
+                &spec,
                 atoms,
                 &words,
                 &scan,
                 hole,
                 typed_in_hole,
                 &selectors,
-                root_cwd,
+                inherited,
                 fits,
                 depth,
-                sections,
+                &mut own,
             );
+            harvest_section_values(
+                &spec,
+                &keyed,
+                atoms,
+                &scan,
+                hole,
+                typed_in_hole,
+                fits,
+                &mut own,
+            );
+            for section in &mut own {
+                section
+                    .notes
+                    .extend(opened.iter().map(|s| Note::Opened(route_label(s))));
+            }
+            answers.push((own, alive));
         }
+        merge_readings(answers, sections);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -729,7 +928,7 @@ impl<'a> Router<'a> {
         hole: usize,
         typed_in_hole: usize,
         selectors: &BTreeSet<&str>,
-        inherited_cwd: Option<&str>,
+        inherited: Inherited<'_>,
         fits: &dyn Fn(&str, &str) -> bool,
         depth: usize,
         sections: &mut Vec<Section>,
@@ -753,6 +952,7 @@ impl<'a> Router<'a> {
                         slot,
                         hole,
                         typed_in_hole,
+                        inherited,
                         fits,
                         depth,
                         sections,
@@ -818,10 +1018,29 @@ impl<'a> Router<'a> {
                     hole,
                     at,
                     &BTreeSet::new(),
-                    inherited_cwd,
+                    inherited,
                     fits,
+                    depth,
                     sections,
                 );
+            }
+            // A glued spelling (`-c:v`, `-Iinclude`) is read whole by its own sequence.
+            Some((Kind::Attached { slot }, _)) if let Some(rule) = spec.slots()[slot].glued => {
+                let cx = Call {
+                    spec,
+                    atoms,
+                    words,
+                    scan,
+                    hole,
+                    fits,
+                    inherited,
+                    depth,
+                };
+                let glued = Domain::Sequence {
+                    id: rule,
+                    granularity: Granularity::Chars,
+                };
+                self.answer_extern_domain(&cx, slot, &glued, whole, at, &Part::Value, sections);
             }
             Some((Kind::Attached { slot }, sub)) => {
                 self.answer_value(
@@ -835,8 +1054,9 @@ impl<'a> Router<'a> {
                     hole,
                     at,
                     &BTreeSet::new(),
-                    inherited_cwd,
+                    inherited,
                     fits,
+                    depth,
                     sections,
                 );
             }
@@ -855,8 +1075,9 @@ impl<'a> Router<'a> {
                         hole,
                         at,
                         selectors,
-                        inherited_cwd,
+                        inherited,
                         fits,
+                        depth,
                         sections,
                     );
                 }
@@ -864,29 +1085,13 @@ impl<'a> Router<'a> {
             Some((Kind::Option { .. } | Kind::Name, _)) => {
                 self.answer_options(spec, atoms, scan, hole, at, fits, sections);
                 self.answer_dashed_by_provider(
-                    spec,
-                    atoms,
-                    words,
-                    scan,
-                    hole,
-                    at,
-                    inherited_cwd,
-                    fits,
-                    sections,
+                    spec, atoms, words, scan, hole, at, inherited, fits, depth, sections,
                 );
             }
             Some((Kind::Unproved, _)) if is_dashed(value) => {
                 self.answer_options(spec, atoms, scan, hole, at, fits, sections);
                 self.answer_dashed_by_provider(
-                    spec,
-                    atoms,
-                    words,
-                    scan,
-                    hole,
-                    at,
-                    inherited_cwd,
-                    fits,
-                    sections,
+                    spec, atoms, words, scan, hole, at, inherited, fits, depth, sections,
                 );
             }
             Some((Kind::Unproved, _)) => {
@@ -973,8 +1178,9 @@ impl<'a> Router<'a> {
             if let Some((rule, other)) = spec.blocked_by(&written, idx) {
                 section.notes.push(Note::Blocked {
                     candidate: slot.name.clone(),
-                    rule,
+                    rule: rule.kind,
                     other: other.to_owned(),
+                    label: rule.label.clone(),
                 });
                 continue;
             }
@@ -1080,8 +1286,9 @@ impl<'a> Router<'a> {
         scan: &Scan,
         hole: usize,
         at: usize,
-        inherited_cwd: Option<&str>,
+        inherited: Inherited<'_>,
         fits: &dyn Fn(&str, &str) -> bool,
+        depth: usize,
         sections: &mut Vec<Section>,
     ) {
         let positionals: Vec<usize> = spec.positionals().collect();
@@ -1111,8 +1318,9 @@ impl<'a> Router<'a> {
                 hole,
                 at,
                 &BTreeSet::new(),
-                inherited_cwd,
+                inherited,
                 fits,
+                depth,
                 sections,
             );
         }
@@ -1131,10 +1339,26 @@ impl<'a> Router<'a> {
         hole: usize,
         at: usize,
         skip: &BTreeSet<&str>,
-        inherited_cwd: Option<&str>,
+        inherited: Inherited<'_>,
         fits: &dyn Fn(&str, &str) -> bool,
+        depth: usize,
         sections: &mut Vec<Section>,
     ) {
+        let cx = Call {
+            spec,
+            atoms,
+            words,
+            scan,
+            hole,
+            fits,
+            inherited,
+            depth,
+        };
+        if let Some(domain) = spec.domain(slot)
+            && self.answer_extern_domain(&cx, slot, domain, range.clone(), at, &part, sections)
+        {
+            return;
+        }
         let Some(domain) = spec.domain(slot) else {
             sections.push(Section {
                 owner: Owner {
@@ -1201,7 +1425,7 @@ impl<'a> Router<'a> {
             Domain::Text => section.verdict = Verdict::Text,
             Domain::Fallback => section.verdict = Verdict::Deferred(Deferred::Fallback),
             Domain::Path | Domain::Dir => {
-                let cwd = call_cwd(spec, words, scan, hole, inherited_cwd).map(str::to_owned);
+                let cwd = call_cwd(spec, words, scan, hole, inherited.cwd).map(str::to_owned);
                 section.verdict = match self.world {
                     World::Local => Verdict::Deferred(Deferred::Paths {
                         dirs: matches!(domain, Domain::Dir),
@@ -1264,7 +1488,7 @@ impl<'a> Router<'a> {
                     hole,
                     at,
                     skip,
-                    call_cwd(spec, words, scan, hole, inherited_cwd),
+                    call_cwd(spec, words, scan, hole, inherited.cwd),
                     fits,
                 );
             }
@@ -1290,7 +1514,7 @@ impl<'a> Router<'a> {
             | Domain::Table(_)
             | Domain::ArgvOf { .. }
             | Domain::Ledger { .. } => {
-                section.verdict = Verdict::Opaque("not-yet-answered".into());
+                section.verdict = Verdict::Opaque("word-view-in-scalar-slot".into());
             }
         }
         sections.push(section);
@@ -1635,6 +1859,7 @@ impl<'a> Router<'a> {
         slot: usize,
         hole: usize,
         typed_in_hole: usize,
+        inherited: Inherited<'_>,
         fits: &dyn Fn(&str, &str) -> bool,
         depth: usize,
         sections: &mut Vec<Section>,
@@ -1738,6 +1963,22 @@ impl<'a> Router<'a> {
                     depth,
                     sections,
                 );
+            }
+            Domain::Sequence {
+                id,
+                granularity: Granularity::Words,
+            } => {
+                let cx = Call {
+                    spec,
+                    atoms,
+                    words,
+                    scan,
+                    hole,
+                    fits,
+                    inherited,
+                    depth,
+                };
+                self.answer_words(&cx, slot, *id, start, typed_in_hole, sections);
             }
             Domain::Grammar { grammar, .. } if grammar.alphabet() == Alphabet::Argv => {
                 let tail_words = &words[start..];
@@ -1991,7 +2232,7 @@ fn opaque(key: Vec<String>, reason: &str) -> Section {
     }
 }
 
-fn sub_range(atom: &Atom<'_>, decoded: Range<usize>) -> Range<usize> {
+pub(crate) fn sub_range(atom: &Atom<'_>, decoded: Range<usize>) -> Range<usize> {
     if let Some(inner) = &atom.inner {
         let start = (inner.start + decoded.start).min(inner.end);
         let end = (inner.start + decoded.end).min(inner.end);
@@ -2001,7 +2242,7 @@ fn sub_range(atom: &Atom<'_>, decoded: Range<usize>) -> Range<usize> {
     }
 }
 
-fn push_offer(
+pub(crate) fn push_offer(
     section: &mut Section,
     atom: &Atom<'_>,
     decoded: &Range<usize>,
@@ -2047,7 +2288,7 @@ fn push_offer(
 
 /// The directory a call runs in: the value of the last slot of `spec` that rebases the
 /// directory (`-C: dir cwd`), else the one its parent call named.
-fn call_cwd<'a>(
+pub(crate) fn call_cwd<'a>(
     spec: &Spec,
     words: &[Option<&'a str>],
     scan: &Scan,
@@ -2181,6 +2422,279 @@ fn available_ledger(
         .into_iter()
         .filter(|name| !consumed.contains(name))
         .collect()
+}
+
+/// The values options of `spec` give before atom `upto`, by key: a switch gives `true`.
+fn option_values(
+    spec: &Spec,
+    words: &[Option<&str>],
+    scan: &Scan,
+    upto: usize,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for ev in scan.events.iter().filter(|ev| ev.atom < upto) {
+        let (slot, value) = match ev.kind {
+            Kind::Option { slot } if !spec.slots()[slot].takes_value() => (slot, Some("true")),
+            Kind::Operand { slot } => (slot, words[ev.atom]),
+            Kind::Attached { slot } => (slot, words[ev.atom].and_then(|w| w.get(ev.sub.clone()))),
+            _ => continue,
+        };
+        if let Some(value) = value {
+            out.push((
+                slot_key(&spec.slots()[slot].name).to_owned(),
+                value.to_owned(),
+            ));
+        }
+    }
+    out
+}
+
+/// A route as written: its words, then its keys (`iptables -m state`).
+fn route_label(spec: &Spec) -> String {
+    let mut label = spec.route().join(" ");
+    for key in &spec.meta().keys {
+        match key {
+            RouteKey::Flag { name, value } => {
+                label.push(' ');
+                label.push_str(name);
+                if let Some(value) = value {
+                    label.push(' ');
+                    label.push_str(value);
+                }
+            }
+            RouteKey::Hole(slot) => {
+                let name = spec.slots().get(*slot).map_or("_", |s| s.name.as_str());
+                label.push_str(" <");
+                label.push_str(name);
+                label.push('>');
+            }
+        }
+    }
+    label
+}
+
+/// The values the options named `name` are given on the line, the word at `hole` aside, in
+/// order: a switch is given `""`.
+fn given_to<'w>(
+    spec: &Spec,
+    words: &[Option<&'w str>],
+    scan: &Scan,
+    name: &str,
+    hole: usize,
+) -> Vec<&'w str> {
+    let Some(slot) = spec.option(name) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ev in scan.events.iter().filter(|ev| ev.atom != hole) {
+        match ev.kind {
+            Kind::Option { slot: s } if s == slot && !spec.slots()[slot].takes_value() => {
+                out.push("")
+            }
+            Kind::Operand { slot: s } if s == slot => out.extend(words[ev.atom]),
+            Kind::Attached { slot: s } if s == slot => {
+                out.extend(words[ev.atom].and_then(|w| w.get(ev.sub.clone())));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `reading` with the flag-keyed sections the line opens, and those sections. A section stays
+/// open once its flag is given its value, its slots joining the reading's; for a flag that is
+/// `@last-wins`, only the section of its last value is open. Opening a section may let a later
+/// flag be read, so this repeats until nothing more opens.
+fn open_sections<'s>(
+    reading: &Spec,
+    keyed: &[&'s Spec],
+    words: &[Option<&str>],
+    spreads: &[bool],
+    from: usize,
+    hole: usize,
+) -> (Spec, Vec<&'s Spec>) {
+    let mut opened: Vec<&Spec> = Vec::new();
+    let mut spec = reading.clone();
+    for _ in 0..=keyed.len() {
+        let scan = Scan::of(&spec, words, spreads, from, hole);
+        let now: Vec<&Spec> = (keyed.iter().copied())
+            .filter(|section| {
+                section.meta().keys.iter().all(|key| match key {
+                    RouteKey::Flag { name, value } => {
+                        let given = given_to(&spec, words, &scan, name, hole);
+                        match value {
+                            None => !given.is_empty(),
+                            Some(value) if reading.meta().last_wins.contains(name) => {
+                                given.last() == Some(&value.as_str())
+                            }
+                            Some(value) => given.contains(&value.as_str()),
+                        }
+                    }
+                    RouteKey::Hole(_) => true,
+                })
+            })
+            .collect();
+        if now.len() == opened.len() && now.iter().zip(&opened).all(|(a, b)| std::ptr::eq(*a, *b)) {
+            break;
+        }
+        opened = now;
+        spec = reading.with_sections(opened.iter().copied());
+    }
+    (spec, opened)
+}
+
+/// Why the line rules a reading out, if it does: a word it cannot read (an unknown option, a
+/// word past its positionals, a value its sequence cannot read), the word at `hole` aside.
+fn ruled_out(
+    spec: &Spec,
+    words: &[Option<&str>],
+    scan: &Scan,
+    hole: usize,
+) -> Option<&'static str> {
+    for ev in scan.events.iter().filter(|ev| ev.atom != hole) {
+        let (slot, text) = match ev.kind {
+            Kind::Unknown => return Some("unknown-option"),
+            Kind::Positional { slot: None } => return Some("extra-word"),
+            Kind::Operand { slot } | Kind::Positional { slot: Some(slot) } => {
+                (slot, words[ev.atom])
+            }
+            Kind::Attached { slot } => (slot, words[ev.atom].and_then(|w| w.get(ev.sub.clone()))),
+            _ => continue,
+        };
+        if let (
+            Some(Domain::Sequence {
+                id,
+                granularity: Granularity::Chars,
+            }),
+            Some(text),
+        ) = (spec.domain(slot), text)
+            && !(spec
+                .sequences()
+                .parse(*id, crate::grammar::Input::Chars(text), None))
+            .is_ok_and(|p| p.viable)
+        {
+            return Some("unreadable-value");
+        }
+    }
+    None
+}
+
+/// Offer the values sections key a flag by where that flag's value is at the cursor (`-m ⌶`
+/// offers `state` for `"iptables -m state"`).
+#[allow(clippy::too_many_arguments)]
+fn harvest_section_values(
+    spec: &Spec,
+    keyed: &[&Spec],
+    atoms: &[Atom<'_>],
+    scan: &Scan,
+    hole: usize,
+    typed_in_hole: usize,
+    fits: &dyn Fn(&str, &str) -> bool,
+    sections: &mut Vec<Section>,
+) {
+    let word = atoms[hole].text.unwrap_or("");
+    let at = word.floor_char_boundary(typed_in_hole.min(word.len()));
+    let Some(ev) = scan.at(hole, at) else { return };
+    let (slot, range) = match ev.kind {
+        Kind::Operand { slot } => (slot, 0..word.len()),
+        Kind::Attached { slot } => (slot, ev.sub.clone()),
+        _ => return,
+    };
+    let flag = &spec.slots()[slot];
+    if flag.kind != SlotKind::Option {
+        return;
+    }
+    let mut values: Vec<&str> = Vec::new();
+    for section in keyed {
+        for key in &section.meta().keys {
+            if let RouteKey::Flag {
+                name,
+                value: Some(value),
+            } = key
+                && (*name == flag.name || flag.short.as_ref() == Some(name))
+                && !values.contains(&value.as_str())
+            {
+                values.push(value);
+            }
+        }
+    }
+    let typed = word.get(range.start..at.max(range.start)).unwrap_or("");
+    values.retain(|v| fits(typed, v));
+    if values.is_empty() {
+        return;
+    }
+    let key = spec.key(slot);
+    let at_slot = sections
+        .iter()
+        .position(|s| s.owner.key == key && s.owner.part == Part::Value);
+    let section = match at_slot {
+        Some(i) => &mut sections[i],
+        None => {
+            sections.push(Section {
+                owner: Owner {
+                    key,
+                    part: Part::Value,
+                },
+                replace: Some(sub_range(&atoms[hole], range.clone())),
+                witness: None,
+                notes: Vec::new(),
+                offers: Vec::new(),
+                verdict: Verdict::Offered,
+            });
+            sections.last_mut().expect("just pushed")
+        }
+    };
+    for value in values {
+        if !section.offers.iter().any(|o| o.value == value) {
+            push_offer(section, &atoms[hole], &range, value, None, Part::Value);
+        }
+    }
+    section.verdict = Verdict::Offered;
+}
+
+/// The sections of each reading, those of readings the line rules out left out (unless it rules
+/// them all out), and a reading whose joins leave nothing at the cursor giving way to one that
+/// offers. Where several readings remain, each section says whose it is; one the same as an
+/// earlier reading's is said once.
+fn merge_readings(answers: Vec<(Vec<Section>, bool)>, sections: &mut Vec<Section>) {
+    let of = answers.len();
+    let any_alive = answers.iter().any(|(_, alive)| *alive);
+    let offers = |own: &[Section]| own.iter().any(|s| !s.offers.is_empty());
+    let joined_away = |own: &[Section]| {
+        !offers(own)
+            && own
+                .iter()
+                .any(|s| s.verdict == Verdict::Empty("join-empty"))
+    };
+    let pool: Vec<(usize, Vec<Section>)> = (answers.into_iter().enumerate())
+        .filter(|(_, (_, alive))| *alive || !any_alive)
+        .map(|(i, (own, _))| (i, own))
+        .collect();
+    let some_offer = pool.iter().any(|(_, own)| offers(own));
+    let pool: Vec<(usize, Vec<Section>)> = (pool.into_iter())
+        .filter(|(_, own)| !(some_offer && joined_away(own)))
+        .collect();
+    let labelled = pool.len() > 1;
+    for (index, own) in pool {
+        for mut section in own {
+            let same = |other: &Section| {
+                other.owner == section.owner
+                    && other.replace == section.replace
+                    && other.offers == section.offers
+                    && other.verdict == section.verdict
+            };
+            if sections.iter().any(same) {
+                continue;
+            }
+            if labelled {
+                section.notes.push(Note::Reading {
+                    index: index + 1,
+                    of,
+                });
+            }
+            sections.push(section);
+        }
+    }
 }
 
 #[cfg(test)]

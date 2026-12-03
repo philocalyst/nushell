@@ -15,6 +15,7 @@ pub mod scan;
 pub mod script;
 pub mod spec;
 pub mod table;
+mod values;
 
 pub use earley::{
     Binding, Candidate, Cursor, Expect, FlagId, Granularity, Hole, HoleId, Lexeme, Overflow, Parse,
@@ -23,8 +24,9 @@ pub use earley::{
 pub use grammar::{Alphabet, Captured, Completion as GrammarCompletion, Grammar, Input, Pool};
 pub use pack::{Change, Generated, Route};
 pub use router::{
-    Admission, Answer, Asked, Atom, Catalog, Deferred, Found, Inventory, Note, Offer, Owner, Part,
-    Published, Relation, RelationError, Router, Section, Unpublished, Verdict, Witness, World,
+    Admission, Answer, Asked, Atom, Catalog, Deferred, Found, Freshness, Inventory, Note, Offer,
+    Owner, Part, Provided, Published, Relation, RelationError, Router, Section, Unpublished,
+    Verdict, Witness, World,
 };
 pub use rules::{Claim, Standing};
 pub use scan::{Event, Kind, Profile, Scan};

@@ -1,7 +1,7 @@
 //! Option presence constraints, evaluated cleanly: the cardinality of an `extern`'s groups
 //! (`(--a | --b)`, `( … )?`, `( … )+`) and `where { at-most-one [...] ... }`.
 
-use crate::spec::{RuleKind, Spec};
+use crate::spec::{Rule, RuleKind, Spec};
 use std::collections::BTreeSet;
 
 pub type Claim<'s> = (RuleKind, Vec<&'s str>);
@@ -66,28 +66,41 @@ impl Spec {
     }
 
     /// Whether adding `candidate` option slot to `written` introduces a new hard rule violation,
-    /// returning the blocking rule and conflicting written slot name if so.
+    /// returning the blocking rule and the conflicting written slot name if so.
     pub fn blocked_by<'s>(
         &'s self,
         written: &[usize],
         candidate: usize,
-    ) -> Option<(RuleKind, &'s str)> {
+    ) -> Option<(&'s Rule, &'s str)> {
         let before = self.standing(written);
         let mut next = written.to_vec();
         next.push(candidate);
         let after = self.standing(&next);
-        after
-            .broken
-            .difference(&before.broken)
-            .next()
-            .map(|(k, g)| {
-                let cand_name = self.slots()[candidate].name.as_str();
-                let other = g
-                    .iter()
-                    .copied()
-                    .find(|&n| n != cand_name)
-                    .unwrap_or(cand_name);
-                (*k, other)
-            })
+        let (kind, group) = after.broken.difference(&before.broken).next()?;
+        let cand_name = self.slots()[candidate].name.as_str();
+        let rule = (self.rules().iter())
+            .find(|r| r.kind == *kind && r.group.contains(&candidate))
+            .or_else(|| self.rules().iter().find(|r| r.kind == *kind))?;
+        let other = (group.iter().copied())
+            .find(|&n| n != cand_name)
+            .unwrap_or(cand_name);
+        Some((rule, other))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::spec::{Rule, RuleKind, Slot, Spec};
+
+    #[test]
+    fn at_least_one_is_missing_until_one_is_given() {
+        let slots = ["-e", "-f", "-v"]
+            .map(|n| Slot::option(n, None, true))
+            .to_vec();
+        let mut spec = Spec::of_signature(vec!["grep".into()], slots);
+        spec.add_rule(Rule::new(RuleKind::AtLeastOne, vec![0, 1]).labelled("(-e | -f)+"));
+        assert_eq!(spec.standing(&[2]).missing.len(), 1);
+        let both = spec.standing(&[0, 1]);
+        assert!(both.missing.is_empty() && both.broken.is_empty());
     }
 }

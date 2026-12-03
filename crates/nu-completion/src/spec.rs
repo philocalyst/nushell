@@ -244,8 +244,9 @@ pub struct TableDomain {
     /// Columns fixed to a value (`(kind: branch)`).
     pub fixed: Vec<(String, String)>,
     pub joins: Vec<Join>,
-    /// Provider parameters bound by name to slots of the call (`--profile`).
-    pub inputs: Vec<(String, usize)>,
+    /// The provider's parameters, bound by name to the holes and flags of the call and of the
+    /// routes it is under (`--profile`).
+    pub params: Vec<String>,
 }
 
 /// What a ledger hole does with the label it holds.
