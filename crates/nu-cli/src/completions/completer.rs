@@ -3646,6 +3646,8 @@ impl ReedlineCompleter for NuCompleter {
         };
         if worker.pending.as_ref() != Some(&query) {
             if worker.requests.send((query.clone(), usage)).is_ok() {
+                // An answer not taken is for a line the editor left; coming back asks again.
+                self.ready = None;
                 worker.pending = Some(query);
             } else {
                 // The worker died; the next request starts another.

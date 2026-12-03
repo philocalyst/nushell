@@ -383,3 +383,38 @@ fn one_completer_streams_provisionally_and_asks_again() {
     );
     assert!(provisional);
 }
+
+/// An answer the line editor never took is dropped once it asks for another line: going back
+/// to the first line asks again.
+#[test]
+fn an_answer_not_taken_goes_with_the_next_request() {
+    use reedline::CompletionStatus;
+    let session = Session::new(|dir| {
+        let version = dir.join("version");
+        std::fs::write(&version, "v1").expect("written");
+        format!(
+            "
+            @refresh live
+            def versions [] {{ open r#'{version}'# | lines }}
+            extern tool [version: string@versions.value]
+            ",
+            version = version.display(),
+        )
+    });
+    let mut completer = session.completer();
+    let started = Instant::now();
+    let answered = |completer: &mut NuCompleter, line: &str| {
+        completer.complete(line, line.len());
+        while completer.poll_completion() == CompletionStatus::Pending {
+            assert!(started.elapsed() < Duration::from_secs(5), "never answered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // The answer to `tool ` arrives, but the line changes before it is taken, and changes back
+    // before the answer to the new line arrives.
+    answered(&mut completer, "tool ");
+    session.write("version", "v2");
+    completer.complete("tool v", "tool v".len());
+    let (again, _) = settled(&mut completer, "tool ");
+    assert_eq!(again, ["v2"], "an answer to an earlier request was offered");
+}
