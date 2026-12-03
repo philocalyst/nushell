@@ -417,14 +417,19 @@ impl<V: Clone> TableCache<V> {
         self.inner().runs.values().any(|run| run.wanted >= request)
     }
 
-    /// Wait until a run that `request` wants finishes, or `timeout` passes, or `request` is
-    /// superseded. Whether one finished.
-    pub fn wait_for_runs(&self, request: u64, timeout: Duration) -> bool {
+    /// How many runs have finished so far, for [`Self::wait_for_runs`].
+    pub fn runs_finished(&self) -> u64 {
+        self.inner().finished
+    }
+
+    /// Wait until a run finishes after the `seen`th ([`Self::runs_finished`]), while one that
+    /// `request` wants is going, `request` is the current one and `timeout` has not passed.
+    /// Whether one finished.
+    pub fn wait_for_runs(&self, request: u64, seen: u64, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut inner = self.inner();
-        let finished = inner.finished;
         loop {
-            if inner.finished != finished {
+            if inner.finished != seen {
                 return true;
             }
             let owed = inner.runs.values().any(|run| run.wanted >= request);
@@ -606,9 +611,10 @@ mod tests {
         cache.finish(old, Some((1, Refresh::Once, Vec::new())));
         assert_eq!(cache.kept(&key("old")), Kept::Missing);
         // Waiting for what the request is owed ends when its run finishes.
+        let seen = cache.runs_finished();
         let waiter = {
             let cache = cache.clone();
-            std::thread::spawn(move || cache.wait_for_runs(second, Duration::from_secs(5)))
+            std::thread::spawn(move || cache.wait_for_runs(second, seen, Duration::from_secs(5)))
         };
         std::thread::sleep(Duration::from_millis(20));
         cache.finish(kept, Some((2, Refresh::Once, Vec::new())));

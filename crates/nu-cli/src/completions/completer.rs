@@ -690,6 +690,11 @@ fn is_delegated(item: &SemanticSuggestion) -> bool {
         .is_some_and(|source| source.starts_with("delegated"))
 }
 
+/// How many times a request is answered again as the sources it waits for finish their runs.
+const STREAMED: usize = 4;
+/// How long the worker waits for a source's run before it looks for a newer request.
+const STREAM_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// The text typed up to the cursor: what the worker is asked to complete.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CompletionQuery {
@@ -1513,6 +1518,47 @@ impl<'engine> CompletionEngine<'engine> {
         // there is (a host misspelt).
         let message = self.notice.take_beside(!items.is_empty());
         Answer { items, message }
+    }
+
+    /// Answer `query`, and again each time a run of a source the answer waits for ends (at
+    /// most [`STREAMED`] more times), so that rows the session's table cache did not have in
+    /// time stream in. Each answer is handed to `answered` with whether more may come; it says
+    /// whether to go on. Each wait lasts at most `slice`, after which `superseded` says whether a
+    /// newer request ends this one. Runs no request since this one wants are cancelled.
+    fn answer_streaming(
+        &self,
+        query: &CompletionQuery,
+        slice: std::time::Duration,
+        mut answered: impl FnMut(Answer, bool) -> bool,
+        superseded: impl Fn() -> bool,
+    ) {
+        let cache = &self.engine_state.completion.tables;
+        let request = cache.begin_request();
+        let mut seen = cache.runs_finished();
+        let mut answer = self.answer(query);
+        let mut streamed = 0;
+        loop {
+            cache.cancel_unwanted(request);
+            let more = streamed < STREAMED && cache.owes(request);
+            if !answered(answer, more) || !more {
+                return;
+            }
+            loop {
+                if cache.wait_for_runs(request, seen, slice) {
+                    break;
+                }
+                if superseded() {
+                    return;
+                }
+                if !cache.owes(request) {
+                    answered(self.answer(query), false);
+                    return;
+                }
+            }
+            seen = cache.runs_finished();
+            streamed += 1;
+            answer = self.answer(query);
+        }
     }
 
     /// [`Self::dispatch_query`], each suggestion replacing the whole word at the cursor.
@@ -3355,7 +3401,9 @@ pub struct NuCompleter {
 /// given that it has not answered yet.
 struct Worker {
     requests: mpsc::Sender<(CompletionQuery, Option<Arc<UsageIndex>>)>,
-    answers: mpsc::Receiver<(CompletionQuery, Suggestions)>,
+    /// Each answer, and whether more for the same query may come.
+    answers: mpsc::Receiver<(CompletionQuery, Suggestions, bool)>,
+    /// The query not answered yet, or still being answered as its sources' runs end.
     pending: Option<CompletionQuery>,
 }
 
@@ -3453,7 +3501,12 @@ impl NuCompleter {
             .name("completion worker".into())
             .stack_size(super::EVALUATION_STACK_SIZE)
             .spawn(move || {
-                while let Ok(mut request) = request_rx.recv() {
+                // A request that came while the last one streamed in.
+                let newer = RefCell::new(None);
+                loop {
+                    let Some(mut request) = newer.take().or_else(|| request_rx.recv().ok()) else {
+                        return;
+                    };
                     while let Ok(newer) = request_rx.try_recv() {
                         request = newer;
                     }
@@ -3463,8 +3516,24 @@ impl NuCompleter {
                             .with_cache(view.clone())
                             .with_parse_cache(parse_cache.clone());
                     engine.usage = usage;
-                    let answer = engine.answer(&query);
-                    if answer_tx.send((query, answer.items)).is_err() {
+                    let mut gone = false;
+                    engine.answer_streaming(
+                        &query,
+                        STREAM_SLICE,
+                        |answer, more| {
+                            gone = answer_tx.send((query.clone(), answer.items, more)).is_err();
+                            !gone
+                        },
+                        || match request_rx.try_recv() {
+                            Ok(request) => {
+                                *newer.borrow_mut() = Some(request);
+                                true
+                            }
+                            Err(mpsc::TryRecvError::Empty) => false,
+                            Err(mpsc::TryRecvError::Disconnected) => true,
+                        },
+                    );
+                    if gone {
                         return;
                     }
                 }
@@ -3477,10 +3546,11 @@ impl NuCompleter {
         })
     }
 
-    /// Takes in what the worker has answered, and says whether that settles its pending query.
+    /// Takes in what the worker has answered, and says whether an answer to its pending query
+    /// came: the last, or one of those that come as its sources' runs end.
     fn drain_answers(&mut self) -> bool {
-        let mut settled = false;
-        while let Some((query, items)) = self
+        let mut arrived = false;
+        while let Some((query, items, more)) = self
             .worker
             .as_ref()
             .and_then(|worker| worker.answers.try_recv().ok())
@@ -3488,12 +3558,14 @@ impl NuCompleter {
             if let Some(worker) = self.worker.as_mut()
                 && worker.pending.as_ref() == Some(&query)
             {
-                worker.pending = None;
-                settled = true;
+                arrived = true;
+                if !more {
+                    worker.pending = None;
+                }
             }
             self.latest = Some((query, items));
         }
-        settled
+        arrived
     }
 
     /// Whether the completer that would run at `pos` is `@interactive`, so
@@ -3519,8 +3591,21 @@ impl NuCompleter {
     ) -> (Suggestions, Option<String>) {
         let query = CompletionQuery::new(line, pos);
         let interactive = self.is_interactive_at(query.typed(), query.cursor());
-        let answer = self.engine(!interactive).answer(&query);
-        (answer.items, answer.message)
+        // The caller waits for the whole answer: the runs of its sources included.
+        let mut last = None;
+        self.engine(!interactive).answer_streaming(
+            &query,
+            super::tables::RUN_LIMIT,
+            |answer, _| {
+                last = Some(answer);
+                true
+            },
+            || false,
+        );
+        match last {
+            Some(answer) => (answer.items, answer.message),
+            None => (Suggestions::default(), None),
+        }
     }
 }
 
@@ -3571,10 +3656,11 @@ impl ReedlineCompleter for NuCompleter {
     }
 
     fn poll_completion(&mut self) -> CompletionStatus {
-        let settled = self.drain_answers();
+        let arrived = self.drain_answers();
         match self.worker.as_ref() {
+            // The open menu shows the newest answer, and more may follow.
+            Some(_) if arrived => CompletionStatus::Ready,
             Some(worker) if worker.pending.is_some() => CompletionStatus::Pending,
-            Some(_) if settled => CompletionStatus::Ready,
             _ => CompletionStatus::Idle,
         }
     }
