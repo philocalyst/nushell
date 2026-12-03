@@ -32,6 +32,10 @@ pub(crate) fn candidates(part: &SpecPart, ctx: &Context) -> Candidates {
     let mut offer = Offer::new(ctx);
     match part {
         SpecPart::CompleterSource if ctx.prefix.starts_with(b"$") => offer.constant_tables(),
+        SpecPart::CompleterSource if ctx.prefix.is_empty() => {
+            offer.sources();
+            offer.constant_tables();
+        }
         SpecPart::CompleterSource => offer.sources(),
         SpecPart::CompleterColumn { source } | SpecPart::CompleterFilterKey { source } => {
             offer.columns(source)
@@ -102,25 +106,32 @@ impl<'c> Offer<'c> {
         }
     }
 
-    /// The `const` variables in scope that hold a table or a list.
+    /// The `const` variables in scope that hold a table or a list, innermost scope first.
     fn constant_tables(&mut self) {
         let working_set = self.ctx.working_set;
+        let mut removed_overlays = vec![];
+        let mut frames = Vec::new();
+        for scope_frame in working_set.delta.scope.iter().rev() {
+            frames.extend(scope_frame.active_overlays(&mut removed_overlays).rev());
+        }
+        frames.extend(
+            (working_set.permanent_state)
+                .active_overlays(&removed_overlays)
+                .rev(),
+        );
         let mut seen = Vec::new();
-        for id in (0..working_set.num_vars()).rev() {
-            let var_id = nu_protocol::VarId::new(id);
-            let variable = working_set.get_variable(var_id);
-            let Some(value @ Value::List { .. }) = &variable.const_val else {
+        for (name, &var_id) in frames.into_iter().flat_map(|frame| &frame.vars) {
+            let Some(value @ Value::List { .. }) = &working_set.get_variable(var_id).const_val
+            else {
                 continue;
             };
-            let name =
-                String::from_utf8_lossy(working_set.get_span_contents(variable.declaration_span))
-                    .into_owned();
-            let name = format!("${}", name.trim_start_matches('$'));
-            if working_set.find_variable(name.as_bytes()) != Some(var_id) || seen.contains(&name) {
+            // Shadowed or hidden by `unlet`: not this variable.
+            if seen.contains(name) || working_set.find_variable(name) != Some(var_id) {
                 continue;
             }
-            let description = Some(value.get_type().to_string());
             seen.push(name.clone());
+            let description = Some(value.get_type().to_string());
+            let name = String::from_utf8_lossy(name).into_owned();
             self.push(name, description, SuggestionKind::Variable);
         }
     }
@@ -154,6 +165,13 @@ impl<'c> Offer<'c> {
             };
             if !seen.contains(&text) {
                 seen.push(text.clone());
+                // A value that would end the word early is written quoted.
+                let ends_word = |c: char| c.is_whitespace() || "()[],|\"'`".contains(c);
+                let text = if text.is_empty() || text.contains(ends_word) {
+                    nu_utils::escape_quote_string(&text)
+                } else {
+                    text
+                };
                 self.push(text, None, SuggestionKind::Value(cell.get_type()));
             }
         }

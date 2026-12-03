@@ -444,3 +444,32 @@ fn writing_a_spec_completes_its_parts() {
     assert_eq!(offered(source, "type t = [b: string@git-refs.na"), ["name"]);
     assert_eq!(offered(source, "type t = [b: quo"), ["quoted"]);
 }
+
+/// A bare `@` offers const tables beside providers and builtins; a section's name in single
+/// quotes offers the parent's flags; a hole in a route's name completes like a body's; a
+/// fixed value that would end the word is offered quoted.
+#[test]
+fn writing_a_spec_completes_everywhere_a_source_is_written() {
+    let source = r#"
+        def git-refs []: nothing -> table<name: string, kind: string> { [] }
+        const modes = [[name kind]; [fast "very quick"] [slow careful]]
+        extern iptables [--match(-m)*: string]
+    "#;
+    let bare = offered(source, "extern tool [b: string@");
+    assert!(bare.contains(&"git-refs".to_string()), "{bare:?}");
+    assert!(bare.contains(&"hosts".to_string()), "{bare:?}");
+    assert!(bare.contains(&"$modes".to_string()), "{bare:?}");
+    assert_eq!(offered(source, "extern 'iptables -"), ["--match", "-m"]);
+    assert_eq!(
+        offered(source, "extern \"git checkout <b: string@git-r"),
+        ["git-refs"]
+    );
+    assert_eq!(
+        offered(source, "extern \"git checkout <b: string@git-refs."),
+        ["kind", "name"]
+    );
+    assert_eq!(
+        offered(source, "extern tool [b: string@$modes.name(kind: "),
+        ["\"very quick\"", "careful"]
+    );
+}

@@ -1744,9 +1744,15 @@ fn spec_part(before: &[u8], in_route: bool) -> Option<(SpecPart, usize)> {
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
 
     if in_route {
+        // In a hole of the name, `"git checkout <b: string@⌶"`: written like a hole of a body.
+        if let Some(open) = before.iter().rposition(|byte| *byte == b'<')
+            && !before[open..].contains(&b'>')
+        {
+            return spec_part(&before[open + 1..], false);
+        }
         // A flag of the parent, after its words: `"iptables -⌶"`.
-        let written = before[..start]
-            .strip_prefix(b"\"")
+        let written = (before[..start].strip_prefix(b"\""))
+            .or_else(|| before[..start].strip_prefix(b"'"))
             .unwrap_or(&before[..start]);
         let flag = word.starts_with(b"-") && written.last().is_some_and(u8::is_ascii_whitespace);
         let parent: Vec<&[u8]> = (written.split(u8::is_ascii_whitespace))
