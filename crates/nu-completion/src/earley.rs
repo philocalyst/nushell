@@ -17,6 +17,7 @@
 //!
 
 use crate::spec::{Code, Diagnostic, Domain, unescape_string};
+use nu_utils::time::Instant;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt,
@@ -475,9 +476,88 @@ impl SeqGrammar {
             return Err(Overflow);
         }
         let compiled = Compiled::new(self, root, mode);
-        let mut chart = Chart::new(&compiled, input, cursor);
+        let mut chart = Chart::new(&compiled, input, cursor, None);
         chart.run()?;
         chart.finish()
+    }
+
+    /// One derivation of `input` as rule `root`: what reads each piece of it, in order. The
+    /// reading binding the most holes is taken; input that is no sentence yet (a line being
+    /// typed) gives the derivation of the longest prefix the chart reached. Gives up past
+    /// `deadline` as it does past [`MAX_ITEMS`].
+    pub fn derive(
+        &self,
+        root: SeqId,
+        input: Input<'_>,
+        deadline: Option<Instant>,
+    ) -> Result<Derivation, Overflow> {
+        let (mode, len) = match input {
+            Input::Chars(s) => (Granularity::Chars, s.len()),
+            Input::Words(w) => (Granularity::Words, w.len()),
+        };
+        if len > MAX_INPUT {
+            return Err(Overflow);
+        }
+        let compiled = Compiled::new(self, root, mode);
+        let mut chart = Chart::new(&compiled, input, None, deadline);
+        chart.run()?;
+        Ok(chart.derivation())
+    }
+}
+
+/// What reads a [`Piece`] of the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Read {
+    /// A literal (`"#{"`, `"-o"`).
+    Literal,
+    /// A flag's spelling.
+    Flag(FlagId),
+    /// A hole.
+    Hole(HoleId),
+    /// What a back-referenced hole matched (`$delim`).
+    BackRef,
+    /// `ws`
+    Space,
+    /// `text`
+    Text,
+    /// `quoted`
+    Quoted,
+}
+
+/// A piece of the input and what reads it: bytes reading characters, words reading words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    pub range: Range<usize>,
+    pub read: Read,
+}
+
+/// One derivation of an input: its pieces in order, and the literals among them that open and
+/// close a bracket written in the same sequence (`"#{" tmux-expr "}"`, `"(" find-expr ")"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Derivation {
+    pub pieces: Vec<Piece>,
+    /// Pairs of indices into `pieces`: an opening literal and the one closing it.
+    pub brackets: Vec<(usize, usize)>,
+    /// Whether the whole input is a sentence; if not, the pieces read a prefix of it.
+    pub complete: bool,
+}
+
+/// Where in `literal` the bracket it opens is (`{` of `#{`), or `None` if it opens none.
+pub fn opening_bracket(literal: &str) -> Option<usize> {
+    literal.rfind(['(', '[', '{'])
+}
+
+/// Where in `literal` the bracket it closes is, or `None` if it closes none.
+pub fn closing_bracket(literal: &str) -> Option<usize> {
+    literal.find([')', ']', '}'])
+}
+
+/// The bracket that closes `open`.
+fn closer_of(open: u8) -> u8 {
+    match open {
+        b'(' => b')',
+        b'[' => b']',
+        _ => b'}',
     }
 }
 
@@ -907,9 +987,25 @@ struct Item {
     env: Vec<Bind>,
 }
 
+/// How an item of a set was first derived, by indices into the sets: enough to walk one
+/// derivation back without making it part of what tells items apart.
+#[derive(Debug, Clone, Copy)]
+enum Link {
+    /// Predicted by item `parent` of the same set, or the start.
+    Predicted { parent: Option<u32> },
+    /// Item `prev` of set `from` read a term ending here.
+    Scanned { from: u32, prev: u32 },
+    /// Item `parent` of the set where `child` began advanced over `child`, completed here.
+    Completed { parent: u32, child: u32 },
+    /// Item `prev` of set `from` read the cursor's token.
+    Wild { from: u32, prev: u32 },
+}
+
 #[derive(Default)]
 struct Set {
     items: Vec<Item>,
+    /// How each of `items` was first derived.
+    links: Vec<Link>,
     seen: HashSet<Item>,
     waiting: HashMap<u32, Vec<usize>>,
     /// Items completed in this set that also began here.
@@ -924,7 +1020,12 @@ struct Chart<'g, 'i> {
     items: usize,
     wilds: Vec<(usize, Expect, usize)>,
     wild_ids: HashMap<(usize, Expect, usize), u32>,
+    /// When the parse gives up, as it does past [`MAX_ITEMS`].
+    deadline: Option<Instant>,
 }
+
+/// How many items are added between two looks at the clock.
+const CLOCK_EVERY: usize = 1024;
 
 fn is_ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -956,7 +1057,12 @@ fn rank(readings: &mut [Reading]) {
 }
 
 impl<'g, 'i> Chart<'g, 'i> {
-    fn new(c: &'g Compiled<'g>, input: Input<'i>, cursor: Option<Cursor<'i>>) -> Self {
+    fn new(
+        c: &'g Compiled<'g>,
+        input: Input<'i>,
+        cursor: Option<Cursor<'i>>,
+        deadline: Option<Instant>,
+    ) -> Self {
         let len = match input {
             Input::Chars(s) => s.len(),
             Input::Words(w) => w.len(),
@@ -971,6 +1077,7 @@ impl<'g, 'i> Chart<'g, 'i> {
             items: 0,
             wilds: Vec::new(),
             wild_ids: HashMap::new(),
+            deadline,
         }
     }
 
@@ -978,12 +1085,18 @@ impl<'g, 'i> Chart<'g, 'i> {
         self.sets.len() - 1
     }
 
-    fn add(&mut self, at: usize, item: Item) -> Result<(), Overflow> {
+    fn add(&mut self, at: usize, item: Item, link: Link) -> Result<(), Overflow> {
         let set = &mut self.sets[at];
         if set.seen.insert(item.clone()) {
             set.items.push(item);
+            set.links.push(link);
             self.items += 1;
             if self.items > MAX_ITEMS {
+                return Err(Overflow);
+            }
+            if self.items.is_multiple_of(CLOCK_EVERY)
+                && self.deadline.is_some_and(|at| Instant::now() >= at)
+            {
                 return Err(Overflow);
             }
         }
@@ -1002,6 +1115,7 @@ impl<'g, 'i> Chart<'g, 'i> {
                     wild: None,
                     env: Vec::new(),
                 },
+                Link::Predicted { parent: None },
             )?;
         }
         for i in 0..=self.len() {
@@ -1015,18 +1129,18 @@ impl<'g, 'i> Chart<'g, 'i> {
                     None => self.complete(i, k, &item)?,
                     Some(Sym::Nt(nt)) => self.predict(i, k, &item, nt)?,
                     Some(Sym::T(term)) if self.c.is_free(term) || self.c.is_free_word(term) => {
-                        free.push((item.clone(), term));
+                        free.push((k, item.clone(), term));
                     }
                     Some(Sym::T(term)) => {
-                        self.scan(i, &item, term)?;
-                        self.inject(i, &item, term)?;
+                        self.scan(i, k, &item, term)?;
+                        self.inject(i, k, &item, term)?;
                     }
                 }
                 k += 1;
             }
-            for (item, term) in free {
-                self.scan(i, &item, term)?;
-                self.inject(i, &item, term)?;
+            for (k, item, term) in free {
+                self.scan(i, k, &item, term)?;
+                self.inject(i, k, &item, term)?;
             }
         }
         Ok(())
@@ -1081,7 +1195,11 @@ impl<'g, 'i> Chart<'g, 'i> {
         for p in parents {
             let parent = self.sets[origin].items[p].clone();
             if let Some(next) = self.combine(&parent, item, at) {
-                self.add(at, next)?;
+                let link = Link::Completed {
+                    parent: p as u32,
+                    child: k as u32,
+                };
+                self.add(at, next, link)?;
             }
         }
         Ok(())
@@ -1102,6 +1220,9 @@ impl<'g, 'i> Chart<'g, 'i> {
                     wild: item.wild,
                     env: item.env.clone(),
                 },
+                Link::Predicted {
+                    parent: Some(k as u32),
+                },
             )?;
         }
         let done: Vec<usize> = (self.sets[at].done_here.iter().copied())
@@ -1110,7 +1231,11 @@ impl<'g, 'i> Chart<'g, 'i> {
         for d in done {
             let child = self.sets[at].items[d].clone();
             if let Some(next) = self.combine(item, &child, at) {
-                self.add(at, next)?;
+                let link = Link::Completed {
+                    parent: k as u32,
+                    child: d as u32,
+                };
+                self.add(at, next, link)?;
             }
         }
         Ok(())
@@ -1363,14 +1488,18 @@ impl<'g, 'i> Chart<'g, 'i> {
         }
     }
 
-    fn scan(&mut self, at: usize, item: &Item, term: Term<'g>) -> Result<(), Overflow> {
+    fn scan(&mut self, at: usize, k: usize, item: &Item, term: Term<'g>) -> Result<(), Overflow> {
         if at == self.len() {
             return Ok(());
         }
         for (end, binds) in self.matches(at, item, term) {
             let mut env = item.env.clone();
             env.extend(binds);
-            self.add(end, Self::advanced(item, item.wild, env))?;
+            let link = Link::Scanned {
+                from: at as u32,
+                prev: k as u32,
+            };
+            self.add(end, Self::advanced(item, item.wild, env), link)?;
         }
         Ok(())
     }
@@ -1448,7 +1577,7 @@ impl<'g, 'i> Chart<'g, 'i> {
     }
 
     /// Read the token at the cursor as a wildcard for `term`, if what is typed allows it.
-    fn inject(&mut self, at: usize, item: &Item, term: Term<'g>) -> Result<(), Overflow> {
+    fn inject(&mut self, at: usize, k: usize, item: &Item, term: Term<'g>) -> Result<(), Overflow> {
         if item.wild.is_some() {
             return Ok(());
         }
@@ -1473,7 +1602,11 @@ impl<'g, 'i> Chart<'g, 'i> {
                     id
                 }
             };
-            self.add(end, Self::advanced(item, Some(id), item.env.clone()))?;
+            let link = Link::Wild {
+                from: at as u32,
+                prev: k as u32,
+            };
+            self.add(end, Self::advanced(item, Some(id), item.env.clone()), link)?;
         }
         Ok(())
     }
@@ -1487,6 +1620,115 @@ impl<'g, 'i> Chart<'g, 'i> {
                     range: b.start as usize..b.end as usize,
                 })
                 .collect(),
+        }
+    }
+
+    /// One derivation the chart holds: of the whole input, by the complete reading binding the
+    /// most holes; failing that, of the longest prefix any item reads, with what the items
+    /// that predicted it read before.
+    fn derivation(&self) -> Derivation {
+        let len = self.len();
+        let is_whole = |item: &Item| {
+            let prod = &self.c.prods[item.prod as usize];
+            prod.lhs == self.c.start
+                && item.origin == 0
+                && item.wild.is_none()
+                && usize::from(item.dot) == prod.rhs.len()
+        };
+        let whole = (self.sets[len].items.iter().enumerate())
+            .filter(|(_, item)| is_whole(item))
+            .max_by_key(|(k, item)| (item.env.len(), std::cmp::Reverse(*k)));
+        let (end, k, complete) = match whole {
+            Some((k, _)) => (len, k, true),
+            None => {
+                // The longest prefix, by an item that has read something up to it.
+                let Some((end, k)) = (0..=len).rev().find_map(|at| {
+                    let set = &self.sets[at];
+                    (set.items.iter().enumerate())
+                        .filter(|(_, item)| item.dot > 0 && item.wild.is_none())
+                        .max_by_key(|(k, item)| (item.env.len(), std::cmp::Reverse(*k)))
+                        .map(|(k, _)| (at, k))
+                }) else {
+                    return Derivation::default();
+                };
+                (end, k, false)
+            }
+        };
+
+        // Walk back from the item: each chain of links is one production's instance, whose
+        // literals may pair as brackets.
+        let mut pieces: Vec<(Piece, u32, Option<&'g str>)> = Vec::new();
+        let mut chains = vec![(end, k, true)];
+        let mut instance = 0u32;
+        while let Some((mut set, mut k, spine)) = chains.pop() {
+            instance += 1;
+            loop {
+                let item = &self.sets[set].items[k];
+                match self.sets[set].links[k] {
+                    Link::Scanned { from, prev } => {
+                        let (from, prev) = (from as usize, prev as usize);
+                        let rhs = &self.c.prods[item.prod as usize].rhs;
+                        if let Some(Sym::T(term)) = rhs.get(usize::from(item.dot) - 1) {
+                            let (read, literal) = match *term {
+                                Term::Lit(text) => (Read::Literal, Some(text)),
+                                Term::Flag(flag) => (Read::Flag(flag), None),
+                                Term::Hole(hole) => (Read::Hole(hole), None),
+                                Term::BackRef(_) => (Read::BackRef, None),
+                                Term::Space => (Read::Space, None),
+                                Term::Text => (Read::Text, None),
+                                Term::Quoted => (Read::Quoted, None),
+                            };
+                            let piece = Piece {
+                                range: from..set,
+                                read,
+                            };
+                            pieces.push((piece, instance, literal));
+                        }
+                        (set, k) = (from, prev);
+                    }
+                    Link::Completed { parent, child } => {
+                        chains.push((set, child as usize, false));
+                        let origin = self.sets[set].items[child as usize].origin as usize;
+                        (set, k) = (origin, parent as usize);
+                    }
+                    Link::Wild { from, prev } => (set, k) = (from as usize, prev as usize),
+                    // Past the start of the whole input's derivation, the items that predicted
+                    // a prefix's item read what came before it.
+                    Link::Predicted {
+                        parent: Some(parent),
+                    } if spine && !complete => {
+                        instance += 1;
+                        k = parent as usize;
+                    }
+                    Link::Predicted { .. } => break,
+                }
+            }
+        }
+        pieces.sort_by_key(|(piece, _, _)| piece.range.start);
+
+        // A literal closing a bracket pairs with the last one its instance left open.
+        let mut brackets = Vec::new();
+        let mut open: HashMap<u32, Vec<(usize, u8)>> = HashMap::new();
+        for (i, (_, instance, literal)) in pieces.iter().enumerate() {
+            let Some(literal) = literal else { continue };
+            let bytes = literal.as_bytes();
+            let stack = open.entry(*instance).or_default();
+            if let Some(at) = closing_bracket(literal) {
+                if let Some(&(opened, kind)) = stack.last()
+                    && closer_of(kind) == bytes[at]
+                {
+                    stack.pop();
+                    brackets.push((opened, i));
+                }
+            } else if let Some(at) = opening_bracket(literal) {
+                stack.push((i, bytes[at]));
+            }
+        }
+        brackets.sort_unstable();
+        Derivation {
+            pieces: pieces.into_iter().map(|(piece, _, _)| piece).collect(),
+            brackets,
+            complete,
         }
     }
 
@@ -1833,6 +2075,136 @@ mod tests {
         );
         g.check().expect("valid");
         (g, expr)
+    }
+
+    /// Each piece of a derivation of `input` as `text:what`, and its brackets as `(open close)`.
+    fn derived(g: &SeqGrammar, root: SeqId, input: Input<'_>) -> (Vec<String>, Vec<String>) {
+        let derivation = g.derive(root, input, None).expect("derive");
+        let text = |range: &Range<usize>| match input {
+            Input::Chars(s) => s[range.clone()].to_owned(),
+            Input::Words(w) => (w[range.clone()].iter().flatten().copied())
+                .collect::<Vec<_>>()
+                .join(" "),
+        };
+        let pieces = (derivation.pieces.iter())
+            .map(|p| {
+                let what = match p.read {
+                    Read::Literal => "lit".to_owned(),
+                    Read::Flag(f) => format!("flag{}", g.flag(f).spelling),
+                    Read::Hole(h) => g.hole(h).name.clone().unwrap_or_else(|| "_".into()),
+                    other => format!("{other:?}").to_lowercase(),
+                };
+                format!("{}:{what}", text(&p.range))
+            })
+            .collect();
+        let brackets = (derivation.brackets.iter())
+            .map(|&(open, close)| {
+                let (open, close) = (&derivation.pieces[open], &derivation.pieces[close]);
+                format!(
+                    "{}@{} {}@{}",
+                    text(&open.range),
+                    open.range.start,
+                    text(&close.range),
+                    close.range.start
+                )
+            })
+            .collect();
+        (pieces, brackets)
+    }
+
+    /// A derivation reads every piece of the input by what reads it, the most structured
+    /// reading first, and pairs the brackets one rule writes.
+    #[test]
+    fn derivations_tag_each_piece_and_pair_brackets() {
+        let (g, id) = ssh_target();
+        let (pieces, _) = derived(&g, id, Input::Chars("bob@host:22"));
+        assert_eq!(
+            pieces,
+            ["bob:user", "@:lit", "host:host", "::lit", "22:port"]
+        );
+
+        let (g, id) = tmux();
+        let text = "#{?#{==:#{pane_current_command},vim},a,b}";
+        let (pieces, brackets) = derived(&g, id, Input::Chars(text));
+        assert_eq!(
+            pieces,
+            [
+                "#{:lit",
+                "?:lit",
+                "#{:lit",
+                "==:lit",
+                "::lit",
+                "#{:lit",
+                "pane_current_command:variable",
+                "}:lit",
+                ",:lit",
+                "vim:variable",
+                "}:lit",
+                ",:lit",
+                "a:text",
+                ",:lit",
+                "b:text",
+                "}:lit",
+            ]
+        );
+        assert_eq!(brackets, ["#{@0 }@40", "#{@3 }@35", "#{@8 }@30"]);
+
+        let (g, id) = find_expr();
+        let line = ["(", "!", "-name", "*.tmp", "-o", "-type", "f", ")"];
+        let words: Vec<Option<&str>> = line.iter().map(|w| Some(*w)).collect();
+        let (pieces, brackets) = derived(&g, id, Input::Words(&words));
+        assert_eq!(
+            pieces,
+            [
+                "(:lit",
+                "!:lit",
+                "-name:flag-name",
+                "*.tmp:name",
+                "-o:lit",
+                "-type:flag-type",
+                "f:type",
+                "):lit"
+            ]
+        );
+        assert_eq!(brackets, ["(@0 )@7"]);
+    }
+
+    /// Input that is no sentence yet derives as far as it reads; an unclosed bracket pairs
+    /// with nothing.
+    #[test]
+    fn unfinished_input_derives_its_longest_prefix() {
+        let (g, id) = tmux();
+        let derivation = g
+            .derive(id, Input::Chars("#{?#{==:#{pane_cur"), None)
+            .expect("derive");
+        assert!(!derivation.complete);
+        assert!(derivation.brackets.is_empty());
+        let (pieces, _) = derived(&g, id, Input::Chars("#{?#{==:#{pane_cur"));
+        assert_eq!(
+            pieces,
+            [
+                "#{:lit",
+                "?:lit",
+                "#{:lit",
+                "==:lit",
+                "::lit",
+                "#{:lit",
+                "pane_cur:variable"
+            ]
+        );
+        let (g, id) = find_expr();
+        let words = [Some("("), Some("-name"), Some("x"), Some("-o")];
+        let (pieces, _) = derived(&g, id, Input::Words(&words));
+        assert_eq!(pieces, ["(:lit", "-name:flag-name", "x:name", "-o:lit"]);
+    }
+
+    /// A parse past its deadline gives up as one past its size does.
+    #[test]
+    fn a_derivation_past_its_deadline_gives_up() {
+        let (g, id) = tmux();
+        let text = "#{?".repeat(400);
+        let past = Instant::now() - std::time::Duration::from_millis(1);
+        assert_eq!(g.derive(id, Input::Chars(&text), Some(past)), Err(Overflow));
     }
 
     #[test]
