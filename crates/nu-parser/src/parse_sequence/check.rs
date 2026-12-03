@@ -6,8 +6,8 @@ use super::{
 };
 use nu_protocol::{
     CompareTypes, Completion, Delegation, Element, ElementKind, FlagSpec, FlagValue, Hole,
-    ParseError, RoutePart, Sequence, SequenceBuiltin, Span, Spanned, TableRef, TableSource, Type,
-    TypeExpr, TypeKind, engine::StateWorkingSet,
+    ParseError, RoutePart, Sequence, SequenceBuiltin, Span, Spanned, SpellingPart, TableRef,
+    TableSource, Type, TypeExpr, TypeKind, engine::StateWorkingSet,
 };
 
 /// The names and type of the holes, flags and sources of one declaration (an `extern` body or a
@@ -39,8 +39,14 @@ impl<'e> Declaration<'e> {
                 }
                 ElementKind::Flag(flag) => {
                     self.flags.push(flag);
+                    for part in &flag.spelling {
+                        if let SpellingPart::Hole(hole) = part {
+                            self.holes.push(hole);
+                            self.add_type(&hole.ty);
+                        }
+                    }
                     match &flag.value {
-                        FlagValue::Switch => {}
+                        FlagValue::Switch | FlagValue::Glued { .. } => {}
                         FlagValue::Value(ty) | FlagValue::Variadic(ty) => self.add_type(ty),
                         FlagValue::Words(holes) => {
                             for hole in holes {

@@ -132,7 +132,7 @@ fn project_flag(
             Some(word_shape(working_set, ty)),
             type_completion(working_set, ty),
         ),
-        FlagValue::Variadic(_) | FlagValue::Words(_) => return,
+        FlagValue::Glued { .. } | FlagValue::Variadic(_) | FlagValue::Words(_) => return,
     };
     let text = flag.leading_text();
     let mut named = Flag::new(String::new());

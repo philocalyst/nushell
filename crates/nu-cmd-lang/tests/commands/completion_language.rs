@@ -315,7 +315,7 @@ fn flags_are_spelled_as_the_program_spells_them() {
             --arg*: [name: string, value: string]
             -L<dir>: directory
             -std=<std>: string@[c11 c17]
-            "-c:<stream>": string
+            "-c:<stream: string@[v a]>": string
             +<toolchain>: string
             /MIR
             -exec
@@ -356,12 +356,15 @@ fn flags_are_spelled_as_the_program_spells_them() {
     assert_eq!(glued.text(), "-L<dir>");
     assert_eq!(glued.leading_text(), "-L");
     assert!(
-        matches!(&glued.spelling[1], SpellingPart::Hole(name) if text(&engine_state, name.span) == "dir")
+        matches!(&glued.spelling[1], SpellingPart::Hole(hole) if text(&engine_state, hole.name.as_ref().expect("named").span) == "dir")
     );
     assert_eq!(flag(&body[6]).name(), "std");
     let stream = flag(&body[7]);
     assert_eq!(stream.text(), "-c:<stream>");
-    assert_eq!(text(&engine_state, stream.span), "\"-c:<stream>\"");
+    assert_eq!(
+        text(&engine_state, stream.span),
+        "\"-c:<stream: string@[v a]>\""
+    );
     assert_eq!(flag(&body[8]).text(), "+<toolchain>");
     assert_eq!(flag(&body[9]).text(), "/MIR");
     assert_eq!(flag(&body[10]).text(), "-exec");
@@ -490,11 +493,8 @@ fn sources_of_every_kind() {
         completion(9),
         Some(Completion::Table(table)) if table.table == TableRef::Builtin(BuiltinTable::None)
     ));
-    let FlagValue::Value(TypeExpr {
-        kind: TypeKind::List(inner),
-        ..
-    }) = &flag(&meta(&cc).body[10]).value
-    else {
+    let wl = flag(&meta(&cc).body[10]);
+    let TypeKind::List(inner) = &wl.value_hole().expect("a glued list").ty.kind else {
         panic!("expected list<ld>");
     };
     assert_eq!(inner.kind, TypeKind::Command("ld".into()));
@@ -809,7 +809,7 @@ fn spelling_parts_and_markers_are_disjoint() {
             .iter()
             .map(|part| match part {
                 SpellingPart::Text(part) => part.span,
-                SpellingPart::Hole(hole) => hole.span,
+                SpellingPart::Hole(hole) => hole.name.as_ref().expect("named").span,
             })
             .collect();
         spans.extend(flag.negatable);
@@ -829,11 +829,69 @@ fn spelling_parts_and_markers_are_disjoint() {
                 .iter()
                 .map(|part| match part {
                     SpellingPart::Text(part) => text(&engine_state, part.span),
-                    SpellingPart::Hole(hole) => text(&engine_state, hole.span),
+                    SpellingPart::Hole(hole) => {
+                        text(&engine_state, hole.name.as_ref().expect("named").span)
+                    }
                 })
                 .collect::<Vec<_>>(),
         );
     }
     assert_eq!(texts, [vec!["--", "track"], vec!["--color"], vec!["-I"]]);
     assert_eq!(flag(&meta(&tool).body[0]).leading_text(), "--track");
+}
+
+/// `<name>` without a type is the glued value; `<name: TYPE>` is part of the name, and the
+/// value after `:` is the next word.
+#[test]
+fn a_spelling_hole_is_the_value_unless_it_has_a_type() {
+    let engine_state = parse_ok(
+        r#"
+        def codecs [--stream: string]: nothing -> table<codec: string, stream: string> { [] }
+        extern ffmpeg [
+            -I<dir>: directory
+            "-c:<stream: string@[v a s d]>"*: string@codecs.codec
+        ]
+        "#,
+    );
+    let ffmpeg = signature(&engine_state, "ffmpeg");
+    let body = &meta(&ffmpeg).body;
+
+    let include = flag(&body[0]);
+    assert_eq!(include.value, FlagValue::Glued { hole: 1 });
+    let dir = include.value_hole().expect("the value's hole");
+    assert_eq!(dir.ty.kind, TypeKind::Shape(SyntaxShape::Directory));
+    assert_eq!(text(&engine_state, dir.ty.span), "directory");
+
+    let codec = flag(&body[1]);
+    assert!(codec.repeatable.is_some());
+    assert!(codec.value_hole().is_none());
+    let SpellingPart::Hole(stream) = &codec.spelling[1] else {
+        panic!("expected a hole");
+    };
+    assert_eq!(text(&engine_state, stream.ty.span), "string");
+    assert!(matches!(stream.ty.completion, Some(Completion::List(_))));
+    let FlagValue::Value(value) = &codec.value else {
+        panic!("expected a next-word value, got {:?}", codec.value);
+    };
+    assert_eq!(value.column(), Some("codec"));
+    // (`parse_ok`: `stream` in the spelling binds the provider's `--stream`.)
+
+    let reported = errors("extern x [-I<dir>]");
+    assert!(
+        has_error(&reported, "nu::parser::invalid_sequence"),
+        "{reported:#?}"
+    );
+    let reported = errors("extern x [-I<a><b>: string]");
+    assert!(
+        has_error(&reported, "nu::parser::invalid_sequence"),
+        "{reported:#?}"
+    );
+    let reported = errors(
+        "def codecs []: nothing -> table<codec: string, stream: int> { [] }
+        extern ffmpeg [\"-c:<stream: string>\": string@codecs.codec]",
+    );
+    assert!(
+        has_error(&reported, "nu::parser::join_type_mismatch"),
+        "a spelling hole joins: {reported:#?}"
+    );
 }

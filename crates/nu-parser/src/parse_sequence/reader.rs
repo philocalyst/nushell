@@ -391,7 +391,7 @@ impl<'a, 'b> Reader<'a, 'b> {
     pub(super) fn parse_quoted_element(&mut self) -> Option<ElementKind> {
         let start = self.pos;
         let (text, contents_start, contents_end) = self.read_quoted()?;
-        if self.peek() == Some(b':') && text.starts_with(['-', '+', '/']) {
+        if matches!(self.peek(), Some(b':' | b'*')) && text.starts_with(['-', '+', '/']) {
             return Some(ElementKind::Flag(Box::new(
                 self.parse_flag(Some((contents_start, contents_end)))?,
             )));
@@ -566,11 +566,16 @@ impl<'a, 'b> Reader<'a, 'b> {
                 (start, self.pos)
             }
         };
-        let mut flag = self.parse_spelling(spelling_start, spelling_end)?;
+        let (mut flag, untyped) = self.parse_spelling(spelling_start, spelling_end)?;
         flag.span = self.span(
             quoted.map_or(spelling_start, |(start, _)| start - 1),
             quoted.map_or(spelling_end, |(_, end)| end + 1),
         );
+        // `"-c:<stream: string>"*`: markers after a quoted spelling.
+        if quoted.is_some() && self.peek() == Some(b'*') {
+            flag.repeatable = Some(self.span(self.pos, self.pos + 1));
+            self.pos += 1;
+        }
 
         // `--long (-s)`, the short alternative written apart.
         let save = self.pos;
@@ -604,20 +609,44 @@ impl<'a, 'b> Reader<'a, 'b> {
         }
         self.skip_default_value();
 
-        if flag.is_glued() && !matches!(flag.value, FlagValue::Value(_)) {
-            self.invalid(
+        // A hole without a type of its own is the value, typed after `:`.
+        match (
+            untyped.as_slice(),
+            std::mem::replace(&mut flag.value, FlagValue::Switch),
+        ) {
+            ([], value) => flag.value = value,
+            ([index], FlagValue::Value(ty)) => {
+                if let Some(SpellingPart::Hole(hole)) = flag.spelling.get_mut(*index) {
+                    hole.ty = ty;
+                }
+                flag.value = FlagValue::Glued { hole: *index };
+            }
+            ([_], _) => self.invalid(
                 "A glued value needs a type",
-                "this spelling has a hole",
+                "this spelling's hole is the value",
                 spelling_start,
                 spelling_end,
-                "give the hole's type after the spelling: `-I<dir>: directory`",
-            );
+                "give its type after the spelling, `-I<dir>: directory`, or give the hole a type \
+                 of its own to read the value from the next word: `\"-c:<s: string>\": T`",
+            ),
+            (_, _) => self.invalid(
+                "Several holes without a type in one spelling",
+                "only one can be the value",
+                spelling_start,
+                spelling_end,
+                "type the others where they are written: `<name: TYPE>`",
+            ),
         }
         Some(flag)
     }
 
-    /// Read the parts and markers of a flag spelling between `start` and `end`.
-    pub(super) fn parse_spelling(&mut self, start: usize, end: usize) -> Option<FlagSpec> {
+    /// Read the parts and markers of a flag spelling between `start` and `end`, with the
+    /// indices of the holes written without a type.
+    pub(super) fn parse_spelling(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> Option<(FlagSpec, Vec<usize>)> {
         let mut flag = FlagSpec {
             spelling: vec![],
             span: self.span(start, end),
@@ -629,6 +658,7 @@ impl<'a, 'b> Reader<'a, 'b> {
         };
         let mut text_start = start;
         let mut text: Vec<u8> = vec![];
+        let mut untyped = vec![];
         let flush =
             |reader: &Self, flag: &mut FlagSpec, text: &mut Vec<u8>, from: usize, to: usize| {
                 if !text.is_empty() {
@@ -674,25 +704,17 @@ impl<'a, 'b> Reader<'a, 'b> {
                     at = close + 1;
                 }
                 b'<' => {
-                    let Some(close) = close(b'<', b'>') else {
+                    let Some(close) = self.closing(at).filter(|close| *close <= end) else {
                         self.invalid("Unclosed `<` in a flag spelling", "", at, end, "");
                         return None;
                     };
                     flush(self, &mut flag, &mut text, text_start, at);
-                    let name_ok =
-                        close > at + 1 && self.src[at + 1..close].iter().all(|b| is_name_byte(*b));
-                    if !name_ok {
-                        self.invalid(
-                            "Expected a hole name in `< >`",
-                            "",
-                            at,
-                            close + 1,
-                            "a glued value is written like a man page: `-I<dir>: directory`",
-                        );
+                    let (hole, typed) = self.parse_spelling_hole(at, close)?;
+                    if !typed {
+                        untyped.push(flag.spelling.len());
                     }
-                    flag.spelling
-                        .push(SpellingPart::Hole(self.spanned(at + 1, close)));
-                    at = close + 1;
+                    flag.spelling.push(SpellingPart::Hole(hole));
+                    at = close;
                     text_start = at;
                 }
                 b'(' => {
@@ -746,7 +768,51 @@ impl<'a, 'b> Reader<'a, 'b> {
             );
             return None;
         }
-        Some(flag)
+        Some((flag, untyped))
+    }
+
+    /// The hole `<name>` or `<name: TYPE>` between `open` and `end` (just past the `>`) in a
+    /// spelling, and whether it has a type of its own.
+    fn parse_spelling_hole(&mut self, open: usize, end: usize) -> Option<(Hole, bool)> {
+        let resume = self.pos;
+        self.pos = open + 1;
+        let (name_start, name_end) = self.read_name();
+        let name = self.spanned(name_start, name_end);
+        self.skip_spaces();
+        let ty = if self.peek() == Some(b':') {
+            self.pos += 1;
+            self.skip_whitespace();
+            Some(self.parse_type_expr())
+        } else {
+            None
+        };
+        self.skip_whitespace();
+        let well_formed = name_start < name_end && self.pos + 1 == end;
+        self.pos = resume;
+        if !well_formed {
+            self.invalid(
+                "Expected `<name>` or `<name: TYPE>` in a flag spelling",
+                "",
+                open,
+                end,
+                "a glued value is written like a man page: `-I<dir>: directory`",
+            );
+            return None;
+        }
+        let typed = ty.is_some();
+        let ty = ty.unwrap_or_else(|| TypeExpr {
+            kind: TypeKind::Shape(SyntaxShape::Any),
+            span: self.span(name_end, name_end),
+            completion: None,
+            completion_span: None,
+        });
+        let hole = Hole {
+            name: Some(name),
+            optional: false,
+            rest: false,
+            ty,
+        };
+        Some((hole, typed))
     }
 
     /// Whether the `[ … ]` at `open` is a flag's fixed run of words: named holes separated by

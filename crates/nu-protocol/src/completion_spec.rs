@@ -223,7 +223,9 @@ impl FlagSpec {
             .iter()
             .map(|part| match part {
                 SpellingPart::Text(text) => text.item.clone(),
-                SpellingPart::Hole(name) => format!("<{}>", name.item),
+                SpellingPart::Hole(hole) => {
+                    format!("<{}>", hole.name.as_ref().map_or("", |name| &name.item))
+                }
             })
             .collect()
     }
@@ -240,7 +242,18 @@ impl FlagSpec {
             .collect()
     }
 
-    /// Whether a value is glued into the spelling (`-I<dir>`, `-std=<std>`).
+    /// The hole of the spelling that holds the flag's glued value, if it has one.
+    pub fn value_hole(&self) -> Option<&Hole> {
+        match self.value {
+            FlagValue::Glued { hole } => match self.spelling.get(hole) {
+                Some(SpellingPart::Hole(hole)) => Some(hole),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether the spelling has holes (`-I<dir>`, `-c:<stream: string>`).
     pub fn is_glued(&self) -> bool {
         self.spelling
             .iter()
@@ -277,8 +290,11 @@ impl FlagSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SpellingPart {
     Text(Spanned<String>),
-    /// `<name>`: a named hole for the value glued to the spelling.
-    Hole(Spanned<String>),
+    /// A named hole in the spelling. `<name: TYPE>` is part of the flag's name, and a value
+    /// after `:` is the next word (`"-c:<stream: string@[v a]>": string`). `<name>` has no
+    /// type of its own: it is the flag's value, typed after `:` (`-I<dir>: directory`), see
+    /// [`FlagValue::Glued`].
+    Hole(Hole),
 }
 
 /// What a flag takes.
@@ -286,6 +302,10 @@ pub enum SpellingPart {
 pub enum FlagValue {
     /// Nothing: a switch.
     Switch,
+    /// The value is glued to the spelling, in the hole that had no type of its own (`-I<dir>:
+    /// directory` reads `-I/usr/include`, no next word). `hole` indexes [`FlagSpec::spelling`];
+    /// that hole carries the type written after `:`.
+    Glued { hole: usize },
     /// One value: `-p: int`, or the glued value of `-I<dir>: directory`.
     Value(TypeExpr),
     /// `--files: ...path`: several words, up to the next flag.
