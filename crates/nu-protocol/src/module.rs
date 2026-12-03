@@ -1,6 +1,6 @@
 use crate::{
-    BlockId, CompletionExportId, DeclId, FileId, ModuleId, ParseError, Span, TypeAliasId, Value,
-    VarId, ast::ImportPatternMember, engine::StateWorkingSet,
+    BlockId, DeclId, FileId, ModuleId, ParseError, Span, TypeAliasId, Value, VarId,
+    ast::ImportPatternMember, engine::StateWorkingSet,
 };
 
 use crate::parser_path::ParserPath;
@@ -15,7 +15,6 @@ pub struct ResolvedImportPattern {
     /// values got multiple duplicates in memory.
     pub constant_values: Vec<(Vec<u8>, Value)>,
     pub type_aliases: Vec<(Vec<u8>, TypeAliasId)>,
-    pub completion_exports: Vec<(Vec<u8>, CompletionExportId)>,
 }
 
 impl ResolvedImportPattern {
@@ -32,16 +31,7 @@ impl ResolvedImportPattern {
             constants,
             constant_values,
             type_aliases,
-            completion_exports: vec![],
         }
-    }
-
-    pub fn with_completion_exports(
-        mut self,
-        completion_exports: Vec<(Vec<u8>, CompletionExportId)>,
-    ) -> Self {
-        self.completion_exports = completion_exports;
-        self
     }
 }
 
@@ -53,7 +43,6 @@ pub struct Module {
     pub submodules: IndexMap<Vec<u8>, ModuleId>,
     pub constants: IndexMap<Vec<u8>, VarId>,
     pub type_aliases: IndexMap<Vec<u8>, TypeAliasId>,
-    pub completion_exports: IndexMap<Vec<u8>, CompletionExportId>,
     pub env_block: Option<BlockId>, // `export-env { ... }` block
     pub main: Option<DeclId>,       // `export def main`
     pub span: Option<Span>,
@@ -69,7 +58,6 @@ impl Module {
             submodules: IndexMap::new(),
             constants: IndexMap::new(),
             type_aliases: IndexMap::new(),
-            completion_exports: IndexMap::new(),
             env_block: None,
             main: None,
             span: None,
@@ -85,7 +73,6 @@ impl Module {
             submodules: IndexMap::new(),
             constants: IndexMap::new(),
             type_aliases: IndexMap::new(),
-            completion_exports: IndexMap::new(),
             env_block: None,
             main: None,
             span: Some(span),
@@ -112,10 +99,6 @@ impl Module {
 
     pub fn add_type_alias(&mut self, name: Vec<u8>, type_alias_id: TypeAliasId) {
         self.type_aliases.insert(name, type_alias_id);
-    }
-
-    pub fn add_completion_export(&mut self, name: Vec<u8>, id: CompletionExportId) {
-        self.completion_exports.insert(name, id);
     }
 
     pub fn add_env_block(&mut self, block_id: BlockId) {
@@ -194,14 +177,6 @@ impl Module {
                 )]
             };
 
-            // Bare `use foo.nu` activates exported completion specs & grammars directly
-            // (they key external command paths / syntax names, not module-prefixed commands).
-            let completion_exports = self
-                .completion_exports
-                .iter()
-                .map(|(name, id)| (name.clone(), *id))
-                .collect();
-
             return (
                 // A type alias name can't take the `module ` prefix, so a bare import brings in
                 // no type aliases.
@@ -211,8 +186,7 @@ impl Module {
                     vec![],
                     constant_values,
                     vec![],
-                )
-                .with_completion_exports(completion_exports),
+                ),
                 errors,
             );
         };
@@ -242,15 +216,9 @@ impl Module {
                     .map(|type_alias_id| (name.clone(), *type_alias_id))
                     .into_iter()
                     .collect();
-                let completion_exports: Vec<_> = self
-                    .completion_exports
-                    .get(name)
-                    .map(|id| (name.clone(), *id))
-                    .into_iter()
-                    .collect();
-                let is_side_export = !type_aliases.is_empty() || !completion_exports.is_empty();
+                let is_type_alias = !type_aliases.is_empty();
                 let not_found = move |errors| {
-                    if is_side_export {
+                    if is_type_alias {
                         errors
                     } else {
                         vec![ParseError::ExportNotFound(*span)]
@@ -266,8 +234,7 @@ impl Module {
                                 vec![],
                                 vec![],
                                 type_aliases,
-                            )
-                            .with_completion_exports(completion_exports),
+                            ),
                             errors,
                         )
                     } else {
@@ -278,8 +245,7 @@ impl Module {
                                 vec![],
                                 vec![],
                                 type_aliases,
-                            )
-                            .with_completion_exports(completion_exports),
+                            ),
                             not_found(errors),
                         )
                     }
@@ -291,8 +257,7 @@ impl Module {
                             vec![],
                             vec![],
                             type_aliases,
-                        )
-                        .with_completion_exports(completion_exports),
+                        ),
                         errors,
                     )
                 } else if let Some(var_id) = self.constants.get(name) {
@@ -304,8 +269,7 @@ impl Module {
                                 vec![(name.clone(), *var_id)],
                                 vec![],
                                 type_aliases,
-                            )
-                            .with_completion_exports(completion_exports),
+                            ),
                             errors,
                         ),
                         Err(err) => (
@@ -325,13 +289,11 @@ impl Module {
                     );
                     if rest.is_empty() {
                         definitions.type_aliases.extend(type_aliases);
-                        definitions.completion_exports.extend(completion_exports);
                     }
                     (definitions, errors)
                 } else {
                     (
-                        ResolvedImportPattern::new(vec![], vec![], vec![], vec![], type_aliases)
-                            .with_completion_exports(completion_exports),
+                        ResolvedImportPattern::new(vec![], vec![], vec![], vec![], type_aliases),
                         not_found(errors),
                     )
                 }
@@ -343,7 +305,6 @@ impl Module {
                 let mut constant_values = vec![];
                 let mut errors = vec![];
 
-                let mut completion_exports = vec![];
                 for (_, id) in &self.submodules {
                     let submodule = working_set.get_module(*id);
                     let (sub_results, sub_errors) = submodule.resolve_import_pattern(
@@ -359,7 +320,6 @@ impl Module {
                     submodules.extend(sub_results.modules);
                     constants.extend(sub_results.constants);
                     constant_values.extend(sub_results.constant_values);
-                    completion_exports.extend(sub_results.completion_exports);
                     errors.extend(sub_errors);
                 }
 
@@ -380,11 +340,6 @@ impl Module {
                     .iter()
                     .map(|(name, type_alias_id)| (name.clone(), *type_alias_id))
                     .collect();
-                completion_exports.extend(
-                    self.completion_exports
-                        .iter()
-                        .map(|(name, id)| (name.clone(), *id)),
-                );
 
                 (
                     ResolvedImportPattern::new(
@@ -393,8 +348,7 @@ impl Module {
                         constants,
                         constant_values,
                         type_aliases,
-                    )
-                    .with_completion_exports(completion_exports),
+                    ),
                     errors,
                 )
             }
@@ -404,25 +358,19 @@ impl Module {
                 let mut constants = vec![];
                 let mut constant_values = vec![];
                 let mut type_aliases = vec![];
-                let mut completion_exports = vec![];
                 let mut errors = vec![];
 
                 for (name, span) in names {
-                    // As for a single name, a type alias or completion export is looked up separately.
+                    // As for a single name, a type alias is looked up separately.
                     let type_alias = self.type_aliases.get(name);
                     if let Some(type_alias_id) = type_alias {
                         type_aliases.push((name.clone(), *type_alias_id));
                     }
-                    let comp_export = self.completion_exports.get(name);
-                    if let Some(id) = comp_export {
-                        completion_exports.push((name.clone(), *id));
-                    }
-                    let is_side = type_alias.is_some() || comp_export.is_some();
 
                     if name == b"main" {
                         if let Some(main_decl_id) = self.main {
                             decls.push((final_name.clone(), main_decl_id));
-                        } else if !is_side {
+                        } else if type_alias.is_none() {
                             errors.push(ParseError::ExportNotFound(*span));
                         }
                     } else if let Some(decl_id) = self.decls.get(name) {
@@ -447,9 +395,8 @@ impl Module {
                         modules.extend(sub_results.modules);
                         constants.extend(sub_results.constants);
                         constant_values.extend(sub_results.constant_values);
-                        completion_exports.extend(sub_results.completion_exports);
                         errors.extend(sub_errors);
-                    } else if !is_side {
+                    } else if type_alias.is_none() {
                         errors.push(ParseError::ExportNotFound(*span));
                     }
                 }
@@ -461,8 +408,7 @@ impl Module {
                         constants,
                         constant_values,
                         type_aliases,
-                    )
-                    .with_completion_exports(completion_exports),
+                    ),
                     errors,
                 )
             }

@@ -298,23 +298,19 @@ fn a_variable_holding_rows_is_read() {
 }
 
 #[test]
-fn a_custom_command_that_promises_it_is_non_destructive_is_a_source() {
+fn a_custom_command_whose_body_only_reads_is_a_source() {
     let mut world = world();
     world
         .run(
-            "@non-destructive
-             def people [] {
+            "def people [] {
+               [[name kind]; [ann person] [bob person] [ann person]]
+             }
+             def people-run [] {
                ['ann' 'bob' 'ann'] | each {|n| {name: $n, kind: 'person'}}
              }
-             def people-unsure [] {
-               ['ann' 'bob' 'ann'] | each {|n| {name: $n, kind: 'person'}}
-             }
-             @non-destructive
              def --env people-home [] {
-               ['ann'] | each {|n| {name: $n}}
+               [[name]; [ann]]
              }
-             @non-destructive
-             def sees [...names: string] { $names | each {|n| {name: $n}} }
              alias people-too = people",
         )
         .expect("definitions");
@@ -322,7 +318,6 @@ fn a_custom_command_that_promises_it_is_non_destructive_is_a_source() {
         "people | where name == ",
         "people | where {|p| $p.name == ",
         "people | each {|p| $p.name == ",
-        "people | each { $in.name == ",
         "people | sort-by name | where name == ",
         "people | where kind == 'person' | where name == ",
         "people-too | where name == ",
@@ -332,10 +327,9 @@ fn a_custom_command_that_promises_it_is_non_destructive_is_a_source() {
         assert_eq!(offered(&mut world, line), ["ann", "bob"], "{line:?}");
     }
     assert_eq!(offered(&mut world, "people | where kind == "), ["person"]);
-    // Without the promise a body that runs a closure is not run, and the promise does not excuse
-    // a command that changes the environment.
+    // A body that runs a closure is not run, nor one that changes the environment.
     for line in [
-        "people-unsure | where name == ",
+        "people-run | where name == ",
         "people-home | where name == ",
     ] {
         assert!(offered(&mut world, line).is_empty(), "{line:?}");

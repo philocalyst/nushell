@@ -13,7 +13,6 @@ pub mod ast;
 pub mod casing;
 mod collection_columns;
 mod completion;
-mod completion_export;
 mod completion_spec;
 pub mod config;
 mod datetime;
@@ -49,7 +48,6 @@ pub use alias::*;
 pub use ast::unit::*;
 pub use collection_columns::*;
 pub use completion::*;
-pub use completion_export::*;
 pub use completion_spec::*;
 pub use config::*;
 pub use datetime::{

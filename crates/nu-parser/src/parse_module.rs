@@ -14,7 +14,6 @@ use crate::{
 
 use crate::parse_alias::parse_alias;
 use crate::parse_bindings::parse_const;
-use crate::parse_completion_export::parse_completion_export;
 use crate::parse_def::{
     has_flag_const, parse_attribute_block, parse_def, parse_def_predecl, parse_extern,
 };
@@ -86,8 +85,6 @@ pub fn parse_export_in_block(
             b"module" => "export module",
             b"const" => "export const",
             b"type" => "export type",
-            b"complete" => "export complete",
-            b"syntax" => "export syntax",
             _ => "export",
         }
     } else {
@@ -108,7 +105,6 @@ pub fn parse_export_in_block(
         "export use" => parse_use(working_set, lite_command, None).0,
         "export module" => parse_module(working_set, lite_command, None).0,
         "export type" => parse_type_alias(working_set, lite_command).0,
-        "export complete" | "export syntax" => parse_completion_export(working_set, lite_command).0,
         _ => {
             if let Some(decl_id) = working_set.find_decl(full_name.as_bytes()) {
                 let starting_error_count = working_set.parse_errors.len();
@@ -319,14 +315,6 @@ pub fn parse_export_in_module(
                     .into_iter()
                     .collect();
 
-                (pipeline, result)
-            }
-            b"complete" | b"syntax" => {
-                let (pipeline, export) = parse_completion_export(working_set, lite_command);
-                let result = export
-                    .map(|(name, id)| Exportable::CompletionExport { name, id })
-                    .into_iter()
-                    .collect();
                 (pipeline, result)
             }
             b"const" => {
@@ -586,7 +574,6 @@ pub fn parse_module_block(
                                         submodule_decls,
                                         submodule_submodules,
                                         submodule_type_aliases,
-                                        submodule_completion_exports,
                                     ) = {
                                         let submodule = working_set.get_module(id);
                                         (
@@ -594,7 +581,6 @@ pub fn parse_module_block(
                                             submodule.decls(),
                                             submodule.submodules(),
                                             submodule.type_aliases.clone(),
-                                            submodule.completion_exports.clone(),
                                         )
                                     };
 
@@ -604,10 +590,6 @@ pub fn parse_module_block(
 
                                     for (alias_name, type_alias_id) in submodule_type_aliases {
                                         module.add_type_alias(alias_name, type_alias_id);
-                                    }
-
-                                    for (export_name, export_id) in submodule_completion_exports {
-                                        module.add_completion_export(export_name, export_id);
                                     }
 
                                     if let Some(main_decl_id) = submodule_main {
@@ -644,9 +626,6 @@ pub fn parse_module_block(
                             }
                             Exportable::TypeAlias { name, id } => {
                                 module.add_type_alias(name, id);
-                            }
-                            Exportable::CompletionExport { name, id } => {
-                                module.add_completion_export(name, id);
                             }
                         }
                     }
@@ -942,7 +921,6 @@ fn refresh_imports(working_set: &mut StateWorkingSet, old: ModuleId, new: Module
             direct.decls.extend(exports.decls);
             direct.constants.extend(exports.constants);
             direct.type_aliases.extend(exports.type_aliases);
-            direct.completion_exports.extend(exports.completion_exports);
         }
     }
 
@@ -968,27 +946,17 @@ fn refresh_imports(working_set: &mut StateWorkingSet, old: ModuleId, new: Module
         compare_exports(&old_exports.modules, &new_exports.modules, &[], |name| {
             working_set.find_module(name)
         });
-    let (completion_exports, dropped_completion_exports) = compare_exports(
-        &old_exports.completion_exports,
-        &new_exports.completion_exports,
-        &direct.completion_exports,
-        |name| working_set.find_completion_export(name),
-    );
 
     working_set.use_decls(decls);
     working_set.use_type_aliases(type_aliases);
     working_set.use_variables(constants);
     working_set.use_modules(modules);
-    working_set.use_completion_exports(completion_exports);
 
     for id in dropped_constants {
         working_set.hide_variable(id);
     }
     for id in dropped_modules {
         working_set.hide_module(id);
-    }
-    for id in dropped_completion_exports {
-        working_set.hide_completion_export(id);
     }
     let visibility = &mut working_set.last_overlay_mut().visibility;
     for id in dropped_decls {
@@ -1596,12 +1564,6 @@ pub fn parse_use(
                     id: *type_alias_id,
                 }),
         )
-        .chain(definitions.completion_exports.iter().map(|(name, id)| {
-            Exportable::CompletionExport {
-                name: name.clone(),
-                id: *id,
-            }
-        }))
         .collect();
 
     import_pattern.constants = constants.iter().map(|(_, id)| *id).collect();
@@ -1612,7 +1574,6 @@ pub fn parse_use(
     working_set.use_decls(definitions.decls);
     working_set.use_modules(definitions.modules);
     working_set.use_type_aliases(definitions.type_aliases);
-    working_set.use_completion_exports(definitions.completion_exports);
     working_set.use_variables(constants);
 
     let import_pattern_expr = Expression::new(

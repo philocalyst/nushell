@@ -1,7 +1,7 @@
 use crate::{
     BlockId, CompareTypes, DeclId, Delegation, DeprecationEntry, Example, ExternMeta, FromValue,
-    IntoValue, Ledger, PipelineData, RefreshPolicy, ShellError, Span, Spanned, SyntaxShape,
-    TableRef, TableSource, Type, TypeSet, Value, VarId,
+    IntoValue, Ledger, PipelineData, RefreshPolicy, ShellError, Span, SyntaxShape, TableRef,
+    TableSource, Type, TypeSet, Value, VarId,
     engine::{Call, Command, CommandType, EngineState, Stack},
     shell_error::generic::GenericError,
 };
@@ -554,9 +554,6 @@ pub struct Signature {
     /// Flag-dependent output type overrides (flag long name -> output type when set).
     #[serde(default)]
     pub flag_outputs: Vec<(String, Type)>,
-    /// Declarative `@complete` body attached to this command definition.
-    #[serde(default)]
-    pub completion: Option<Spanned<String>>,
     /// What the completion language adds to an `extern`: its route, its body as written, its
     /// attributes and its other readings.
     #[serde(default)]
@@ -638,7 +635,6 @@ impl Signature {
             follows: Follows::Declared,
             handed: Handed::None,
             flag_outputs: vec![],
-            completion: None,
             extern_meta: None,
             refresh: None,
         }

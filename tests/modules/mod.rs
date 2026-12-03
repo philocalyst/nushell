@@ -902,21 +902,21 @@ fn deleted_type_alias_goes_away_on_reload(playground: Playground) -> Result {
 }
 
 #[test]
-fn deleted_completion_export_goes_away_on_reload(playground: Playground) -> Result {
+fn deleted_declared_extern_goes_away_on_reload(playground: Playground) -> Result {
     playground.file(
         "spam.nu",
-        "export complete [bat] [...files: path]\nexport complete [cat] [...files: path]",
+        "export extern bat [--[no-]color]\nexport extern cat [--[no-]color]",
     )?;
 
     let mut tester = test().cwd(playground.path());
     let () = tester.run("use spam.nu *")?;
     tester
-        .run("completion check | get name | sort | str join ','")
+        .run("completion check | where kind == extern | get name | sort | str join ','")
         .expect_value_eq("bat,cat")?;
-    let () = tester.run(r#""export complete [bat] [...files: path]" | save -f spam.nu"#)?;
+    let () = tester.run(r#""export extern bat [--[no-]color]" | save -f spam.nu"#)?;
     let () = tester.run("use spam.nu *")?;
     tester
-        .run("completion check | get name | str join ','")
+        .run("completion check | where kind == extern | get name | str join ','")
         .expect_value_eq("bat")
 }
 

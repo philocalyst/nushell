@@ -91,8 +91,6 @@ pub mod marker {
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct TypeAlias;
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub struct CompletionExport;
-    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct Overlay;
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct File;
@@ -111,7 +109,6 @@ pub type DeclId = Id<marker::Decl>;
 pub type BlockId = Id<marker::Block>;
 pub type ModuleId = Id<marker::Module>;
 pub type TypeAliasId = Id<marker::TypeAlias>;
-pub type CompletionExportId = Id<marker::CompletionExport>;
 pub type OverlayId = Id<marker::Overlay>;
 pub type FileId = Id<marker::File>;
 pub type VirtualPathId = Id<marker::VirtualPath>;

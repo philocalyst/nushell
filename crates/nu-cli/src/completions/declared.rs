@@ -1,7 +1,6 @@
-//! Bridge between `nu-completion` (`extern`s written in the completion language, `export
-//! complete`, `export syntax`, `@complete spec`, shipped wrapper specs, world inventory, and
-//! the Nu commands that provide values) and Nushell's completion engine + `completion` CLI
-//! commands.
+//! Bridge between `nu-completion` (`extern`s written in the completion language, the shipped
+//! wrappers, world inventory, and the Nu commands that provide values) and Nushell's
+//! completion engine + `completion` CLI commands.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -9,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 
 use nu_completion::{
-    Admission, Answer, Asked, Atom, Catalog, FileReads, Found, Grammar, Inventory, Provided,
-    Relation, RequestKind, Router, SourceKey, Spec, Table, World,
+    Admission, Answer, Asked, Atom, Catalog, FileReads, Found, Inventory, Provided, Relation,
+    RequestKind, Router, SourceKey, Spec, Table, World,
 };
 use nu_engine::eval_ir_call;
 use nu_parser::{
@@ -83,19 +82,6 @@ pub(crate) fn has_shipped_spec(engine_state: &EngineState, program: &str) -> boo
         .any(|s| s.route().first().is_some_and(|r| r == stem))
 }
 
-/// True if an `export complete` spec in scope covers `program`.
-pub(crate) fn has_user_spec(working_set: &StateWorkingSet, program: &str) -> bool {
-    let stem = head_stem(program);
-    working_set
-        .all_completion_exports()
-        .into_iter()
-        .any(|(_, id)| {
-            (working_set.get_completion_export(id).as_spec())
-                .and_then(|spec| spec.route().first().cloned())
-                .is_some_and(|first| first == program || first == stem)
-        })
-}
-
 /// Cap concurrent dynamic provider evaluations so non-cooperative providers cannot stack threads.
 const PROVIDER_LIMIT: usize = 32;
 static PROVIDER_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -156,27 +142,13 @@ impl<'a> NuCatalog<'a> {
         working_set: &'a StateWorkingSet<'a>,
         stack: &'a Stack,
     ) -> Self {
-        let mut by_route: HashMap<Vec<String>, Arc<Spec>> = HashMap::new();
-        let mut user_commands = HashSet::new();
-        // Shipped wrappers first so user `export complete` specs always win.
-        for spec in shipped_specs(engine_state).iter() {
-            by_route.insert(spec.route().to_vec(), Arc::clone(spec));
-        }
-        // User-exported specs (from `export complete` in overlays / current working set).
-        for (_, id) in working_set.all_completion_exports() {
-            if let Some(spec) = working_set.get_completion_export(id).as_spec() {
-                if let Some(first) = spec.route().first() {
-                    user_commands.insert(first.clone());
-                }
-                by_route.insert(spec.route().to_vec(), Arc::clone(spec));
-            }
-        }
-        // `extern`s written in the completion language replace any other spec of their
+        // `extern`s written in the completion language replace a shipped wrapper of their
         // command; their readings share routes, so they are not keyed by route.
         let declared = declared_externs(working_set);
-        let mut specs: Vec<Arc<Spec>> = by_route
-            .into_values()
+        let mut user_commands = HashSet::new();
+        let mut specs: Vec<Arc<Spec>> = (shipped_specs(engine_state).iter())
             .filter(|spec| !(spec.route().first()).is_some_and(|head| declared.covers(head)))
+            .cloned()
             .collect();
         for spec in &declared.specs {
             if let Some(first) = spec.route().first() {
@@ -327,14 +299,6 @@ impl<'a> NuCatalog<'a> {
         self
     }
 
-    pub(crate) fn override_spec(&mut self, spec: Arc<Spec>) {
-        if let Some(existing) = self.specs.iter_mut().find(|s| s.route() == spec.route()) {
-            *existing = spec;
-        } else {
-            self.specs.push(spec);
-        }
-    }
-
     /// True if any spec (user-exported or shipped) starts with `head`.
     pub(crate) fn has_command(&self, head: &str) -> bool {
         let bare = head.trim_start_matches('^');
@@ -344,7 +308,7 @@ impl<'a> NuCatalog<'a> {
             .any(|s| s.route().first().is_some_and(|r| r == bare || r == stem))
     }
 
-    /// True if a user-defined `export complete` spec owns `head`.
+    /// True if an `extern` written in the completion language owns `head`.
     pub(crate) fn is_user_command(&self, head: &str) -> bool {
         let bare = head.trim_start_matches('^');
         let stem = head_stem(bare);
@@ -748,8 +712,8 @@ fn extract_one(val: Value) -> Option<(String, Option<String>)> {
     }
 }
 
-/// Parse `line` at `cursor` and route it through `nu-completion` if a declared spec (or
-/// `@complete spec` native command) owns the call.
+/// Parse `line` at `cursor` and route it through `nu-completion` if a declared spec owns the
+/// call.
 pub(crate) fn answer_line(
     engine_state: &EngineState,
     stack: &Stack,
@@ -776,7 +740,7 @@ fn answer_line_now(
     let file_span = Span::new(base, base + line.len());
     let site = cursor::analyze(&working_set, &block, file_span, base + cursor_pos);
 
-    let mut catalog =
+    let catalog =
         NuCatalog::new(engine_state, &working_set, stack).with_buffer(&line[..cursor_pos]);
     let fits = |typed: &str, cand: &str| {
         typed.is_empty()
@@ -801,20 +765,11 @@ fn answer_line_now(
             Some(ans)
         }
         Wants::Arg { call, .. } | Wants::Flag { call, .. } | Wants::FlagValue { call, .. } => {
-            let sig = working_set.get_decl_signature_shared(call.decl_id);
             let (atoms, hole, typed_in_hole) =
                 cursor::native_atoms(&working_set, call, base + cursor_pos, base);
-            // Use declared `export complete` spec if one matches, else native spec if `@complete spec` attached.
             let head_name = atoms.first().and_then(|a| a.text)?;
-            let has_declared = catalog.has_command(head_name);
-            if !has_declared && sig.completion.is_none() {
+            if !catalog.has_command(head_name) {
                 return None;
-            }
-            if !has_declared {
-                let grammars = visible_grammars_map(&working_set);
-                let lookup = |name: &str| grammars.get(name).cloned();
-                let spec = nu_parser::native::spec_of(&sig, &lookup);
-                catalog.override_spec(Arc::new(spec));
             }
             let ans = Router {
                 catalog: &catalog,
@@ -862,45 +817,6 @@ pub(crate) fn has_delegation(answer: &Answer) -> bool {
             nu_completion::Verdict::Deferred(nu_completion::Deferred::CommandLine { .. })
         )
     })
-}
-
-/// Answer a native command call that has `@complete spec` attached.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn answer_native_spec(
-    engine_state: &EngineState,
-    working_set: &StateWorkingSet,
-    stack: &Stack,
-    buffer: &str,
-    sig: &nu_protocol::Signature,
-    atoms: &[Atom<'_>],
-    hole: usize,
-    typed_in_hole: usize,
-    fits: &dyn Fn(&str, &str) -> bool,
-) -> Option<Answer> {
-    sig.completion.as_ref()?;
-    let grammars = visible_grammars_map(working_set);
-    let lookup = |name: &str| grammars.get(name).cloned();
-    let spec = nu_parser::native::spec_of(sig, &lookup);
-    let mut catalog = NuCatalog::new(engine_state, working_set, stack).with_buffer(buffer);
-    catalog.override_spec(Arc::new(spec));
-    Some(
-        Router {
-            catalog: &catalog,
-            world: &World::Local,
-        }
-        .answer(atoms, hole, typed_in_hole, fits),
-    )
-}
-
-pub(crate) fn visible_grammars_map(working_set: &StateWorkingSet) -> HashMap<String, Arc<Grammar>> {
-    let mut map = HashMap::new();
-    for (_, id) in working_set.all_completion_exports() {
-        let export = working_set.get_completion_export(id);
-        if let Some(g) = export.as_syntax() {
-            map.insert(export.name.clone(), Arc::clone(g));
-        }
-    }
-    map
 }
 
 /// Helper to build a [`Relation`] from piped Nushell values (list of strings or table).

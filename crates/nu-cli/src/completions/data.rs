@@ -817,31 +817,25 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_command_runs_when_its_author_promises_it_is_non_destructive() {
+    fn a_custom_command_runs_only_when_its_body_may() {
         let mut engine = engine();
         let mut working_set = StateWorkingSet::new(&engine);
         nu_parser::parse(
             &mut working_set,
             None,
-            b"def risky [] { ^git branch | lines | wrap name }
-            @non-destructive
-            def branches [] { ^git branch | lines | wrap name }
+            b"def branches [] { ^git branch | lines | wrap name }
             alias names = branches
-            @non-destructive
             def --env goto [] { cd /tmp; ls }
-            @non-destructive
             @interactive
-            def pick [] { ^fzf }",
+            def pick [] { ls }",
             false,
         );
         assert!(working_set.parse_errors.is_empty());
         engine.merge_delta(working_set.render()).expect("merge");
-        // Without the promise the external call in the body is refused; with it, the body is trusted.
-        assert!(refusal(&engine, "risky").is_some());
-        assert_eq!(refusal(&engine, "branches | where name == 'main'"), None);
-        // An alias of it counts too.
-        assert_eq!(refusal(&engine, "names"), None);
-        // The promise does not excuse a changed environment, nor a command that owns the terminal.
+        // An external call in the body is refused, through an alias too.
+        assert!(refusal(&engine, "branches | where name == 'main'").is_some());
+        assert!(refusal(&engine, "names").is_some());
+        // So are a changed environment and a command that owns the terminal.
         assert!(refusal(&engine, "goto").is_some_and(|why| why.contains("environment")));
         assert!(refusal(&engine, "pick").is_some_and(|why| why.contains("interactive")));
     }

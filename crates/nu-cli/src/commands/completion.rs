@@ -419,7 +419,7 @@ impl Command for CompletionCheck {
     }
 
     fn description(&self) -> &str {
-        "List and validate all loaded `export complete` and `export syntax` declarations, and the sources completion keeps with their refresh state."
+        "List the externs written in the completion language, each reading lowered, and the sources completion keeps with their refresh state."
     }
 
     fn signature(&self) -> Signature {
@@ -437,32 +437,15 @@ impl Command for CompletionCheck {
     ) -> Result<PipelineData, ShellError> {
         let span = call.head;
         let mut rows = Vec::new();
-        for (_, id) in engine_state.all_completion_exports(&[]) {
-            let export = engine_state.get_completion_export(id);
-            let (kind, detail) = match &export.compiled {
-                nu_protocol::CompiledCompletion::Spec(spec) => (
-                    "complete",
-                    format!(
-                        "profile={}, slots={}, rules={}",
-                        spec.profile().name,
-                        spec.slots().len(),
-                        spec.rules().len()
-                    ),
-                ),
-                nu_protocol::CompiledCompletion::Syntax(g) => (
-                    "syntax",
-                    format!(
-                        "alphabet={:?}, captures={}",
-                        g.alphabet(),
-                        g.capture_names().len()
-                    ),
-                ),
-            };
+        // The externs written in the completion language, each reading lowered.
+        let working_set = StateWorkingSet::new(engine_state);
+        for spec in nu_parser::extern_spec::DeclaredExterns::of(&working_set).specs {
+            let summary = format!("slots={}, rules={}", spec.slots().len(), spec.rules().len());
             rows.push(Value::record(
                 record! {
-                    "name" => Value::string(export.name.clone(), span),
-                    "kind" => Value::string(kind, span),
-                    "summary" => Value::string(detail, span),
+                    "name" => Value::string(spec.route().join(" "), span),
+                    "kind" => Value::string("extern", span),
+                    "summary" => Value::string(summary, span),
                 },
                 span,
             ));

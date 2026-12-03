@@ -2053,7 +2053,6 @@ impl<'engine> CompletionEngine<'engine> {
             || program.contains(std::path::is_separator)
             || program.is_empty()
             || declared::has_shipped_spec(self.engine_state, program)
-            || declared::has_user_spec(context.working_set, program)
             || context.working_set.find_decl(program.as_bytes()).is_some()
             || (executable_files(context).iter()).any(|(name, _)| name == program)
             // A program on `PATH` is never a slip, whatever the cache holds.
@@ -2109,7 +2108,7 @@ impl<'engine> CompletionEngine<'engine> {
         };
         let working_set = context.working_set;
 
-        // Route through declared `export complete` specs and shipped wrapper specs.
+        // Route through externs written in the completion language and the shipped wrappers.
         // User-exported specs always win; shipped wrappers delegate their command tail first,
         // and otherwise yield to a user's external completer when one is configured.
         let (mut atoms, hole, typed_in_hole) = nu_parser::cursor::external_atoms(
@@ -2304,8 +2303,8 @@ impl<'engine> CompletionEngine<'engine> {
             }
         }
 
-        // An extern a user's `export complete` spec also covers is answered by the spec first;
-        // the extern's own completers answer only what the spec leaves.
+        // An extern written in the completion language is answered by its lowered spec first;
+        // its own completers answer only what the spec leaves.
         if declaration.is_known_external() {
             let (mut atoms, hole, typed_in_hole) = nu_parser::cursor::native_atoms(
                 context.working_set,
@@ -2343,37 +2342,6 @@ impl<'engine> CompletionEngine<'engine> {
         }
 
         let signature = declaration.signature();
-
-        // If this native/custom command carries `@complete spec "..."`, let the declarative
-        // router answer (enforcing `where { ... }` flag rules and attached slot domains).
-        if signature.completion.is_some() {
-            let (atoms, hole, typed_in_hole) = nu_parser::cursor::native_atoms(
-                context.working_set,
-                call,
-                site.cursor,
-                context.offset,
-            );
-            if let Some(answer) = declared::answer_native_spec(
-                self.engine_state,
-                context.working_set,
-                context.stack,
-                context.buffer,
-                &signature,
-                &atoms,
-                hole,
-                typed_in_hole,
-                &|typed, cand| {
-                    typed.is_empty()
-                        || cand
-                            .to_ascii_lowercase()
-                            .starts_with(&typed.to_ascii_lowercase())
-                },
-            ) && let Some(declared_found) =
-                declared::suggestions_from_answer(&answer, context, declaration.name(), hole)
-            {
-                return declared_found;
-            }
-        }
 
         // Subcommands are always offered and suppress the file-path fallback. A module's command
         // keeps its unqualified name in its signature, so they extend the name visible here.

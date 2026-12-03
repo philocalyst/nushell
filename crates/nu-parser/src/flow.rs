@@ -694,8 +694,8 @@ fn element_spans(element: &PipelineElement) -> impl Iterator<Item = Span> + '_ {
 /// Whether `block` may be run speculatively, as completion and previews run what is typed: one
 /// pipeline after the `let`/`const` statements it reads, nothing redirected, assigned, run as a
 /// closure or as an external, and every command known to only read ([`Purity::Reads`]). Aliases
-/// and custom commands are looked through [`BODIES`] deep; `@non-destructive` vouches for a
-/// custom command, and `@interactive` or a changed environment refuses it. `Err` says why not.
+/// and custom commands are looked through [`BODIES`] deep; `@interactive` or a changed
+/// environment refuses one. `Err` says why not.
 pub fn purity_ok(working_set: &StateWorkingSet, block: &Block) -> Result<(), String> {
     purity_ok_with(working_set, block, &|_, _| None)
 }
@@ -833,10 +833,6 @@ impl Vetting<'_> {
         }
         if has_marker(command, "interactive") {
             return Some(format!("`{name}` is interactive"));
-        }
-        // The author's promise, `@non-destructive`, stands for the look at the body.
-        if has_marker(command, "non-destructive") {
-            return None;
         }
         (self.deeper().body(body))
             .map(|reason| format!("`{name}` is a custom command, and {reason}"))
