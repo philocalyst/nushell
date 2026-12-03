@@ -241,10 +241,10 @@ fn find_and_ffmpeg_read_flags_inside_types() {
 
 #[test]
 fn sources_name_their_tables_and_forms() {
-    let source = r#"
+    let source = "
         const modes = [[name description]; [fast quick] [slow careful]]
         extern tool [--mode: string@$modes.name, --label: string@(labels streams --declare)]
-    "#;
+    ";
     let shapes = shapes(source);
     assert_has(
         &shapes,
@@ -263,13 +263,13 @@ fn sources_name_their_tables_and_forms() {
 
 #[test]
 fn attributes_name_flags_and_providers() {
-    let source = r#"
+    let source = "
         def git-aliases [word: string] { [] }
         @at-most-one [--oneline --format]
         @last-wins [-m]
         @expand git-aliases
         extern git [--oneline, --format: string, -m*: string]
-    "#;
+    ";
     let shapes = shapes(source);
     assert_has(
         &shapes,

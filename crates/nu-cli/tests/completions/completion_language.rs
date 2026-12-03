@@ -391,13 +391,13 @@ fn bare_providers_and_classic_externs() {
 /// word that begins like an option.
 #[test]
 fn providers_handed_the_token_match_it_themselves() {
-    let source = r#"
+    let source = "
         def fuzzy [token: record] {
             let typed = $token.text | str trim -c '-'
             [alpha beta gamma -dashed] | where {|it| $it | str contains $typed }
         }
         extern tool [-v, target: string@fuzzy.value]
-    "#;
+    ";
     assert_eq!(offered(source, "tool lph"), ["alpha"]);
     assert_eq!(offered(source, "tool -das"), ["-dashed"]);
 }
