@@ -13,7 +13,9 @@
 //!   and what it was asked.
 //!
 //! The `cache_size` setting is the number of custom answers kept. A `cache_size` of `0` keeps
-//! nothing of the four.
+//! nothing of the four. The rows of the providers externs name and of the pipelines value
+//! completions read are kept apart from these, in the engine state's table cache, as their
+//! refresh policies say (see [`super::tables`]).
 
 use super::{
     trace::{Lookup, Trace},
@@ -45,11 +47,6 @@ pub(crate) const DEFAULT_CACHE_SIZE: usize = 100;
 const LISTINGS: usize = 64;
 /// Lists of names that delegated source closures returned, which are kept.
 const SOURCES: usize = 32;
-/// Pipelines whose evaluation is kept.
-const EVALUATIONS: usize = 16;
-/// How long what a pipeline evaluated to is reused: long enough for the keystrokes of a word,
-/// short enough that the data it read is still the data there is.
-const EVALUATION_LIFETIME: Duration = Duration::from_secs(5);
 /// How long a custom completer's answer is reused. What it lists, such as the branches of a
 /// repository, can change without anything the cache can see changing.
 const ANSWER_LIFETIME: Duration = Duration::from_secs(30);
@@ -260,23 +257,6 @@ struct Listed {
     at: Instant,
 }
 
-/// What evaluating a pipeline to complete from its data came to.
-#[derive(Debug, Clone)]
-pub(crate) enum Read {
-    /// The data it gave, clipped to what completion reads.
-    Data(Arc<Value>),
-    /// It ran past its time budget.
-    TimedOut,
-    /// It failed, with the error's text.
-    Failed(String),
-}
-
-/// An evaluation, and when it was made.
-struct Evaluated {
-    read: Read,
-    at: Instant,
-}
-
 /// A custom completer's answer, and when it was given.
 struct Answer {
     value: Value,
@@ -302,8 +282,6 @@ struct Inner {
     usage: Mutex<Option<Arc<UsageIndex>>>,
     /// Whether a thread is reading the history for `usage`.
     reading: AtomicBool,
-    /// What the pipelines read to complete from their data came to; see [`CacheView::evaluation`].
-    evaluations: Mutex<LruCache<(CacheEnv, String), Evaluated>>,
 }
 
 /// Cross-prompt completion cache, shared by the completers that are built for each prompt.
@@ -341,7 +319,6 @@ impl CompletionCache {
                 sources: Mutex::new(LruCache::new(capacity(SOURCES))),
                 usage: Mutex::new(None),
                 reading: AtomicBool::new(false),
-                evaluations: Mutex::new(LruCache::new(capacity(EVALUATIONS))),
             }),
         }
     }
@@ -359,7 +336,6 @@ impl CompletionCache {
                 *lock(&inner.path) = None;
                 lock(&inner.listings).clear();
                 lock(&inner.sources).clear();
-                lock(&inner.evaluations).clear();
             }
         }
     }
@@ -564,36 +540,6 @@ impl CacheView {
                 key,
                 Listed {
                     names,
-                    at: Instant::now(),
-                },
-            );
-        }
-    }
-
-    /// What evaluating the pipeline `text` came to in this environment, if that is still fresh.
-    pub(crate) fn evaluation(&self, text: &str) -> Option<Read> {
-        if !self.cache.enabled() {
-            return None;
-        }
-        let key = (self.env, text.to_owned());
-        let mut evaluations = lock(&self.cache.inner.evaluations);
-        let fresh = evaluations
-            .get(&key)
-            .filter(|kept| kept.at.elapsed() < EVALUATION_LIFETIME)
-            .map(|kept| kept.read.clone());
-        if fresh.is_none() {
-            evaluations.pop(&key);
-        }
-        fresh
-    }
-
-    /// Keeps `read` as what evaluating the pipeline `text` came to in this environment.
-    pub(crate) fn remember_evaluation(&self, text: &str, read: Read) {
-        if self.cache.enabled() {
-            lock(&self.cache.inner.evaluations).put(
-                (self.env, text.to_owned()),
-                Evaluated {
-                    read,
                     at: Instant::now(),
                 },
             );

@@ -4,12 +4,13 @@
 //! commands.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 
 use nu_completion::{
-    Admission, Answer, Asked, Atom, Catalog, Found, Freshness, Grammar, Inventory, Provided,
-    Relation, Router, Spec, Table, World,
+    Admission, Answer, Asked, Atom, Catalog, FileReads, Found, Grammar, Inventory, Provided,
+    Relation, Router, SourceKey, Spec, Table, World,
 };
 use nu_engine::eval_ir_call;
 use nu_parser::{
@@ -17,10 +18,12 @@ use nu_parser::{
     extern_spec::{DeclaredExterns, table_of_value},
 };
 use nu_protocol::{
-    DeclId, PipelineData, Span, Value,
-    engine::{EngineState, Stack, StateWorkingSet},
+    DeclId, PipelineData, Signals, Span, Value,
+    engine::{EngineState, SourceRows, Stack, StateWorkingSet},
     ir,
 };
+
+use super::tables;
 
 /// Built-in wrapper command specs using the declarative completion language.
 /// Every wrapper uses `posix-v1` / `posix-assign-v1` / `posix-numbers-v1` (options stop at the
@@ -211,9 +214,6 @@ pub(crate) fn has_user_spec(working_set: &StateWorkingSet, program: &str) -> boo
 
 /// Cap concurrent dynamic provider evaluations so non-cooperative providers cannot stack threads.
 const PROVIDER_LIMIT: usize = 32;
-/// How long the line editor waits for a provider; a script asking waits longer, see
-/// [`crate::completions::host::patiently`].
-const PROVIDER_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
 static PROVIDER_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct ProviderSlot;
@@ -237,6 +237,33 @@ pub(crate) struct NuCatalog<'a> {
     published: nu_completion::Published,
     /// The commandline up to the cursor, which a provider that declares `buffer` is handed.
     buffer: &'a str,
+    /// The signature of the environment providers run in, worked out once it is needed.
+    env: OnceLock<u64>,
+}
+
+/// The externs written in the completion language visible in `working_set`, lowered. They are
+/// kept in the engine's completion memo while the declarations in scope stay the same; a line
+/// that declares commands or types of its own is lowered afresh.
+fn declared_externs(working_set: &StateWorkingSet) -> Arc<DeclaredExterns> {
+    let declares = |frame: &nu_protocol::engine::ScopeFrame| {
+        (frame.overlays.iter())
+            .any(|(_, overlay)| !overlay.decls.is_empty() || !overlay.type_aliases.is_empty())
+    };
+    let delta = &working_set.delta;
+    if delta.num_decls() > 0 || delta.num_type_aliases() > 0 || delta.scope.iter().any(declares) {
+        return Arc::new(DeclaredExterns::of(working_set));
+    }
+    let engine_state = working_set.permanent_state;
+    let mut hasher = DefaultHasher::new();
+    engine_state.num_decls().hash(&mut hasher);
+    engine_state.num_type_aliases().hash(&mut hasher);
+    engine_state.scope.active_overlays.hash(&mut hasher);
+    for (name, overlay) in &engine_state.scope.overlays {
+        name.hash(&mut hasher);
+        overlay.decls.len().hash(&mut hasher);
+        overlay.type_aliases.len().hash(&mut hasher);
+    }
+    (engine_state.completion).memo(hasher.finish(), || DeclaredExterns::of(working_set))
 }
 
 impl<'a> NuCatalog<'a> {
@@ -262,7 +289,7 @@ impl<'a> NuCatalog<'a> {
         }
         // `extern`s written in the completion language replace any other spec of their
         // command; their readings share routes, so they are not keyed by route.
-        let declared = DeclaredExterns::of(working_set);
+        let declared = declared_externs(working_set);
         let mut specs: Vec<Arc<Spec>> = by_route
             .into_values()
             .filter(|spec| !(spec.route().first()).is_some_and(|head| declared.covers(head)))
@@ -272,7 +299,7 @@ impl<'a> NuCatalog<'a> {
                 user_commands.insert(first.clone());
             }
         }
-        specs.extend(declared.specs);
+        specs.extend(declared.specs.iter().cloned());
         let published = engine_state.inventory.snapshot();
         Self {
             engine_state,
@@ -280,65 +307,111 @@ impl<'a> NuCatalog<'a> {
             stack,
             specs,
             user_commands,
-            providers: declared.providers,
+            providers: declared.providers.clone(),
             published,
             buffer: "",
+            env: OnceLock::new(),
         }
     }
 
-    /// Run the provider `name` with the parameters `bind` gives it, within the provider
-    /// budget, returning what its pipeline ends in.
-    fn run_provider(
+    /// The directory a provider asked with `asked` runs in: the one the call names (`git -C
+    /// sub add`), if it is one, else the working directory.
+    fn cwd_for(&self, asked: &Asked<'_>) -> Option<PathBuf> {
+        let cwd = self
+            .engine_state
+            .cwd(Some(self.stack))
+            .ok()?
+            .into_std_path_buf();
+        let named = (asked.cwd)
+            .map(|dir| nu_path::expand_path_with(dir, &cwd, true))
+            .filter(|dir| dir.is_dir());
+        Some(named.unwrap_or(cwd))
+    }
+
+    /// The rows of the provider `name` given `params`, in `cwd`: kept ones, or a run's (see
+    /// [`tables::fetch`]). `bind` hands the run its parameters; `inputs` is what else its
+    /// answer depends on (what is typed, for a provider that is handed it).
+    fn fetch(
         &self,
-        decl_id: DeclId,
-        asked: &Asked<'_>,
+        name: &str,
+        params: Vec<(String, Vec<String>)>,
+        cwd: Option<PathBuf>,
         bind: impl FnOnce(&mut ir::CallBuilder, &mut Stack, &nu_protocol::Signature, Span)
         + Send
         + 'static,
-    ) -> Option<Value> {
-        if PROVIDER_RUNNING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= PROVIDER_LIMIT {
-            PROVIDER_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            return None;
-        }
-        let guard = ProviderSlot;
+    ) -> Option<tables::Fetched> {
+        let decl_id = self.provider(name)?;
+        let key = SourceKey {
+            source: tables::source_name(self.working_set, decl_id, name),
+            params,
+            cwd: cwd.clone(),
+            env: *(self.env).get_or_init(|| tables::env_signature(self.engine_state, self.stack)),
+        };
+        let refresh = tables::provider_refresh(self.working_set, decl_id, cwd.as_deref());
+        let cache = &self.engine_state.completion.tables;
+        Some(tables::fetch(cache, key, refresh, || {
+            self.provider_run(decl_id, cwd, bind)
+        }))
+    }
+
+    /// A run of the provider `decl_id` in `cwd`, with the parameters `bind` gives it: what its
+    /// pipeline ends in, or why it failed; nothing if it is stopped.
+    fn provider_run(
+        &self,
+        decl_id: DeclId,
+        cwd: Option<PathBuf>,
+        bind: impl FnOnce(&mut ir::CallBuilder, &mut Stack, &nu_protocol::Signature, Span)
+        + Send
+        + 'static,
+    ) -> impl FnOnce(Arc<AtomicBool>, FileReads) -> Option<SourceRows> + Send + 'static {
         let signature = self.working_set.get_decl(decl_id).signature();
         let mut engine = self.engine_state.clone();
         let _ = engine.merge_delta(self.working_set.delta.clone());
-        let interrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        engine.set_signals(nu_protocol::Signals::new(Arc::clone(&interrupt)));
         let mut stack = self.stack.clone();
-        // A call that names its directory (`git -C sub add`) is asked about in it.
-        if let Some(dir) = asked.cwd
-            && let Ok(cwd) = self.engine_state.cwd(Some(&stack))
-        {
-            let dir = nu_path::expand_path_with(dir, &cwd, true);
-            if dir.is_dir() {
-                stack.add_env_var(
-                    "PWD".into(),
-                    Value::string(dir.to_string_lossy(), Span::unknown()),
-                );
+        if let Some(dir) = cwd {
+            stack.add_env_var(
+                "PWD".into(),
+                Value::string(dir.to_string_lossy(), Span::unknown()),
+            );
+        }
+        move |cancel: Arc<AtomicBool>, reads: FileReads| {
+            use std::sync::atomic::Ordering;
+            if PROVIDER_RUNNING.fetch_add(1, Ordering::Relaxed) >= PROVIDER_LIMIT {
+                PROVIDER_RUNNING.fetch_sub(1, Ordering::Relaxed);
+                return None;
             }
+            let _slot = ProviderSlot;
+            engine.set_signals(Signals::new(Arc::clone(&cancel)));
+            engine.watch_file_reads(reads);
+            let span = Span::unknown();
+            let mut call = ir::Call::build(decl_id, span);
+            bind(&mut call, &mut stack, &signature, span);
+            let value = eval_ir_call(&engine, &mut stack, call, PipelineData::empty())
+                .and_then(|out| out.into_value(span));
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            Some(value.map(Arc::new).map_err(|error| error.to_string()))
         }
-        let result = crate::completions::host::run_with_timeout(
-            "completion-provider",
-            crate::completions::host::budget(PROVIDER_BUDGET),
-            move || {
-                let _keep = guard;
-                crate::completions::catch_completion_panic(|| {
-                    let span = Span::unknown();
-                    let mut call = ir::Call::build(decl_id, span);
-                    bind(&mut call, &mut stack, &signature, span);
-                    eval_ir_call(&engine, &mut stack, call, PipelineData::empty())
-                })
-                .ok()
-                .and_then(Result::ok)
-                .and_then(|out| out.into_value(Span::unknown()).ok())
-            },
-        );
-        if result.is_none() {
-            interrupt.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        result.flatten()
+    }
+
+    /// What a provider that declares `token`, `place` or `buffer` is handed besides its
+    /// parameters, as part of what its answer is kept by.
+    fn asked_key(&self, decl_id: DeclId, asked: &Asked<'_>) -> Option<(String, Vec<String>)> {
+        let signature = self.working_set.get_decl(decl_id).signature();
+        let declares = (signature.required_positional.iter())
+            .chain(&signature.optional_positional)
+            .map(|p| p.name.as_str())
+            .chain(signature.named.iter().map(|f| f.long.as_str()))
+            .any(|name| matches!(name, "token" | "place" | "buffer"));
+        declares.then(|| {
+            let words = asked.words.iter().map(|w| (*w).to_owned());
+            let asked = [self.buffer.to_owned(), asked.typed.to_owned()];
+            (
+                "(asked)".to_owned(),
+                asked.into_iter().chain(words).collect(),
+            )
+        })
     }
 
     /// The provider an `extern` names `name`: the declaration it was lowered with, else the
@@ -423,21 +496,27 @@ impl Catalog for NuCatalog<'_> {
         inputs: &[(String, String)],
         asked: &Asked<'_>,
     ) -> Option<Vec<(String, Option<String>)>> {
+        // A provider a spec names runs, as a custom completer does; only the user's own line is
+        // held to being read-only before it is run unasked.
         let decl_id = self.working_set.find_decl(command.as_bytes())?;
-        let decl = self.working_set.get_decl(decl_id);
-        // Gate dynamic providers on `@non-destructive` or pure/read-only builtins (excluding `open`,
-        // which requires path/size vetting).
-        let safe = nu_parser::flow::has_marker(decl, "non-destructive")
-            || (decl.signature().purity <= nu_protocol::Purity::Reads && decl.name() != "open");
-        if !safe {
-            return None;
-        }
+        let mut params: Vec<(String, Vec<String>)> = (inputs.iter())
+            .map(|(name, value)| (name.clone(), vec![value.clone()]))
+            .collect();
+        params.extend(self.asked_key(decl_id, asked));
         let inputs = inputs.to_vec();
         let inputs_asked = asked_inputs(asked, self.buffer);
-        let value = self.run_provider(decl_id, asked, move |call, stack, signature, span| {
-            bind_inputs(call, stack, signature, &inputs, &inputs_asked, span)
-        })?;
-        Some(extract_items(value))
+        let fetched = self.fetch(
+            command,
+            params,
+            self.cwd_for(asked),
+            move |call, stack, sig, span| {
+                bind_inputs(call, stack, sig, &inputs, &inputs_asked, span)
+            },
+        )?;
+        match fetched.rows? {
+            Ok(value) => Some(extract_items(Value::clone(&value))),
+            Err(_) => None,
+        }
     }
 
     fn provide_table(
@@ -447,14 +526,27 @@ impl Catalog for NuCatalog<'_> {
         asked: &Asked<'_>,
     ) -> Option<Provided> {
         let decl_id = self.provider(name)?;
+        let mut key = params.to_vec();
+        key.extend(self.asked_key(decl_id, asked));
         let params = params.to_vec();
         let inputs_asked = asked_inputs(asked, self.buffer);
-        let value = self.run_provider(decl_id, asked, move |call, stack, signature, span| {
-            bind_params(call, stack, signature, &params, &inputs_asked, span)
-        })?;
+        let fetched = self.fetch(
+            name,
+            key,
+            self.cwd_for(asked),
+            move |call, stack, sig, span| {
+                bind_params(call, stack, sig, &params, &inputs_asked, span)
+            },
+        )?;
+        let table = match fetched.rows {
+            Some(Ok(value)) => table_of_answer(&value)?,
+            Some(Err(_)) => return None,
+            // Still running: its rows come with the answer given once it ends.
+            None => Table::default(),
+        };
         Some(Provided {
-            table: Arc::new(table_of_answer(value)?),
-            freshness: Freshness::Fresh,
+            table: Arc::new(table),
+            freshness: fetched.freshness,
         })
     }
 
@@ -462,13 +554,14 @@ impl Catalog for NuCatalog<'_> {
     /// declares one, and answers the words it stands for, or a table of `name` and `expansion`
     /// (or a record by name) from which the word's row is taken.
     fn expand(&self, provider: &str, word: &str) -> Option<Vec<String>> {
-        let decl_id = self.provider(provider)?;
         let params = vec![("word".to_owned(), vec![word.to_owned()])];
-        let asked = Asked::default();
-        let value = self.run_provider(decl_id, &asked, move |call, stack, signature, span| {
+        let key = params.clone();
+        let cwd = self.cwd_for(&Asked::default());
+        let fetched = self.fetch(provider, key, cwd, move |call, stack, signature, span| {
             bind_params(call, stack, signature, &params, &[], span)
         })?;
-        expansion_of(value, word)
+        let value = fetched.rows?.ok()?;
+        expansion_of(Value::clone(&value), word)
     }
 
     /// A provider handed the token, by declaring `token`, narrows its answer itself.
@@ -673,12 +766,12 @@ fn bind_params(
 }
 
 /// The table a provider answered: its rows, or a custom completer's `completions`.
-fn table_of_answer(value: Value) -> Option<Table> {
+fn table_of_answer(value: &Value) -> Option<Table> {
     match value {
         Value::Record { val, .. } if val.contains("completions") => {
-            table_of_answer(val.into_owned().remove("completions")?)
+            table_of_answer(val.get("completions")?)
         }
-        value => table_of_value(&value),
+        value => table_of_value(value),
     }
 }
 
@@ -741,6 +834,16 @@ fn extract_one(val: Value) -> Option<(String, Option<String>)> {
 /// Parse `line` at `cursor` and route it through `nu-completion` if a declared spec (or
 /// `@complete spec` native command) owns the call.
 pub(crate) fn answer_line(
+    engine_state: &EngineState,
+    stack: &Stack,
+    line: &str,
+    cursor_pos: usize,
+) -> Option<Answer> {
+    // A script asked: it waits for the providers it needs, whatever the line editor would.
+    crate::completions::host::patiently(|| answer_line_now(engine_state, stack, line, cursor_pos))
+}
+
+fn answer_line_now(
     engine_state: &EngineState,
     stack: &Stack,
     line: &str,

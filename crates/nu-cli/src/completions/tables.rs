@@ -1,0 +1,283 @@
+//! Running completion's sources through the session's [`TableCache`]: the providers that
+//! externs name, and the pipelines whose data value completions read.
+//!
+//! What a source gave is fresh, stale or missing. Fresh rows are offered at once. Stale rows are
+//! offered at once while a run fetches them again in the background. Missing rows are fetched by
+//! a run that the request waits [`FOREGROUND`] for; past that, the run goes on in the background,
+//! and whoever answers the request answers it again once the run ends (see
+//! [`TableCache::wait_for_runs`]), so its rows stream into the open menu. A run that no request
+//! wants any more is cancelled.
+//!
+//! How long rows stay fresh is the source's [`Refresh`]: a provider's `@refresh`, or by default
+//! as long as the files it reads (`open`, `ls`, `glob`) do not change, or [`UNTRACED_TTL`] when
+//! it runs an external command or reads what cannot be traced.
+
+use super::{EVALUATION_STACK_SIZE, host};
+use nu_completion::{FileReads, Freshness, Kept, Refresh, SourceKey, TableCache, Ticket};
+use nu_protocol::{
+    DeclId, Purity, RefreshPolicy, Value,
+    ast::{Block, Expr, Traverse},
+    engine::{EngineState, SourceRows, Stack, StateWorkingSet},
+};
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    ops::ControlFlow,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+/// How long a request waits for a source with nothing kept before it is answered without it.
+const FOREGROUND: Duration = Duration::from_millis(100);
+/// How long a source may run in all, in the background, before it is stopped.
+pub(crate) const RUN_LIMIT: Duration = Duration::from_secs(10);
+/// How long the rows of a source stay fresh when what it reads cannot be traced: it runs an
+/// external command, or a builtin that reads the system rather than files (`ps`, `sys`).
+const UNTRACED_TTL: Duration = Duration::from_secs(2);
+/// How deep custom commands are looked through for what a source runs.
+const BODIES: usize = 4;
+/// The builtins whose reads are traced ([`EngineState::record_file_read`]).
+const TRACED: [&str; 3] = ["open", "ls", "glob"];
+/// Environment variables that change at every prompt without changing what a source gives.
+const VOLATILE: [&str; 4] = ["PWD", "OLDPWD", "CMD_DURATION_MS", "LAST_EXIT_CODE"];
+
+/// What a source gave, if anything yet, and how fresh it is.
+pub(crate) struct Fetched {
+    pub rows: Option<SourceRows>,
+    pub freshness: Freshness,
+    /// The rows were kept from an earlier run, not fetched for this request.
+    pub kept: bool,
+}
+
+/// The rows of `key`: kept ones, or those of a run that `prepare` makes, waited for as
+/// [`FOREGROUND`] says (longer for a script that asks; see [`host::budget`]). `prepare` is
+/// called only when a run starts. A run is handed the flag that stops it and where to note the
+/// files it reads, and gives `None` when stopped.
+pub(crate) fn fetch<R>(
+    cache: &TableCache<SourceRows>,
+    key: SourceKey,
+    refresh: Refresh,
+    prepare: impl FnOnce() -> R,
+) -> Fetched
+where
+    R: FnOnce(Arc<AtomicBool>, FileReads) -> Option<SourceRows> + Send + 'static,
+{
+    let fresh = match refresh {
+        Refresh::Live => Freshness::Live,
+        _ => Freshness::Fresh,
+    };
+    match cache.kept(&key) {
+        Kept::Fresh(rows) => {
+            return Fetched {
+                rows: Some(rows),
+                freshness: fresh,
+                kept: true,
+            };
+        }
+        Kept::Stale(rows) => {
+            if let Some(ticket) = cache.start(&key) {
+                spawn(cache, ticket, refresh, prepare());
+            }
+            return Fetched {
+                rows: Some(rows),
+                freshness: Freshness::Refreshing,
+                kept: true,
+            };
+        }
+        Kept::Missing => {}
+    }
+    if let Some(ticket) = cache.start(&key) {
+        spawn(cache, ticket, refresh, prepare());
+    }
+    cache.wait_for(&key, host::budget(FOREGROUND));
+    match cache.kept(&key) {
+        Kept::Fresh(rows) => Fetched {
+            rows: Some(rows),
+            freshness: fresh,
+            kept: false,
+        },
+        _ => Fetched {
+            rows: None,
+            freshness: Freshness::Refreshing,
+            kept: false,
+        },
+    }
+}
+
+/// A run in flight, which ends with nothing kept if it never reports.
+struct Running {
+    cache: TableCache<SourceRows>,
+    ticket: Option<Ticket>,
+}
+
+impl Running {
+    fn finish(mut self, fetched: Option<(SourceRows, Refresh, Vec<std::path::PathBuf>)>) {
+        if let Some(ticket) = self.ticket.take() {
+            self.cache.finish(ticket, fetched);
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take() {
+            self.cache.finish(ticket, None);
+        }
+    }
+}
+
+/// Run `run` for `ticket` on a thread of its own, for at most [`RUN_LIMIT`], and keep what it
+/// gives as `refresh` says. A failure is asked again after [`UNTRACED_TTL`] at the latest.
+fn spawn(
+    cache: &TableCache<SourceRows>,
+    ticket: Ticket,
+    refresh: Refresh,
+    run: impl FnOnce(Arc<AtomicBool>, FileReads) -> Option<SourceRows> + Send + 'static,
+) {
+    let cancel = Arc::clone(&ticket.cancel);
+    let running = Running {
+        cache: cache.clone(),
+        ticket: Some(ticket),
+    };
+    let _ = std::thread::Builder::new()
+        .name("completion source".into())
+        .stack_size(EVALUATION_STACK_SIZE)
+        .spawn(move || {
+            let reads = FileReads::default();
+            let (interrupt, watched) = (Arc::clone(&cancel), reads.clone());
+            let rows = host::run_with_timeout("completion source run", RUN_LIMIT, move || {
+                super::catch_completion_panic(|| run(interrupt, watched))
+                    .ok()
+                    .flatten()
+            })
+            .flatten();
+            if rows.is_none() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            let refresh = |rows: &SourceRows| match (rows, &refresh) {
+                (Err(_), Refresh::Live) | (Ok(_), _) => refresh.clone(),
+                (Err(_), _) => Refresh::Ttl(UNTRACED_TTL),
+            };
+            running.finish(
+                rows.map(|rows| (refresh(&rows), rows))
+                    .map(|(refresh, rows)| (rows, refresh, reads.paths())),
+            );
+        });
+}
+
+/// What a provider's `@refresh` says, its watched paths under `cwd`; without one, as what its
+/// body runs says (see [`refresh_of_block`]).
+pub(crate) fn provider_refresh(
+    working_set: &StateWorkingSet,
+    decl_id: DeclId,
+    cwd: Option<&Path>,
+) -> Refresh {
+    let decl = working_set.get_decl(decl_id);
+    let under = |paths: &[String]| -> Vec<std::path::PathBuf> {
+        (paths.iter())
+            .map(|path| match cwd {
+                Some(cwd) => nu_path::expand_path_with(path, cwd, true),
+                None => path.into(),
+            })
+            .collect()
+    };
+    match decl.signature().refresh.as_deref() {
+        Some(RefreshPolicy::Once) => Refresh::Once,
+        Some(RefreshPolicy::Live) => Refresh::Live,
+        Some(RefreshPolicy::Ttl(ttl)) => Refresh::Ttl(*ttl),
+        Some(RefreshPolicy::Watch(paths)) => Refresh::Watch {
+            paths: under(paths),
+            ttl: None,
+        },
+        Some(RefreshPolicy::TtlAndWatch { ttl, paths }) => Refresh::Watch {
+            paths: under(paths),
+            ttl: Some(*ttl),
+        },
+        None => match decl.block_id() {
+            Some(block_id) => refresh_of_block(working_set, working_set.get_block(block_id)),
+            None => Refresh::Ttl(UNTRACED_TTL),
+        },
+    }
+}
+
+/// How long what `block` gives stays fresh when nothing says: until a file it reads changes,
+/// when every command it runs computes or reads traced files only; else [`UNTRACED_TTL`].
+pub(crate) fn refresh_of_block(working_set: &StateWorkingSet, block: &Block) -> Refresh {
+    match untraced(working_set, block, 0) {
+        true => Refresh::Ttl(UNTRACED_TTL),
+        false => Refresh::Once,
+    }
+}
+
+/// Whether `block` runs anything whose reads are not traced.
+fn untraced(working_set: &StateWorkingSet, block: &Block, depth: usize) -> bool {
+    block
+        .find_map(working_set, &|expression| {
+            let found = match &expression.expr {
+                Expr::ExternalCall(..) => true,
+                Expr::Call(call) => {
+                    let decl = working_set.get_decl(call.decl_id);
+                    match decl.block_id() {
+                        Some(_) if depth >= BODIES => true,
+                        Some(body) => untraced(working_set, working_set.get_block(body), depth + 1),
+                        None => {
+                            let purity = working_set.get_decl_signature_shared(call.decl_id).purity;
+                            purity > Purity::Const && !TRACED.contains(&decl.name())
+                        }
+                    }
+                }
+                _ => false,
+            };
+            match found {
+                true => ControlFlow::Break(Some(())),
+                false => ControlFlow::Continue(()),
+            }
+        })
+        .is_some()
+}
+
+/// What a source called `name` is known by: its name and, for a custom command, a fingerprint
+/// of its definition, so that a changed definition is asked again.
+pub(crate) fn source_name(working_set: &StateWorkingSet, decl_id: DeclId, name: &str) -> String {
+    let decl = working_set.get_decl(decl_id);
+    let Some(block_id) = decl.block_id() else {
+        return name.to_owned();
+    };
+    let mut hasher = DefaultHasher::new();
+    let block = working_set.get_block(block_id);
+    if let Some(span) = block.span {
+        working_set.get_span_contents(span).hash(&mut hasher);
+    }
+    format!("{:?}", decl.signature()).hash(&mut hasher);
+    format!("{name}#{:x}", hasher.finish())
+}
+
+/// A signature of the environment sources run in: the commands in scope, the configuration and
+/// the environment variables, but not those that change at every prompt.
+pub(crate) fn env_signature(engine_state: &EngineState, stack: &Stack) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    engine_state.num_decls().hash(&mut hasher);
+    engine_state.config_epoch().hash(&mut hasher);
+    let mut vars: Vec<(String, String)> = (stack.get_env_vars(engine_state).into_iter())
+        .filter(|(name, _)| !VOLATILE.contains(&name.as_str()))
+        .filter_map(|(name, value)| Some((name, text_of(&value)?)))
+        .collect();
+    vars.sort();
+    vars.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The text of a variable's value, if it is text or a list of texts (`PATH`).
+fn text_of(value: &Value) -> Option<String> {
+    match value {
+        Value::List { vals, .. } => {
+            let texts: Option<Vec<String>> = vals.iter().map(text_of).collect();
+            texts.map(|texts| texts.join("\u{1f}"))
+        }
+        Value::String { val, .. } => Some(val.clone()),
+        _ => None,
+    }
+}

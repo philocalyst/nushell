@@ -21,25 +21,27 @@
 //!   (`let rows = (ls); $rows | where type == `), which are held to the same rule, and `$in` at its
 //!   start is what flows into the block it is in (`ls | do { $in | where type == }`).
 //!
-//! The run is bounded by [`BUDGET`], [`ROWS`] and [`CELLS`], on a copy of the engine's state, and
-//! what it gives is kept for a few seconds so that typing a word does not run `ls` for each
-//! letter. A pipeline that is not run, and why, is in the trace as the `evaluation` source.
+//! The run is bounded by [`ROWS`] and [`CELLS`], on a copy of the engine's state, and goes
+//! through the session's table cache as a provider does (see [`tables`]): what it gives is kept
+//! until a file it read changes (`ls`'s directory, `open`'s file), or for a moment when it reads
+//! what cannot be traced, so that typing a word does not run `ls` for each letter; a slow run
+//! goes on in the background and its data comes with the next answer. A pipeline that is not run,
+//! and why, is in the trace as the `evaluation` source.
 
 use super::{
     Candidates, Context, Origin, SemanticSuggestion, Trace,
-    cache::{CacheView, Read},
-    host::{self, run_with_timeout},
     quote::{Quote, Spelling, quote},
-    to_reedline_span,
+    tables, to_reedline_span,
     trace::{Lookup, Outcome, Role},
 };
+use nu_completion::{FileReads, SourceKey};
 use nu_engine::eval_block;
 use nu_path::AbsolutePathBuf;
 use nu_protocol::{
     DateTime, PipelineData, Signals, Span, SuggestionKind, Type, Value,
     ast::{Block, Call, Comparison, Expr, PathMember},
     debugger::WithoutDebug,
-    engine::{CommandType, EngineState, Stack, StateDelta, StateWorkingSet},
+    engine::{CommandType, EngineState, SourceRows, Stack, StateDelta, StateWorkingSet},
 };
 use nu_utils::time::Instant;
 use reedline::Suggestion;
@@ -50,11 +52,8 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 
-/// How long a pipeline may run before it is stopped.
-const BUDGET: Duration = Duration::from_millis(300);
 /// How many evaluations may be in flight before a request gives up without starting another. A
 /// command that ignores the interrupt keeps its thread; typing must not stack them.
 const RUNNING_LIMIT: usize = 32;
@@ -205,33 +204,26 @@ pub(crate) fn evaluate_text(
     stack: &Stack,
     text: &str,
 ) -> Option<Arc<Value>> {
-    read_text(engine_state, stack, &CacheView::disabled(), None, text).data
+    read_text(engine_state, stack, None, text).data
 }
 
 /// Why the pipeline `text` fails, when it may be run as [`evaluate`] decides and running it does:
 /// what the line will say once it is run, said before. `None` while it runs, gives bytes, or runs
 /// past its budget.
 pub(crate) fn failure_of(engine_state: &EngineState, stack: &Stack, text: &str) -> Option<String> {
-    read_text(engine_state, stack, &CacheView::disabled(), None, text).failed
+    read_text(engine_state, stack, None, text).failed
 }
 
 /// Parse `text` apart from the line, decide whether it may run, and run it or take what it gave a
 /// moment ago.
 fn read(ctx: &Context, text: &str) -> Verdict {
-    read_text(
-        ctx.working_set.permanent_state,
-        ctx.stack,
-        ctx.cache,
-        ctx.trace,
-        text,
-    )
+    read_text(ctx.working_set.permanent_state, ctx.stack, ctx.trace, text)
 }
 
 /// [`read`], with what it needs of a completion context.
 fn read_text(
     engine_state: &EngineState,
     stack: &Stack,
-    cache: &CacheView,
     trace: Option<&Trace>,
     text: &str,
 ) -> Verdict {
@@ -260,27 +252,34 @@ fn read_text(
         return refused(reason);
     }
 
-    let (read, outcome, lookup) = match cache.evaluation(text) {
-        Some(read) => (read, Outcome::Cached, Lookup::Hit),
-        None => {
-            let delta = working_set.render();
-            let read = run(engine_state, delta, stack.clone(), block);
-            cache.remember_evaluation(text, read.clone());
-            (read, Outcome::Ran, Lookup::Miss)
-        }
+    // The user's own pipeline is the provider: kept by its text, where it runs and in what.
+    let key = SourceKey {
+        source: format!("pipeline {text}"),
+        params: Vec::new(),
+        cwd: cwd.as_ref().map(|cwd| cwd.clone().into_std_path_buf()),
+        env: tables::env_signature(engine_state, stack),
+    };
+    let refresh = tables::refresh_of_block(&working_set, &block);
+    let cache = &engine_state.completion.tables;
+    let fetched = tables::fetch(cache, key, refresh, || {
+        evaluation(engine_state, working_set.render(), stack.clone(), block)
+    });
+    let (outcome, lookup) = match fetched.kept {
+        true => (Outcome::Cached, Lookup::Hit),
+        false => (Outcome::Ran, Lookup::Miss),
     };
     if let Some(trace) = trace {
         trace.cached(lookup);
     }
-    match read {
-        Read::Data(data) => Verdict {
+    match fetched.rows {
+        Some(Ok(data)) => Verdict {
             outcome,
             data: Some(data),
             failed: None,
         },
-        Read::TimedOut => {
+        None => {
             if let Some(trace) = trace {
-                trace.note(format!("it ran past {:?}", host::budget(BUDGET)));
+                trace.note("it is still running; its data comes with the next answer");
             }
             Verdict {
                 outcome: Outcome::TimedOut,
@@ -288,7 +287,7 @@ fn read_text(
                 failed: None,
             }
         }
-        Read::Failed(error) => {
+        Some(Err(error)) => {
             if let Some(trace) = trace {
                 trace.note(error.clone());
             }
@@ -301,31 +300,32 @@ fn read_text(
     }
 }
 
-/// Run `block` on a copy of the engine's state and of the stack, for at most [`BUDGET`].
-fn run(engine_state: &EngineState, delta: StateDelta, stack: Stack, block: Arc<Block>) -> Read {
-    if RUNNING.fetch_add(1, Ordering::Relaxed) >= RUNNING_LIMIT {
-        RUNNING.fetch_sub(1, Ordering::Relaxed);
-        return Read::TimedOut;
-    }
-    let running = Running;
+/// A run of `block` on a copy of the engine's state with `delta` merged and of the stack: the
+/// data it gives, clipped, or why it failed; nothing when it is stopped.
+fn evaluation(
+    engine_state: &EngineState,
+    delta: StateDelta,
+    stack: Stack,
+    block: Arc<Block>,
+) -> impl FnOnce(Arc<AtomicBool>, FileReads) -> Option<SourceRows> + Send + 'static {
     let mut state = engine_state.clone();
-    if let Err(error) = state.merge_delta(delta) {
-        return Read::Failed(error.to_string());
-    }
-    let interrupt = Arc::new(AtomicBool::new(false));
-    state.set_signals(Signals::new(Arc::clone(&interrupt)));
-
-    match run_with_timeout("completion-evaluation", host::budget(BUDGET), move || {
-        // The count is held until this thread ends, not until the reader gives up.
-        let _running = running;
-        give(&state, stack, &block)
-    }) {
-        Some(Ok(value)) => Read::Data(Arc::new(clip(value, &mut { CELLS }))),
-        Some(Err(error)) => Read::Failed(error),
-        None => {
-            interrupt.store(true, Ordering::Relaxed);
-            Read::TimedOut
+    let merged = state.merge_delta(delta).map_err(|error| error.to_string());
+    move |cancel: Arc<AtomicBool>, reads: FileReads| {
+        if let Err(error) = merged {
+            return Some(Err(error));
         }
+        if RUNNING.fetch_add(1, Ordering::Relaxed) >= RUNNING_LIMIT {
+            RUNNING.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        let _running = Running;
+        state.set_signals(Signals::new(Arc::clone(&cancel)));
+        state.watch_file_reads(reads);
+        let given = give(&state, stack, &block);
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(given.map(|value| Arc::new(clip(value, &mut { CELLS }))))
     }
 }
 

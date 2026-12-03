@@ -11,8 +11,8 @@ use crate::{
     },
     grammar::Input,
     router::{
-        Asked, Atom, Deferred, Inherited, Note, Owner, Part, Router, Section, Verdict, Witness,
-        call_cwd, push_offer, sub_range,
+        Asked, Atom, Deferred, Freshness, Inherited, Note, Owner, Part, Router, Section, Verdict,
+        Witness, call_cwd, push_offer, sub_range,
     },
     scan::{Kind, Scan},
     spec::{Domain, LedgerOp, Param, RuleKind, Slot, Spec, TableDomain, TableSource},
@@ -849,6 +849,11 @@ impl Router<'_> {
                     relation: name.clone(),
                     status: provided.freshness.to_string(),
                 });
+                // Nothing yet: the provider still runs, and its rows come with a later answer.
+                if provided.freshness == Freshness::Refreshing && provided.table.rows().is_empty() {
+                    section.verdict = Verdict::Empty("refreshing");
+                    return;
+                }
                 (provided.table, name.clone())
             }
         };

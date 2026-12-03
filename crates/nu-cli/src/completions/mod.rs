@@ -20,6 +20,7 @@ pub mod rank;
 mod records;
 mod sources;
 mod system;
+mod tables;
 mod taking;
 mod trace;
 mod usage;

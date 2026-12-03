@@ -537,24 +537,20 @@ fn a_pipeline_that_may_write_is_not_run() {
 }
 
 #[test]
-fn a_second_ask_does_not_read_again() {
+fn a_second_ask_reads_again_only_once_the_file_changed() {
     let world = world_with_toml();
     let line = "open fixture.toml | get ";
     // One long-lived completer, as the editor has: the answer is kept between asks.
     let mut session = world.session();
     let found = session.complete(line, line.len());
     assert_eq!(values(&found), ["package", "dependencies"]);
+    let evaluated = evaluations(&world, line);
+    assert_eq!(evaluated[0].0, "cached");
 
-    // The file changes where the cache cannot see it, and the completer answers what it read
-    // first.
+    // `open` noted the file it read: once it changes, it is read again.
     std::fs::write(world.cwd().join("fixture.toml"), "[other]\nx = 1\n").expect("a rewrite");
     let again = session.complete(line, line.len());
-    assert_eq!(values(&again), ["package", "dependencies"]);
-
-    // A completer with a cache of its own reads the file as it is.
-    let mut fresh = world.session();
-    let read = fresh.complete(line, line.len());
-    assert_eq!(values(&read), ["other"]);
+    assert_eq!(values(&again), ["other"]);
 }
 
 #[test]
@@ -669,7 +665,12 @@ proptest! {
         let from_data = values_at(&mut world, &format!("{pipeline} | get "));
         prop_assert!(!from_type.is_empty(), "{pipeline}: the type says nothing");
         let evaluated = evaluations(&world, &format!("{pipeline} | get "));
-        prop_assert_eq!(evaluated[0].0.as_str(), "ran", "{}: not read", pipeline);
+        // Read by `values_at` already, and kept for the session until the directory changes.
+        prop_assert!(
+            matches!(evaluated[0].0.as_str(), "ran" | "cached"),
+            "{}: not read",
+            pipeline
+        );
         prop_assert_eq!(from_type, from_data, "{}", pipeline);
     }
 }
