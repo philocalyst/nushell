@@ -40,6 +40,16 @@ pub(crate) fn slot_key(name: &str) -> &str {
     name.trim_start_matches('-')
 }
 
+/// What a switch written on the line gives: `true` by its own key, or `false` by the key of the
+/// switch it negates (`--no-track` gives `track=false`).
+pub(crate) fn switch_given(spec: &Spec, slot: usize) -> (String, String) {
+    let def = &spec.slots()[slot];
+    match def.negated_of.and_then(|of| spec.slots().get(of)) {
+        Some(negated) => (slot_key(&negated.name).to_owned(), "false".into()),
+        None => (slot_key(&def.name).to_owned(), "true".into()),
+    }
+}
+
 /// What a reading of `grammar` binds, by key, reading each binding's text with `text`.
 fn pairs<'t>(
     grammar: &SeqGrammar,
@@ -86,7 +96,7 @@ impl Call<'_, '_> {
                 Kind::Option { slot } => {
                     let def = &spec.slots()[slot];
                     if !def.takes_value() && def.glued.is_none() {
-                        out.push((slot_key(&def.name).to_owned(), "true".into()));
+                        out.push(switch_given(spec, slot));
                     }
                     // A glued spelling gives the holes in it (`-c:v` gives `stream`).
                     if let (Some(rule), Some(word)) = (def.glued, words[ev.atom]) {
@@ -859,8 +869,8 @@ mod tests {
         Domain::Words(items.iter().map(|w| WordItem::plain(*w)).collect())
     }
 
-    fn column(provider: &str, column: &str, joins: &[&str], params: &[&str]) -> Domain {
-        Domain::Table(TableDomain {
+    fn table_column(provider: &str, column: &str, joins: &[&str], params: &[&str]) -> TableDomain {
+        TableDomain {
             source: TableSource::Provider(provider.into()),
             column: Some(column.into()),
             fixed: Vec::new(),
@@ -871,7 +881,11 @@ mod tests {
                 })
                 .collect(),
             params: params.iter().map(|p| (*p).into()).collect(),
-        })
+        }
+    }
+
+    fn column(provider: &str, column: &str, joins: &[&str], params: &[&str]) -> Domain {
+        Domain::Table(table_column(provider, column, joins, params))
     }
 
     fn flag(name: &str, short: Option<&str>, value: bool) -> Slot {
@@ -1530,6 +1544,56 @@ mod tests {
         assert_eq!(shelf.offered("enc -std=c⌶"), ["c11", "c17"]);
         assert_eq!(shelf.offered("enc -c:⌶"), ["a", "v"]);
         assert_eq!(shelf.offered("enc -c:a ⌶"), ["aac"]);
+    }
+
+    /// `@dbx-clusters.cluster_id(state: TERMINATED)`: the provider's parameters bind by name to
+    /// the parent route's options, a negated switch giving `false`, and a fixed cell narrows.
+    #[test]
+    fn provider_parameters_bind_to_parent_routes_and_fixed_cells_narrow() {
+        let g = Arc::new(SeqGrammar::default());
+        let root = extern_(
+            "databricks",
+            vec![
+                flag("--profile", Some("-p"), true),
+                flag("--archived", None, false),
+                Slot {
+                    negated_of: Some(1),
+                    ..flag("--no-archived", None, false)
+                },
+            ],
+            Vec::new(),
+            ExternMeta::default(),
+            &g,
+        );
+        let clusters = Domain::Table(TableDomain {
+            fixed: vec![("state".into(), "TERMINATED".into())],
+            ..table_column("dbx-clusters", "cluster_id", &[], &["profile", "archived"])
+        });
+        let start = extern_(
+            "databricks clusters start",
+            vec![Slot::valued("cluster_id", SlotKind::Required)],
+            vec![(0, clusters)],
+            ExternMeta::default(),
+            &g,
+        );
+        let shelf = Shelf {
+            specs: vec![root, start],
+            ..Shelf::default()
+        }
+        .table(
+            "dbx-clusters profile=work archived=false",
+            &["cluster_id", "state"],
+            &[
+                &["c1", "TERMINATED"],
+                &["c2", "RUNNING"],
+                &["c3", "TERMINATED"],
+            ],
+        );
+        assert_eq!(
+            shelf.offered("databricks --profile work --no-archived clusters start ⌶"),
+            ["c1", "c3"]
+        );
+        assert!(shelf.offered("databricks clusters start ⌶").is_empty());
     }
 
     /// Labels declared on the line and not yet consumed.

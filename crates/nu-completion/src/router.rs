@@ -10,7 +10,7 @@ use crate::{
     script::{Quoting, encode_for_quoting, split_simple_command},
     spec::{Domain, Lookup, Mount, Provider, RouteKey, RuleKind, SlotKind, Spec},
     table::Table,
-    values::{Call, slot_key},
+    values::{Call, slot_key, switch_given},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -693,7 +693,7 @@ impl<'a> Router<'a> {
                 .rev()
                 .find(|(_, sl)| sl.cwd)
                 .and_then(|(s, _)| bound_slot_value(&words, &root_scan, s, hole));
-            ancestors.extend(option_values(root, &words, &root_scan, sub_start));
+            ancestors.extend(given_by_options(root, &words, &root_scan, sub_start));
 
             // `@expand`: an unknown subcommand word stands for the words a provider says.
             if let Some(provider) = &root.meta().expand
@@ -866,7 +866,7 @@ impl<'a> Router<'a> {
                 let next = past_options(&route[..=k], at + 1);
                 if let Some(parent) = parent_of(&route[..=k]) {
                     let scan = Scan::of(parent, &words, &spreads, at + 1, hole);
-                    ancestors.extend(option_values(parent, &words, &scan, next));
+                    ancestors.extend(given_by_options(parent, &words, &scan, next));
                 }
                 at = next;
             }
@@ -2424,8 +2424,8 @@ fn available_ledger(
         .collect()
 }
 
-/// The values options of `spec` give before atom `upto`, by key: a switch gives `true`.
-fn option_values(
+/// The values options of `spec` give before atom `upto`, by key (see [`switch_given`]).
+fn given_by_options(
     spec: &Spec,
     words: &[Option<&str>],
     scan: &Scan,
@@ -2434,7 +2434,10 @@ fn option_values(
     let mut out = Vec::new();
     for ev in scan.events.iter().filter(|ev| ev.atom < upto) {
         let (slot, value) = match ev.kind {
-            Kind::Option { slot } if !spec.slots()[slot].takes_value() => (slot, Some("true")),
+            Kind::Option { slot } if !spec.slots()[slot].takes_value() => {
+                out.push(switch_given(spec, slot));
+                continue;
+            }
             Kind::Operand { slot } => (slot, words[ev.atom]),
             Kind::Attached { slot } => (slot, words[ev.atom].and_then(|w| w.get(ev.sub.clone()))),
             _ => continue,
