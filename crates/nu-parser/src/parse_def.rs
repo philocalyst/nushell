@@ -21,7 +21,7 @@ use crate::{
 use itertools::Itertools;
 use nu_protocol::{
     CommandWideCompleter, CustomExample, DeclId, ExternMeta, FlagValue, FromValue, ParseError,
-    PositionalArg, Signature, Span, Spanned, SyntaxShape, Type, TypeAlias, Value,
+    PositionalArg, RefreshPolicy, Signature, Span, Spanned, SyntaxShape, Type, TypeAlias, Value,
     ast::{AttributeBlock, Call, Expr, Expression, Pipeline},
     category_from_string,
     engine::Command,
@@ -912,8 +912,13 @@ fn parse_extern_inner(
                     }
                 }
 
+                // The completion language's attributes describe the extern's arguments.
+                let (extern_attributes, attributes): (Vec<_>, Vec<_>) = attributes
+                    .into_iter()
+                    .partition(|(name, _)| EXTERN_ATTRIBUTES.contains(&name.as_str()));
                 if let Some(meta) = signature.extern_meta.as_deref_mut() {
                     meta.route = parse_route(working_set, name_expr.span);
+                    apply_extern_attributes(working_set, extern_attributes, meta);
                     check_route_flags(working_set, &meta.route);
                     check_declaration(working_set, &meta.body, Some(&meta.route));
                     if strict {
@@ -929,6 +934,14 @@ fn parse_extern_inner(
 
                 let (attribute_vals, examples) =
                     handle_special_attributes(attributes, working_set, &mut signature);
+                if signature.refresh.take().is_some() {
+                    working_set.error(ParseError::LabeledError(
+                        "`@refresh` only applies to a `def`".into(),
+                        "an extern provides no rows".into(),
+                        name_expr.span,
+                    ));
+                }
+
                 let block_id = body_expr.and_then(|x| x.as_block());
                 if block_id.is_some() && predecl.is_none() {
                     working_set.error(ParseError::LabeledError(
@@ -1087,6 +1100,17 @@ fn handle_special_attributes(
                     working_set.error(e.wrap(working_set, val_span));
                 }
             },
+            "refresh" => match refresh_policy(&value) {
+                Ok(policy) => signature.refresh = Some(policy),
+                Err(err) => working_set.error(err),
+            },
+            name if EXTERN_ATTRIBUTES.contains(&name) => {
+                working_set.error(ParseError::LabeledError(
+                    format!("`@{name}` only applies to an `extern`"),
+                    "not an extern".into(),
+                    val_span,
+                ))
+            }
             // `parse_extern_inner` takes `@structured` out before it gets here.
             "structured" => working_set.error(ParseError::LabeledError(
                 "`@structured` only applies to `extern`".into(),
@@ -1148,6 +1172,17 @@ fn handle_special_attributes(
     (attribute_vals, examples)
 }
 
+/// The attributes of the completion language that describe an `extern`'s arguments.
+const EXTERN_ATTRIBUTES: &[&str] = &[
+    "alias",
+    "prefix",
+    "no-terminator",
+    "expand",
+    "bundle",
+    "at-most-one",
+    "last-wins",
+];
+
 /// The signature of the `extern` this block already declared under `name`, which a second
 /// `extern` of the name joins as another reading.
 fn earlier_reading(working_set: &StateWorkingSet, name: &[u8]) -> Option<Signature> {
@@ -1157,6 +1192,94 @@ fn earlier_reading(working_set: &StateWorkingSet, name: &[u8]) -> Option<Signatu
     }
     let signature = decl.signature();
     signature.extern_meta.is_some().then_some(signature)
+}
+
+/// Set the completion language's attributes (`@alias`, `@prefix`, …) on an extern.
+fn apply_extern_attributes(
+    working_set: &mut StateWorkingSet,
+    attributes: Vec<(String, Value)>,
+    meta: &mut ExternMeta,
+) {
+    let strings = |working_set: &StateWorkingSet,
+                   value: &Value|
+     -> Result<Vec<Spanned<String>>, ParseError> {
+        let span = value.span();
+        let items = match value {
+            Value::List { vals, .. } => vals.iter().collect(),
+            _ => vec![value],
+        };
+        items
+            .into_iter()
+            .map(|item| {
+                item.coerce_string()
+                    .map(|text| Spanned {
+                        item: text,
+                        span: item.span(),
+                    })
+                    .map_err(|err| err.wrap(working_set, span))
+            })
+            .collect()
+    };
+    for (name, value) in attributes {
+        let span = value.span();
+        let applied = match name.as_str() {
+            "alias" => strings(working_set, &value).map(|names| meta.aliases.extend(names)),
+            "prefix" => {
+                meta.prefix = true;
+                Ok(())
+            }
+            "no-terminator" => {
+                meta.no_terminator = true;
+                Ok(())
+            }
+            "bundle" => {
+                meta.bundle = true;
+                Ok(())
+            }
+            "expand" => strings(working_set, &value).and_then(|names| match names.as_slice() {
+                [provider] => match working_set.find_decl(provider.item.as_bytes()) {
+                    Some(decl_id) => {
+                        meta.expand = Some(Spanned {
+                            item: decl_id,
+                            span: provider.span,
+                        });
+                        Ok(())
+                    }
+                    None => Err(ParseError::UnknownCommand(provider.span)),
+                },
+                _ => Err(ParseError::Expected("a provider name", span)),
+            }),
+            "at-most-one" => strings(working_set, &value).and_then(|flags| {
+                check_declared_flags(meta, &flags)?;
+                meta.at_most_one.push(Spanned {
+                    item: flags.into_iter().map(|flag| flag.item).collect(),
+                    span,
+                });
+                Ok(())
+            }),
+            "last-wins" => strings(working_set, &value).and_then(|flags| {
+                check_declared_flags(meta, &flags)?;
+                meta.last_wins.extend(flags);
+                Ok(())
+            }),
+            _ => Ok(()),
+        };
+        if let Err(err) = applied {
+            working_set.error(err);
+        }
+    }
+}
+
+/// Check that each spelling names a flag of the extern.
+fn check_declared_flags(meta: &ExternMeta, flags: &[Spanned<String>]) -> Result<(), ParseError> {
+    match flags.iter().find(|flag| meta.flag(&flag.item).is_none()) {
+        Some(flag) => Err(ParseError::LabeledError(
+            format!("No flag `{}` in this extern", flag.item),
+            "not declared in the body".into(),
+            flag.span,
+        )),
+        None => Ok(()),
+    }
 }
 
 /// `extern --strict` rejects flags its signature doesn't declare, and only classic spellings
@@ -1176,6 +1299,58 @@ fn check_strict(working_set: &mut StateWorkingSet, meta: &ExternMeta) {
                 span: flag.span,
             });
         }
+    }
+}
+
+/// The policy an `@refresh` attribute gives: the record `attr refresh` returns, with `when`
+/// (`once`, `live` or a duration) and `watch` (paths).
+fn refresh_policy(value: &Value) -> Result<RefreshPolicy, ParseError> {
+    let span = value.span();
+    let invalid = |label: &str| {
+        ParseError::LabeledErrorWithHelp {
+            error: "Invalid `@refresh`".into(),
+            label: label.into(),
+            help: "`@refresh once`, `@refresh live`, `@refresh 30sec`, `@refresh --watch [paths]`, or a duration with `--watch`".into(),
+            span,
+        }
+    };
+    let Value::Record { val: record, .. } = value else {
+        return Err(invalid("Is `attr refresh` shadowed?"));
+    };
+    let paths = match record.get("watch") {
+        None | Some(Value::Nothing { .. }) => None,
+        Some(Value::List { vals, .. }) => Some(
+            vals.iter()
+                .map(|path| path.coerce_string().map_err(|_| invalid("not a path")))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Some(_) => return Err(invalid("`--watch` takes a list of paths")),
+    };
+    let ttl = match record.get("when") {
+        None | Some(Value::Nothing { .. }) => None,
+        Some(Value::String { val, .. }) if val == "once" && paths.is_none() => {
+            return Ok(RefreshPolicy::Once);
+        }
+        Some(Value::String { val, .. }) if val == "live" && paths.is_none() => {
+            return Ok(RefreshPolicy::Live);
+        }
+        // Once a session, or whenever the files change: the files decide.
+        Some(Value::String { val, .. }) if val == "once" => None,
+        Some(Value::String { val, .. }) if val == "live" => {
+            return Err(invalid(
+                "a live source is never cached, so it watches nothing",
+            ));
+        }
+        Some(Value::Duration { val, .. }) if *val > 0 => {
+            Some(std::time::Duration::from_nanos(*val as u64))
+        }
+        Some(_) => return Err(invalid("expected `once`, `live` or a positive duration")),
+    };
+    match (ttl, paths) {
+        (Some(ttl), Some(paths)) => Ok(RefreshPolicy::TtlAndWatch { ttl, paths }),
+        (Some(ttl), None) => Ok(RefreshPolicy::Ttl(ttl)),
+        (None, Some(paths)) => Ok(RefreshPolicy::Watch(paths)),
+        (None, None) => Err(invalid("says nothing about when to refresh")),
     }
 }
 
