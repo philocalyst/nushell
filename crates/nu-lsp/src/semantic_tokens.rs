@@ -4,10 +4,12 @@ use lsp_textdocument::FullTextDocument;
 use lsp_types::{SemanticToken, SemanticTokenType, SemanticTokens, SemanticTokensParams};
 use nu_cli::highlight_declared_calls;
 use nu_completion::{Role, highlight::Value};
-use nu_parser::{FlatShape, flatten_expression};
+use nu_parser::{
+    FlatShape, extern_spec::uses_completion_language, flatten_expression, written_type,
+};
 use nu_protocol::{
     Span,
-    ast::{Block, Expr, Expression, Traverse},
+    ast::{Block, Call, Expr, Expression, Traverse},
     engine::StateWorkingSet,
 };
 
@@ -48,14 +50,22 @@ fn extract_semantic_tokens_from_expression(
     working_set: &StateWorkingSet,
 ) -> Vec<(Span, u32)> {
     match &expr.expr {
+        // The attributes of a language extern name its flags and providers. The extern itself
+        // is visited on its own, so only the attributes are taken here.
+        Expr::AttributeBlock(block) => match &block.item.expr {
+            Expr::Call(call) if language_call(working_set, call).is_some() => {
+                let attributes = Span::new(expr.span.start, block.item.span.start);
+                language_tokens(working_set, expr, |span| attributes.contains_span(span))
+            }
+            _ => vec![],
+        },
         Expr::Call(call) => {
             let command_name = working_set.get_span_contents(call.head);
-            let name = working_set.get_decl(call.decl_id).name();
-            if matches!(
-                name.strip_prefix("export ").unwrap_or(name),
-                "extern" | "type"
-            ) {
-                return language_tokens(working_set, expr, call.head);
+            if let Some(body) = language_call(working_set, call) {
+                // The keyword is left to the editor's grammar, the body to the traversal.
+                return language_tokens(working_set, expr, |span| {
+                    !call.head.contains_span(span) && !body.is_some_and(|b| b.contains_span(span))
+                });
             }
             // Exclude some keywords that are supposed to be already highlighted properly,
             // e.g. by tree-sitter-nu
@@ -72,15 +82,46 @@ fn extract_semantic_tokens_from_expression(
     }
 }
 
-/// The tokens of an `extern` or a `type` written in the completion language, from the parts it
-/// flattens to; its keyword `head` is left to the editor's grammar.
+/// Whether `call` is an `extern` or a `type` written in the completion language, and if so the
+/// span of the extern's body block, if it has one.
+fn language_call(working_set: &StateWorkingSet, call: &Call) -> Option<Option<Span>> {
+    let name = working_set.get_decl(call.decl_id).name();
+    match name.strip_prefix("export ").unwrap_or(name) {
+        "extern" => call
+            .positional_iter()
+            .any(|e| match &e.expr {
+                Expr::Signature(signature) => (signature.extern_meta.as_deref())
+                    .is_some_and(|meta| uses_completion_language(working_set, meta)),
+                _ => false,
+            })
+            .then(|| {
+                call.positional_iter()
+                    .find(|e| matches!(e.expr, Expr::Block(_) | Expr::Closure(_)))
+                    .map(|e| e.span)
+            }),
+        "type" => call
+            .positional_iter()
+            .any(|e| match &e.expr {
+                Expr::Keyword(keyword) => {
+                    matches!(keyword.expr.expr, Expr::String(_))
+                        && written_type(working_set, keyword.expr.span).is_some()
+                }
+                _ => false,
+            })
+            .then_some(None),
+        _ => None,
+    }
+}
+
+/// The tokens of the parts of the completion language `expr` flattens to, those whose spans
+/// `keep` accepts.
 fn language_tokens(
     working_set: &StateWorkingSet,
     expr: &Expression,
-    head: Span,
+    keep: impl Fn(Span) -> bool,
 ) -> Vec<(Span, u32)> {
     (flatten_expression(working_set, expr).into_iter())
-        .filter(|(span, _)| !head.contains_span(*span))
+        .filter(|(span, _)| keep(*span))
         .filter_map(|(span, shape)| {
             let kind = match shape {
                 FlatShape::Flag => SemanticTokenType::PARAMETER,
@@ -236,6 +277,32 @@ mod tests {
                 0, 7, 2, 1, 0,
                 0, 11, 1, 3, 0,
                 0, 1, 5, 4, 0
+            ]})
+        );
+    }
+
+    /// The attributes of a language extern are tokenized (`@expand` and the provider it names are
+    /// functions); a classic extern and a plain type alias are left to the editor's grammar.
+    #[test]
+    fn semantic_token_language_attributes() {
+        let (client_connection, _recv) = initialize_language_server(None, None);
+
+        let mut script = FIXTURES.clone();
+        script.push("lsp/semantic_tokens/language_attributes.nu");
+        let script = path_to_uri(&script);
+
+        open_unchecked(&client_connection, script.clone());
+        let resp = send_semantic_token_request(&client_connection, script);
+
+        assert_json_eq!(
+            result_from_message(resp),
+            serde_json::json!(
+            { "data": [
+                // delta_line, delta_start, length, token_type, token_modifiers_bitset
+                1, 1, 6, 0, 0,
+                0, 7, 4, 0, 0,
+                1, 7, 3, 2, 0,
+                0, 5, 3, 1, 0
             ]})
         );
     }
