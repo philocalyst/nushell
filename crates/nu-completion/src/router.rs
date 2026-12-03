@@ -1286,6 +1286,12 @@ impl<'a> Router<'a> {
             Domain::Command { .. } | Domain::Script { .. } => {
                 section.verdict = Verdict::Opaque("word-view-in-scalar-slot".into());
             }
+            Domain::Sequence { .. }
+            | Domain::Table(_)
+            | Domain::ArgvOf { .. }
+            | Domain::Ledger { .. } => {
+                section.verdict = Verdict::Opaque("not-yet-answered".into());
+            }
         }
         sections.push(section);
     }
@@ -1788,7 +1794,7 @@ impl<'a> Router<'a> {
         depth: usize,
         sections: &mut Vec<Section>,
     ) {
-        let Some(Domain::Command { until }) = spec.domain(slot) else {
+        let Some(Domain::Command { until, .. }) = spec.domain(slot) else {
             return;
         };
         let is_body = |i: usize| scan.of_atom(i).any(|e| e.kind == Kind::Body { slot });

@@ -1,11 +1,15 @@
 //! Data-driven argv parsing profiles and single-pass argv scanner.
 //!
 //! Each CLI convention (`portable-v1`, `posix-v1`, `openssh-v1`, `ffmpeg-v1`, `single-dash-v1`,
-//! `nushell-v1`) is a small const state table — never per-command branches.
+//! `nushell-v1`) is a small const state table — never per-command branches. An `extern` needs no
+//! profile: its spellings are inferred from its slots (exact spelling, then the longest declared
+//! prefix family, then a cluster of one-letter options), `--` ends options unless it says
+//! `@no-terminator`, and a command tail stops them unless it is lazy.
 
 use crate::{
-    grammar::Alphabet,
-    spec::{Arity, Domain, SlotKind, Spec},
+    earley::Granularity,
+    grammar::{Alphabet, Input},
+    spec::{Arity, Domain, SlotKind, Spec, Values},
 };
 use std::ops::Range;
 
@@ -194,6 +198,22 @@ pub const NUSHELL: Profile = Profile {
 };
 
 impl Profile {
+    /// The profile a spec is scanned with: its own, or for an `extern` the portable one with the
+    /// terminator and first-word bundles it declares.
+    pub fn of(spec: &Spec) -> Self {
+        if !spec.is_inferred() {
+            return *spec.profile();
+        }
+        Self {
+            lexing: Lexing {
+                terminator: !spec.meta().no_terminator,
+                bundled_first: spec.meta().bundle,
+                ..PORTABLE.lexing
+            },
+            ..PORTABLE
+        }
+    }
+
     pub fn is_number(&self, s: &str) -> bool {
         self.lexing.numbers
             && s.strip_prefix('-')
@@ -266,12 +286,23 @@ impl Scan {
         from: usize,
         hole: usize,
     ) -> Self {
-        let prof = spec.profile();
-        let positionals: Vec<usize> = spec.positionals().collect();
+        let prof = &Profile::of(spec);
         let is_rest = |s: usize| spec.slots()[s].kind == SlotKind::Rest;
-        let rest_slot = positionals.last().copied().filter(|&s| is_rest(s));
+        // Positionals before a literal `--` in the signature, and after it.
+        let (mut positionals, after_terminator): (Vec<usize>, Vec<usize>) = spec
+            .positionals()
+            .partition(|&s| !spec.slots()[s].post_terminator);
+        let mut rest_slot = positionals.last().copied().filter(|&s| is_rest(s));
 
-        let (mut state, mut pos, mut waiting) = (0usize, 0usize, None::<usize>);
+        let (mut state, mut pos) = (0usize, 0usize);
+        // Words still owed to an option's value: a number of them, or (`None`) every word up to
+        // the next option.
+        let mut owed: Option<(usize, Option<usize>)> = None;
+        let owe = |slot: usize| match spec.slots()[slot].values {
+            Values::One => (slot, Some(1)),
+            Values::Words(n) => (slot, Some(n.max(1))),
+            Values::UntilOption => (slot, None),
+        };
         let (mut unproved, mut tail, mut body) = (false, None::<usize>, None::<(usize, usize)>);
         let mut events = Vec::new();
         let mut options_allowed_at_hole = false;
@@ -283,7 +314,23 @@ impl Scan {
             let mut push = |kind, sub: Range<usize>| events.push(Event { atom, sub, kind });
 
             if let Some(slot) = tail {
-                push(Kind::Tail { slot }, whole);
+                // A lazy command still lets the call's known options bind among its words.
+                let lazy = matches!(spec.domain(slot), Some(Domain::Command { lazy: true, .. }));
+                if lazy && let Some((opt, left)) = owed {
+                    owed = left.filter(|&n| n > 1).map(|n| (opt, Some(n - 1)));
+                    push(Kind::Operand { slot: opt }, whole);
+                    continue;
+                }
+                let known = (said.filter(|w| lazy && !typing && is_dashed(w)))
+                    .and_then(|w| spelled(spec, prof, w));
+                if let Some((parts, pend)) = known {
+                    owed = pend.map(owe);
+                    for (k, sub) in parts {
+                        push(k, sub);
+                    }
+                } else {
+                    push(Kind::Tail { slot }, whole);
+                }
                 continue;
             }
             if unproved {
@@ -296,7 +343,7 @@ impl Scan {
                 continue;
             }
             if let Some((slot, start)) = body {
-                if let Some(Domain::Command { until }) = spec.domain(slot) {
+                if let Some(Domain::Command { until, .. }) = spec.domain(slot) {
                     let body_words = &words[start..atom];
                     if !typing && said.is_some_and(|w| until.iter().any(|t| t.ends(w, body_words)))
                     {
@@ -309,15 +356,25 @@ impl Scan {
                 }
                 body = None;
             }
-            if let Some(slot) = waiting.take() {
-                if matches!(spec.domain(slot), Some(Domain::Command { until }) if !until.is_empty())
-                {
-                    body = Some((slot, atom));
-                    push(Kind::Body { slot }, whole);
-                } else {
+            match owed {
+                // `--files a b -x`: an option ends the words it takes.
+                Some((_, None)) if said.is_some_and(|w| w.starts_with('-')) => owed = None,
+                Some((slot, None)) => {
                     push(Kind::Operand { slot }, whole);
+                    continue;
                 }
-                continue;
+                Some((slot, Some(left))) => {
+                    owed = (left > 1).then_some((slot, Some(left - 1)));
+                    if matches!(spec.domain(slot), Some(Domain::Command { until, .. }) if !until.is_empty())
+                    {
+                        body = Some((slot, atom));
+                        push(Kind::Body { slot }, whole);
+                    } else {
+                        push(Kind::Operand { slot }, whole);
+                    }
+                    continue;
+                }
+                None => {}
             }
             let st = prof.states[state];
             if typing {
@@ -327,6 +384,11 @@ impl Scan {
             match said {
                 Some("--") if prof.lexing.terminator && !typing && st.terminator.is_some() => {
                     state = st.terminator.unwrap_or(state);
+                    if !after_terminator.is_empty() {
+                        positionals = after_terminator.clone();
+                        rest_slot = positionals.last().copied().filter(|&s| is_rest(s));
+                        pos = 0;
+                    }
                     push(Kind::Terminator, whole);
                 }
                 // `env -i - A=1 cmd`: lone `-` resets environment without ending option/assignment phase.
@@ -343,7 +405,7 @@ impl Scan {
                 Some(opt) if st.options && is_dashed(opt) && !prof.is_number(opt) => {
                     match spelled(spec, prof, opt) {
                         Some((parts, pend)) => {
-                            waiting = pend;
+                            owed = pend.map(owe);
                             for (k, sub) in parts {
                                 push(k, sub);
                             }
@@ -377,12 +439,12 @@ impl Scan {
                         && !word.starts_with('-')
                         && let Some((parts, pend)) = spelled_cluster(spec, word, 0) =>
                 {
-                    waiting = pend;
+                    owed = pend.map(owe);
                     for (k, sub) in parts {
                         push(k, sub);
                     }
                 }
-                _ => match (st.word, positional) {
+                _ => match (st.word, typed_positional(spec, &positionals, pos, said)) {
                     (Then::Tail, _) => match rest_slot {
                         Some(slot) => {
                             tail = Some(slot);
@@ -395,6 +457,8 @@ impl Scan {
                         push(Kind::Tail { slot }, whole);
                     }
                     (Then::Positional(next), Some(&slot)) => {
+                        // An optional positional the word did not fit is passed over.
+                        pos = positionals.iter().position(|&s| s == slot).unwrap_or(pos);
                         pos += usize::from(!is_rest(slot));
                         state = next;
                         push(Kind::Positional { slot: Some(slot) }, whole);
@@ -409,7 +473,7 @@ impl Scan {
         Self {
             from,
             events,
-            pending: waiting,
+            pending: owed.map(|(slot, _)| slot),
             options_allowed_at_hole,
         }
     }
@@ -445,6 +509,80 @@ pub fn spelling_of(s: &str) -> &str {
 
 type Spelled = (Vec<(Kind, Range<usize>)>, Option<usize>);
 
+/// The positional `word` goes to: the next one, unless it is an optional one written with a type
+/// the word does not fit, followed by a tail (`nice adjustment?: int ...command`), which is then
+/// passed over.
+fn typed_positional<'p>(
+    spec: &Spec,
+    positionals: &'p [usize],
+    pos: usize,
+    word: Option<&str>,
+) -> Option<&'p usize> {
+    let rest = positionals
+        .last()
+        .filter(|&&s| spec.slots()[s].kind == SlotKind::Rest);
+    let mut at = pos;
+    while spec.is_inferred()
+        && let (Some(&slot), Some(word)) = (positionals.get(at), word)
+        && spec.slots()[slot].kind == SlotKind::Optional
+        && (positionals.get(at + 1)).is_some_and(|&next| reads_words(spec, next))
+        && !fits_type(spec, slot, word)
+    {
+        at += 1;
+    }
+    positionals.get(at).or(rest)
+}
+
+/// Whether `word` is of the type `slot` is written with, where the type says.
+fn fits_type(spec: &Spec, slot: usize, word: &str) -> bool {
+    match spec.domain(slot) {
+        Some(Domain::Words(items)) => items.iter().any(|i| i.value == word),
+        Some(Domain::Sequence {
+            id,
+            granularity: Granularity::Chars,
+        }) => (spec.sequences().parse(*id, Input::Chars(word), None)).is_ok_and(|p| p.complete),
+        _ => true,
+    }
+}
+
+/// An `extern`'s option spelled with holes glued on (`-I<dir>`, `-std=<std>`): the one whose
+/// leading literal is the longest prefix of `s`.
+fn spelled_glued(spec: &Spec, s: &str) -> Option<Spelled> {
+    let (slot, lead) = (spec.slots().iter().enumerate())
+        .filter_map(|(i, slot)| Some((i, spec.sequences().leading_literal(slot.glued?)?)))
+        .filter(|(_, lead)| s.starts_with(lead))
+        .max_by_key(|(_, lead)| lead.len())?;
+    let mut parts = vec![(Kind::Option { slot }, 0..lead.len())];
+    if s.len() > lead.len() {
+        parts.push((Kind::Attached { slot }, lead.len()..s.len()));
+    }
+    let waits = (spec.slots()[slot].arity == Arity::Value).then_some(slot);
+    Some((parts, waits))
+}
+
+/// An `extern`'s long option named by a unique prefix (`@prefix`).
+fn spelled_prefix(spec: &Spec, s: &str) -> Option<Spelled> {
+    let name = spelling_of(s);
+    let mut matching = (0..spec.slots().len()).filter(|&i| {
+        let slot = &spec.slots()[i];
+        slot.kind == SlotKind::Option && slot.name.starts_with("--") && slot.name.starts_with(name)
+    });
+    let slot = match (matching.next(), matching.next()) {
+        (Some(only), None) if name.len() > 2 => only,
+        _ => return None,
+    };
+    let arity = spec.slots()[slot].arity;
+    let mut parts = vec![(Kind::Option { slot }, 0..name.len())];
+    if name.len() < s.len() {
+        if arity == Arity::Switch {
+            return None;
+        }
+        parts.push((Kind::Attached { slot }, name.len() + 1..s.len()));
+        return Some((parts, None));
+    }
+    Some((parts, (arity == Arity::Value).then_some(slot)))
+}
+
 fn spelled(spec: &Spec, prof: &Profile, s: &str) -> Option<Spelled> {
     let takes = |slot: usize| spec.slots()[slot].arity;
     if prof.lexing.long_equals
@@ -465,6 +603,17 @@ fn spelled(spec: &Spec, prof: &Profile, s: &str) -> Option<Spelled> {
     if let Some(slot) = spec.option(s) {
         let waits = (takes(slot) == Arity::Value).then_some(slot);
         return Some((vec![(Kind::Option { slot }, 0..s.len())], waits));
+    }
+    if spec.is_inferred() {
+        if let Some(found) = spelled_glued(spec, s) {
+            return Some(found);
+        }
+        if spec.meta().prefix_match
+            && s.starts_with("--")
+            && let Some(found) = spelled_prefix(spec, s)
+        {
+            return Some(found);
+        }
     }
     if !prof.lexing.clusters || s.starts_with("--") {
         return None;
@@ -511,15 +660,187 @@ fn reads_words(spec: &Spec, slot: usize) -> bool {
     match spec.domain(slot) {
         Some(Domain::Command { .. } | Domain::Script { .. }) => true,
         Some(Domain::Grammar { grammar, .. }) => grammar.alphabet() == Alphabet::Argv,
+        Some(Domain::Sequence { granularity, .. }) => *granularity == Granularity::Words,
         _ => false,
     }
 }
 
 fn starts_argv_tail(spec: &Spec, slot: usize, word: &str) -> bool {
-    spec.slots()[slot].kind == SlotKind::Rest
-        && matches!(
-            spec.domain(slot),
-            Some(Domain::Grammar { grammar, .. })
-                if grammar.alphabet() == Alphabet::Argv && grammar.can_start(word)
-        )
+    if spec.slots()[slot].kind != SlotKind::Rest {
+        return false;
+    }
+    match spec.domain(slot) {
+        Some(Domain::Grammar { grammar, .. }) => {
+            grammar.alphabet() == Alphabet::Argv && grammar.can_start(word)
+        }
+        // `find . -name x`: a sequence of words may begin with a dashed word of its own.
+        Some(Domain::Sequence {
+            id,
+            granularity: Granularity::Words,
+        }) => (spec
+            .sequences()
+            .parse(*id, Input::Words(&[Some(word)]), None))
+        .is_ok_and(|p| p.viable),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        earley::{Hole, Lexeme, SeqAtom, SeqGrammar},
+        spec::{ExternMeta, Slot, Terminator},
+    };
+    use std::sync::Arc;
+
+    /// Each event as `atom:kind(slot name)[sub]`.
+    fn events(spec: &Spec, line: &[&str], hole: usize) -> Vec<String> {
+        let words: Vec<Option<&str>> = line.iter().map(|w| Some(*w)).collect();
+        let scan = Scan::of(spec, &words, &vec![false; words.len()], 1, hole);
+        let name = |slot: usize| spec.slots()[slot].name.clone();
+        (scan.events.iter())
+            .map(|e| {
+                let kind = match e.kind {
+                    Kind::Option { slot } => format!("opt({})", name(slot)),
+                    Kind::Attached { slot } => format!("att({})", name(slot)),
+                    Kind::Operand { slot } => format!("val({})", name(slot)),
+                    Kind::Positional { slot: Some(slot) } => format!("pos({})", name(slot)),
+                    Kind::Tail { slot } => format!("tail({})", name(slot)),
+                    other => format!("{other:?}"),
+                };
+                format!("{}:{kind}{:?}", e.atom, e.sub)
+            })
+            .collect()
+    }
+
+    fn compiler() -> Spec {
+        let mut g = SeqGrammar::default();
+        let dir = g.add_hole(Hole::new(Some("dir"), Lexeme::Free));
+        let std = g.add_hole(Hole::new(
+            Some("std"),
+            Lexeme::OneOf(vec!["c11".into(), "c17".into()]),
+        ));
+        let include = g.anonymous(SeqAtom::Group(vec![SeqAtom::lit("-I"), SeqAtom::Hole(dir)]));
+        let standard = g.anonymous(SeqAtom::Group(vec![
+            SeqAtom::lit("-std="),
+            SeqAtom::Hole(std),
+        ]));
+        let glued = |name: &str, rule| Slot {
+            glued: Some(rule),
+            ..Slot::option(name, None, false)
+        };
+        let slots = vec![
+            Slot {
+                once: false,
+                ..glued("-I", include)
+            },
+            glued("-std", standard),
+            Slot::option("--verbose", Some("-v".into()), false),
+            Slot {
+                values: Values::UntilOption,
+                ..Slot::option("--files", None, true)
+            },
+            Slot {
+                values: Values::Words(2),
+                ..Slot::option("--arg", None, true)
+            },
+            Slot::valued("source", SlotKind::Required),
+            Slot {
+                post_terminator: true,
+                ..Slot::valued("args", SlotKind::Rest)
+            },
+        ];
+        let meta = ExternMeta {
+            prefix_match: true,
+            ..ExternMeta::default()
+        };
+        Spec::of_extern(vec!["cc".into()], slots, meta, Arc::new(g))
+    }
+
+    #[test]
+    fn extern_spellings_are_inferred_from_slots() {
+        let spec = compiler();
+        let line = [
+            "cc", "-Iinc", "-std=c11", "--verb", "--files", "a", "b", "-v", "--arg", "k", "v",
+            "x.c", "--", "-z",
+        ];
+        assert_eq!(
+            events(&spec, &line, 13),
+            [
+                "1:opt(-I)0..2",
+                "1:att(-I)2..5",
+                "2:opt(-std)0..5",
+                "2:att(-std)5..8",
+                "3:opt(--verbose)0..6",
+                "4:opt(--files)0..7",
+                "5:val(--files)0..1",
+                "6:val(--files)0..1",
+                "7:opt(--verbose)0..2",
+                "8:opt(--arg)0..5",
+                "9:val(--arg)0..1",
+                "10:val(--arg)0..1",
+                "11:pos(source)0..3",
+                "12:Terminator0..2",
+                "13:pos(args)0..2",
+            ]
+        );
+    }
+
+    fn wrapper(lazy: bool) -> Spec {
+        let mut g = SeqGrammar::default();
+        let int = g.add_hole(Hole::new(None, Lexeme::Int));
+        let int = g.anonymous(SeqAtom::Hole(int));
+        let mut slots = vec![
+            Slot::option("-u", None, true),
+            Slot::valued("adjustment", SlotKind::Optional),
+            Slot::valued("command", SlotKind::Rest),
+        ];
+        slots[1].once = true;
+        let mut spec = Spec::of_extern(
+            vec!["nice".into()],
+            slots,
+            ExternMeta::default(),
+            Arc::new(g),
+        );
+        spec.bind(
+            1,
+            Domain::Sequence {
+                id: int,
+                granularity: Granularity::Chars,
+            },
+        );
+        let until: Vec<Terminator> = Vec::new();
+        spec.bind(2, Domain::Command { until, lazy });
+        spec
+    }
+
+    /// A typed optional positional before a tail binds only a word of its type.
+    #[test]
+    fn typed_optionals_before_a_tail_bind_only_their_type() {
+        let spec = wrapper(false);
+        assert_eq!(
+            events(&spec, &["nice", "git", "log"], 2),
+            ["1:tail(command)0..3", "2:tail(command)0..3",]
+        );
+        assert_eq!(
+            events(&spec, &["nice", "10", "git"], 2),
+            ["1:pos(adjustment)0..2", "2:tail(command)0..3",]
+        );
+    }
+
+    #[test]
+    fn lazy_commands_let_known_options_bind() {
+        let line = ["nice", "ls", "-u", "bob", "-l"];
+        assert_eq!(
+            events(&wrapper(true), &line, 4),
+            [
+                "1:tail(command)0..2",
+                "2:opt(-u)0..2",
+                "3:val(-u)0..3",
+                "4:tail(command)0..2",
+            ]
+        );
+        assert_eq!(events(&wrapper(false), &line, 4)[1], "2:tail(command)0..2");
+    }
 }

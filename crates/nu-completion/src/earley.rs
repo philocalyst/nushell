@@ -252,6 +252,19 @@ impl SeqGrammar {
         &self.rules[id.index()]
     }
 
+    /// The literal rule `id` begins with, if it begins with one (`"-I"` of `["-I" dir]`).
+    pub fn leading_literal(&self, id: SeqId) -> Option<&str> {
+        let mut atom = self.rule(id).body.as_ref()?;
+        loop {
+            match atom {
+                SeqAtom::Literal(text) => return Some(text),
+                SeqAtom::Group(items) => atom = items.first()?,
+                SeqAtom::TypeRef(inner) => atom = self.rule(*inner).body.as_ref()?,
+                _ => return None,
+            }
+        }
+    }
+
     pub fn add_hole(&mut self, hole: Hole) -> HoleId {
         self.holes.push(hole);
         HoleId(self.holes.len() as u32 - 1)

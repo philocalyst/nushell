@@ -15,9 +15,11 @@
 //! ```
 
 use crate::{
+    earley::{Granularity, SeqGrammar, SeqId},
     grammar::Grammar,
     pack::Generated,
     scan::{self, PORTABLE, Profile},
+    table::Table,
 };
 use std::{collections::BTreeSet, fmt, ops::Range, sync::Arc};
 
@@ -86,6 +88,18 @@ pub enum Arity {
     OptionalAttached,
 }
 
+/// How many words an option's value takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Values {
+    /// One word (or the rest of the option's word).
+    #[default]
+    One,
+    /// A fixed number of words (`--arg: [name: T, value: U]`).
+    Words(usize),
+    /// Every word up to the next option (`--files: ...path`).
+    UntilOption,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Slot {
     pub name: String,
@@ -93,9 +107,20 @@ pub struct Slot {
     pub kind: SlotKind,
     pub arity: Arity,
     pub description: Option<String>,
+    /// Offered and bound once: an option given already is not offered again, a word given to a
+    /// positional is not offered again. Options of an `extern` are once unless written `-I*`.
     pub once: bool,
     /// True if this slot rebases subsequent `path`/`dir` completions (e.g. `-C: dir cwd`).
     pub cwd: bool,
+    /// How many words the option's value takes.
+    pub values: Values,
+    /// An option spelled with holes glued to it (`-I<dir>`, `-std=<std>`, `"-c:<stream>"`): the
+    /// rule of [`Spec::sequences`] its whole word reads.
+    pub glued: Option<SeqId>,
+    /// A positional that comes after a literal `--` in the signature.
+    pub post_terminator: bool,
+    /// The option this one negates (`--no-track` of `--[no-]track`).
+    pub negated_of: Option<usize>,
 }
 
 impl Slot {
@@ -112,6 +137,10 @@ impl Slot {
             description: None,
             once: false,
             cwd: false,
+            values: Values::One,
+            glued: None,
+            post_terminator: false,
+            negated_of: None,
         }
     }
 
@@ -124,6 +153,10 @@ impl Slot {
             description: None,
             once: false,
             cwd: false,
+            values: Values::One,
+            glued: None,
+            post_terminator: false,
+            negated_of: None,
         }
     }
 
@@ -183,6 +216,59 @@ impl Terminator {
     }
 }
 
+/// Where a table comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableSource {
+    /// A `const` table, known when the spec is read.
+    Const(Arc<Table>),
+    /// A provider: a `def` whose pipeline ends in a table, run by the host.
+    Provider(String),
+}
+
+/// A column of the source filtered by the values of the hole or slot keyed like it, wherever it
+/// is on the line (`ext` of `ff-codecs` by the extension of the output file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Join {
+    pub column: String,
+    /// The name of the hole or slot of the same declaration whose values the column must hold.
+    pub key: String,
+}
+
+/// Offers from a column of a table (`@source.column(k: v)`), narrowed by fixed cells and by the
+/// values of other holes of the same declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableDomain {
+    pub source: TableSource,
+    /// The column offered; `None` means the only column, or the one named like the hole.
+    pub column: Option<String>,
+    /// Columns fixed to a value (`(kind: branch)`).
+    pub fixed: Vec<(String, String)>,
+    pub joins: Vec<Join>,
+    /// Provider parameters bound by name to slots of the call (`--profile`).
+    pub inputs: Vec<(String, usize)>,
+}
+
+/// What a ledger hole does with the label it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LedgerOp {
+    /// Offers labels declared and not yet consumed (`(labels NAME)`).
+    Available,
+    /// Declares a label (`(labels NAME --declare)`).
+    Declare,
+    /// Consumes a declared label (`(labels NAME --consume)`).
+    Consume,
+}
+
+impl fmt::Display for LedgerOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Available => "available",
+            Self::Declare => "declare",
+            Self::Consume => "consume",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mount {
     From(String),
@@ -223,11 +309,30 @@ pub enum Domain {
     /// Remaining words (or words up to `until` terminators) form a nested command line.
     Command {
         until: Vec<Terminator>,
+        /// Known options of the call still bind among the command's words (`--lazy`).
+        lazy: bool,
     },
     /// Remaining words form a POSIX shell simple command in the world named by `world`.
     Script {
         world: Option<usize>,
         with: Vec<usize>,
+    },
+    /// A rule of [`Spec::sequences`], read as characters (a word slot) or words (a rest slot).
+    Sequence {
+        id: SeqId,
+        granularity: Granularity,
+    },
+    /// A column of a table.
+    Table(TableDomain),
+    /// The word, split at `split`, is a command line of `command` (`-Wl,<args>: list<ld>`).
+    ArgvOf {
+        command: String,
+        split: String,
+    },
+    /// A label of a ledger shared by the holes of a call (`(labels pads)`).
+    Ledger {
+        name: String,
+        op: LedgerOp,
     },
 }
 
@@ -288,8 +393,8 @@ impl fmt::Display for Domain {
                 }
                 f.write_str(" }")
             }
-            Self::Command { until } if until.is_empty() => f.write_str("command"),
-            Self::Command { until } => {
+            Self::Command { until, .. } if until.is_empty() => f.write_str("command"),
+            Self::Command { until, .. } => {
                 f.write_str("command until [")?;
                 for (i, t) in until.iter().enumerate() {
                     if i > 0 {
@@ -303,12 +408,34 @@ impl fmt::Display for Domain {
                 f.write_str("]")
             }
             Self::Script { .. } => f.write_str("script"),
+            Self::Sequence { id, granularity } => {
+                write!(f, "sequence {} of {granularity}", id.index())
+            }
+            Self::Table(table) => {
+                match &table.source {
+                    TableSource::Const(_) => f.write_str("const table")?,
+                    TableSource::Provider(name) => f.write_str(name)?,
+                }
+                if let Some(column) = &table.column {
+                    write!(f, ".{column}")?;
+                }
+                if !table.fixed.is_empty() {
+                    let fixed: Vec<String> = (table.fixed.iter())
+                        .map(|(k, v)| format!("{k}: {v}"))
+                        .collect();
+                    write!(f, "({})", fixed.join(", "))?;
+                }
+                Ok(())
+            }
+            Self::ArgvOf { command, split } => write!(f, "argv-of {command} --split {split:?}"),
+            Self::Ledger { name, op } => write!(f, "labels {name} ({op})"),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RuleKind {
+    AtLeastOne,
     AtMostOne,
     ExactlyOne,
     Excludes,
@@ -320,6 +447,7 @@ pub enum RuleKind {
 impl RuleKind {
     pub fn name(self) -> &'static str {
         match self {
+            Self::AtLeastOne => "at-least-one",
             Self::AtMostOne => "at-most-one",
             Self::ExactlyOne => "exactly-one",
             Self::Excludes => "excludes",
@@ -331,6 +459,7 @@ impl RuleKind {
 
     fn from_name(s: &str) -> Option<Self> {
         match s {
+            "at-least-one" => Some(Self::AtLeastOne),
             "at-most-one" => Some(Self::AtMostOne),
             "exactly-one" => Some(Self::ExactlyOne),
             "excludes" => Some(Self::Excludes),
@@ -352,6 +481,54 @@ impl fmt::Display for RuleKind {
 pub struct Rule {
     pub kind: RuleKind,
     pub group: Vec<usize>,
+    /// Where the rule was written (`(--create | --extract | --list)`), for explanations.
+    pub label: Option<String>,
+}
+
+impl Rule {
+    pub fn new(kind: RuleKind, group: Vec<usize>) -> Self {
+        Self {
+            kind,
+            group,
+            label: None,
+        }
+    }
+
+    /// This rule, explained as written.
+    pub fn labelled(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+}
+
+/// A part of a route after its command words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteKey {
+    /// A flag declared on the parent, with the value that opens this section if any
+    /// (`"iptables -m state"`).
+    Flag { name: String, value: Option<String> },
+    /// A word a positional slot of this reading holds (`"git checkout <branch: …>"`).
+    Hole(usize),
+}
+
+/// What an `extern` declares besides its slots: its route after the command words and the
+/// attributes written on it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternMeta {
+    /// Flags and holes that key this reading after its command words.
+    pub keys: Vec<RouteKey>,
+    /// Other spellings of the last route word (`@alias [neww]`).
+    pub aliases: Vec<String>,
+    /// Unique prefixes of options and routes bind (`@prefix`).
+    pub prefix_match: bool,
+    /// `--` is an ordinary word (`@no-terminator`).
+    pub no_terminator: bool,
+    /// A provider expanding an unknown subcommand word into words (`@expand git-aliases`).
+    pub expand: Option<String>,
+    /// The first word may bundle one-letter options whose values follow (`@bundle`, tar).
+    pub bundle: bool,
+    /// Flags whose sections replace each other rather than accumulate (`@last-wins [-m]`).
+    pub last_wins: Vec<String>,
 }
 
 pub type Grammars<'a> = &'a dyn Fn(&str) -> Option<Arc<Grammar>>;
@@ -363,6 +540,10 @@ pub struct Spec {
     domains: Vec<Option<Domain>>,
     rules: Vec<Rule>,
     profile: &'static Profile,
+    /// Option spellings are inferred from the slots (an `extern`), not set by a profile.
+    inferred: bool,
+    meta: ExternMeta,
+    sequences: Arc<SeqGrammar>,
 }
 
 impl Spec {
@@ -373,7 +554,79 @@ impl Spec {
             slots,
             rules: Vec::new(),
             profile: &PORTABLE,
+            inferred: false,
+            meta: ExternMeta::default(),
+            sequences: Arc::default(),
         }
+    }
+
+    /// One reading of an `extern`: options are spelled the way its slots are, and its sequence
+    /// domains are rules of `sequences`.
+    pub fn of_extern(
+        route: Vec<String>,
+        slots: Vec<Slot>,
+        meta: ExternMeta,
+        sequences: Arc<SeqGrammar>,
+    ) -> Self {
+        Self {
+            inferred: true,
+            meta,
+            sequences,
+            ..Self::of_signature(route, slots)
+        }
+    }
+
+    /// Whether option spellings are inferred from the slots rather than set by a profile.
+    pub fn is_inferred(&self) -> bool {
+        self.inferred
+    }
+
+    pub fn meta(&self) -> &ExternMeta {
+        &self.meta
+    }
+
+    /// The rules that sequence domains of this spec refer to.
+    pub fn sequences(&self) -> &SeqGrammar {
+        &self.sequences
+    }
+
+    /// Add a presence rule over option slots.
+    pub fn add_rule(&mut self, rule: Rule) {
+        self.rules.push(rule);
+    }
+
+    /// This reading with the slots, domains and rules of the sections it has opened: a section's
+    /// slot replaces the parent's of the same spelling, the more specific route winning.
+    pub fn with_sections<'s>(&self, sections: impl IntoIterator<Item = &'s Spec>) -> Self {
+        let mut out = self.clone();
+        for section in sections {
+            let mut moved = Vec::with_capacity(section.slots.len());
+            for (i, slot) in section.slots.iter().enumerate() {
+                let same = (slot.kind == SlotKind::Option)
+                    .then(|| out.option(&slot.name))
+                    .flatten();
+                let at = match same {
+                    Some(at) => {
+                        out.slots[at] = slot.clone();
+                        at
+                    }
+                    None => {
+                        out.slots.push(slot.clone());
+                        out.domains.push(None);
+                        out.slots.len() - 1
+                    }
+                };
+                out.domains[at] = section.domains[i].clone();
+                moved.push(at);
+            }
+            for rule in &section.rules {
+                out.rules.push(Rule {
+                    group: rule.group.iter().map(|&s| moved[s]).collect(),
+                    ..rule.clone()
+                });
+            }
+        }
+        out
     }
 
     pub fn parse(source: &str, grammars: Grammars<'_>) -> Result<Self, Diagnostic> {
@@ -924,9 +1177,10 @@ impl<'a> Parser<'a> {
                     Diagnostic::new(Code::Syntax, at.clone(), format!("unknown rule `{kw}`"))
                 })?;
                 let names: Vec<String> = match kind {
-                    RuleKind::AtMostOne | RuleKind::ExactlyOne | RuleKind::Overrides => {
-                        self.list(|p| p.text("option name"))?
-                    }
+                    RuleKind::AtLeastOne
+                    | RuleKind::AtMostOne
+                    | RuleKind::ExactlyOne
+                    | RuleKind::Overrides => self.list(|p| p.text("option name"))?,
                     RuleKind::Excludes | RuleKind::Requires => {
                         vec![self.text("first option")?, self.text("second option")?]
                     }
@@ -949,7 +1203,7 @@ impl<'a> Parser<'a> {
                     })?;
                     group.push(id);
                 }
-                spec.rules.push(Rule { kind, group });
+                spec.rules.push(Rule::new(kind, group));
             }
         }
         if self.peek().is_some() {
@@ -998,7 +1252,7 @@ impl<'a> Parser<'a> {
                 } else {
                     Vec::new()
                 };
-                Ok(WrittenDom::Ready(Domain::Command { until }))
+                Ok(WrittenDom::Ready(Domain::Command { until, lazy: false }))
             }
             "script" => {
                 let world = if self.keyword("at") {

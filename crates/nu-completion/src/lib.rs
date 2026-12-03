@@ -14,6 +14,7 @@ pub mod rules;
 pub mod scan;
 pub mod script;
 pub mod spec;
+pub mod table;
 
 pub use earley::{
     Binding, Candidate, Cursor, Expect, FlagId, Granularity, Hole, HoleId, Lexeme, Overflow, Parse,
@@ -28,6 +29,8 @@ pub use router::{
 pub use rules::{Claim, Standing};
 pub use scan::{Event, Kind, Profile, Scan};
 pub use spec::{
-    Arity, Code, Diagnostic, Domain, Grammars, Lookup, Mount, Provider, Rule, RuleKind, Slot,
-    SlotKind, Spec, Terminator, WordItem,
+    Arity, Code, Diagnostic, Domain, ExternMeta, Grammars, Join, LedgerOp, Lookup, Mount, Provider,
+    RouteKey, Rule, RuleKind, Slot, SlotKind, Spec, TableDomain, TableSource, Terminator, Values,
+    WordItem,
 };
+pub use table::{Table, TableError};

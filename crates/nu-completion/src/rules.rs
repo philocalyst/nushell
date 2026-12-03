@@ -1,4 +1,5 @@
-//! Option presence constraints (`where { at-most-one [...] ... }`), evaluated cleanly.
+//! Option presence constraints, evaluated cleanly: the cardinality of an `extern`'s groups
+//! (`(--a | --b)`, `( … )?`, `( … )+`) and `where { at-most-one [...] ... }`.
 
 use crate::spec::{RuleKind, Spec};
 use std::collections::BTreeSet;
@@ -32,7 +33,7 @@ impl Spec {
                 {
                     out.broken.insert((rule.kind, there));
                 }
-                RuleKind::ExactlyOne if hits.is_empty() => {
+                RuleKind::ExactlyOne | RuleKind::AtLeastOne if hits.is_empty() => {
                     out.missing.insert((rule.kind, group));
                 }
                 RuleKind::Requires if hits.as_slice() == &rule.group[..1] => {
