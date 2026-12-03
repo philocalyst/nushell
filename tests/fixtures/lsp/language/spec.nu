@@ -1,0 +1,7 @@
+def git-refs []: nothing -> table<name: string, kind: string> { [] }
+const modes = [[name kind]; [fast quick] [slow careful]]
+type ssh-target = [(user: string "@")? host: string]
+extern iptables [--match(-m)*: string, --protocol(-p): string]
+extern "iptables -m state" [--state: string]
+extern "git switch" [branch?: string@git-refs.name(kind: branch), --kind: string, --mode: string@$modes.name]
+extern ssh [destination: ssh-target, --[no-]track(-t)]

@@ -105,7 +105,7 @@ pub(super) fn is_route_of(meta: &ExternMeta, span: Span) -> bool {
 
 /// What the `type` whose right-hand side is written at `span` reads, if it is written in the
 /// completion language.
-pub(super) fn written_type(working_set: &StateWorkingSet, span: Span) -> Option<Arc<Sequence>> {
+pub fn written_type(working_set: &StateWorkingSet, span: Span) -> Option<Arc<Sequence>> {
     (0..working_set.num_type_aliases())
         .rev()
         .filter_map(|id| {

@@ -1,0 +1,453 @@
+//! The completion language in the language server: what an `extern` or a `type` written in it
+//! holds at a position, what hovering it says, and where its definition is.
+
+use nu_parser::{table_columns, written_type};
+use nu_protocol::{
+    Completion, DeclId, Element, ElementKind, ExternMeta, FlagSpec, FlagValue, Hole, Repeat,
+    RoutePart, Sequence, Span, SpellingPart, TableRef, TableSource, TypeAliasId, TypeExpr,
+    TypeKind,
+    ast::{Block, Expr, Expression, path_at},
+    engine::StateWorkingSet,
+};
+use std::fmt::Write;
+
+/// What the cursor is on in a part of the completion language.
+pub(crate) enum Part {
+    /// A `type` named where a type is written.
+    Type(TypeAliasId),
+    /// A source after `@`, in a declaration whose holes and flags are keyed `keys`.
+    Source {
+        source: Box<TableSource>,
+        keys: Vec<String>,
+    },
+    /// A flag of the extern `parent` that a section's name opens it with.
+    RouteFlag { parent: DeclId, spelling: String },
+    /// The name of an extern: a route, which says what reading or section it is.
+    Route { meta: Box<ExternMeta>, name: String },
+    /// A flag declared in a body.
+    Flag {
+        flag: Box<FlagSpec>,
+        description: String,
+    },
+}
+
+/// The part of the completion language at `at` in `block`, with its span.
+pub(crate) fn part_at(
+    working_set: &StateWorkingSet,
+    block: &Block,
+    at: usize,
+) -> Option<(Part, Span)> {
+    let path = path_at(block, working_set, at);
+    let (index, call) =
+        path.iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, (_, e))| match &e.expr {
+                Expr::Call(call) => Some((index, call)),
+                _ => None,
+            })?;
+    let name = working_set.get_decl(call.decl_id).name();
+    match name.strip_prefix("export ").unwrap_or(name) {
+        "extern" => {
+            let meta = call.positional_iter().find_map(|e| match &e.expr {
+                Expr::Signature(signature) => signature.extern_meta.as_deref(),
+                _ => None,
+            })?;
+            let leaf: &Expression = path.last()?.1;
+            match &leaf.expr {
+                Expr::Signature(_) => {
+                    let keys = keys(&meta.body);
+                    meta.body.iter().find_map(|e| element_at(e, at, &keys))
+                }
+                Expr::String(name) => route_at(working_set, meta, name, leaf.span, at),
+                _ => None,
+            }
+        }
+        "type" => {
+            let rhs = path[index + 1..].iter().find_map(|(_, e)| match &e.expr {
+                Expr::Keyword(keyword) if keyword.keyword.as_ref() == b"=" => Some(&keyword.expr),
+                _ => None,
+            })?;
+            let written = written_type(working_set, rhs.span)?;
+            let elements: Vec<Element> = written
+                .branches
+                .iter()
+                .flat_map(|b| b.elements.clone())
+                .collect();
+            let keys = keys(&elements);
+            sequence_at(&written, at, &keys)
+        }
+        _ => None,
+    }
+}
+
+/// The keys the holes and flags of a declaration bind by: what a source's rows are narrowed
+/// by when it has columns of those names.
+fn keys(elements: &[Element]) -> Vec<String> {
+    let mut keys = Vec::new();
+    for element in elements {
+        element.visit(&mut |element| match &element.kind {
+            ElementKind::Hole(hole) => keys.extend(hole.join_key().map(str::to_owned)),
+            ElementKind::Flag(flag) => keys.push(flag.name()),
+            _ => {}
+        });
+    }
+    keys
+}
+
+fn sequence_at(sequence: &Sequence, at: usize, keys: &[String]) -> Option<(Part, Span)> {
+    (sequence.branches.iter())
+        .flat_map(|branch| &branch.elements)
+        .find_map(|element| element_at(element, at, keys))
+}
+
+fn element_at(element: &Element, at: usize, keys: &[String]) -> Option<(Part, Span)> {
+    if !element.span.contains(at) {
+        return None;
+    }
+    match &element.kind {
+        ElementKind::Hole(hole) => hole_at(hole, at, keys),
+        ElementKind::Group(group) => sequence_at(&group.body, at, keys),
+        ElementKind::Flag(flag) => {
+            let holes = flag.spelling.iter().filter_map(|part| match part {
+                SpellingPart::Hole(hole) => Some(hole),
+                SpellingPart::Text(_) => None,
+            });
+            let value = match &flag.value {
+                FlagValue::Value(ty) | FlagValue::Variadic(ty) => type_at(ty, at, keys),
+                FlagValue::Words(holes) => holes.iter().find_map(|hole| hole_at(hole, at, keys)),
+                FlagValue::Switch | FlagValue::Glued { .. } => None,
+            };
+            holes
+                .into_iter()
+                .find_map(|hole| hole_at(hole, at, keys))
+                .or(value)
+                .or_else(|| {
+                    flag.span.contains(at).then(|| {
+                        let part = Part::Flag {
+                            flag: flag.clone(),
+                            description: element.description.clone(),
+                        };
+                        (part, flag.span)
+                    })
+                })
+        }
+        ElementKind::Literal(_) | ElementKind::BackRef(_) | ElementKind::Terminator => None,
+    }
+}
+
+fn hole_at(hole: &Hole, at: usize, keys: &[String]) -> Option<(Part, Span)> {
+    type_at(&hole.ty, at, keys)
+}
+
+fn type_at(ty: &TypeExpr, at: usize, keys: &[String]) -> Option<(Part, Span)> {
+    if let (Some(completion), Some(span)) = (&ty.completion, ty.completion_span)
+        && span.contains(at)
+    {
+        let source = match completion {
+            Completion::Table(source) => source.clone(),
+            // A bare `@provider`: its rows, no column named.
+            Completion::Command(decl_id) => Box::new(TableSource {
+                table: TableRef::Provider(*decl_id),
+                table_span: Span::new(span.start + 1, span.end),
+                column: None,
+                fixed: Vec::new(),
+            }),
+            _ => return None,
+        };
+        let span = source.table_span;
+        let keys = keys.to_vec();
+        return Some((Part::Source { source, keys }, span));
+    }
+    match &ty.kind {
+        TypeKind::Alias(id) if ty.span.contains(at) => Some((Part::Type(*id), ty.span)),
+        TypeKind::List(inner) => type_at(inner, at, keys),
+        TypeKind::Record(fields) => fields.iter().find_map(|field| type_at(&field.ty, at, keys)),
+        TypeKind::Sequence(sequence) => sequence_at(sequence, at, keys),
+        _ => None,
+    }
+}
+
+/// In an extern's name: a flag of the parent, a type named, or the route itself.
+fn route_at(
+    working_set: &StateWorkingSet,
+    meta: &ExternMeta,
+    name: &str,
+    span: Span,
+    at: usize,
+) -> Option<(Part, Span)> {
+    let words: Vec<&str> = (meta.route.iter())
+        .filter_map(|part| match part {
+            RoutePart::Word(word) => Some(word.item.as_str()),
+            _ => None,
+        })
+        .collect();
+    for part in &meta.route {
+        match part {
+            RoutePart::Flag { flag, .. } if flag.span.contains(at) => {
+                let parent = working_set.find_decl(words.join(" ").as_bytes())?;
+                let spelling = flag.item.clone();
+                return Some((Part::RouteFlag { parent, spelling }, flag.span));
+            }
+            RoutePart::Type(id) if id.span.contains(at) => {
+                return Some((Part::Type(id.item), id.span));
+            }
+            RoutePart::Hole(hole) => {
+                if let Some(found) = hole_at(hole, at, &[]) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let route = Part::Route {
+        meta: Box::new(meta.clone()),
+        name: name.to_owned(),
+    };
+    Some((route, span))
+}
+
+/// What hovering `part` says, as Markdown.
+pub(crate) fn hover(working_set: &StateWorkingSet, part: &Part) -> String {
+    match part {
+        Part::Type(id) => hover_type(working_set, *id),
+        Part::Source { source, keys } => hover_source(working_set, source, keys),
+        Part::RouteFlag { parent, spelling } => {
+            let parent = working_set.get_decl(*parent);
+            let flag = (parent.signature().extern_meta.as_deref())
+                .and_then(|meta| meta.flag(spelling))
+                .map(|flag| flag.text())
+                .unwrap_or_else(|| spelling.clone());
+            format!(
+                "Section of `{}`, opened by its flag `{flag}`.",
+                parent.name()
+            )
+        }
+        Part::Route { meta, name } => hover_route(meta, name),
+        Part::Flag { flag, description } => hover_flag(flag, description),
+    }
+}
+
+fn hover_type(working_set: &StateWorkingSet, id: TypeAliasId) -> String {
+    let alias = working_set.get_type_alias(id);
+    let written = alias.written.as_ref().map(|written| {
+        String::from_utf8_lossy(working_set.get_span_contents(written.span)).into_owned()
+    });
+    let mut out = format!(
+        "```nu\ntype {} = {}\n```\n",
+        alias.name,
+        written.unwrap_or_else(|| alias.shape.to_string())
+    );
+    let Some(sequence) = &alias.sequence else {
+        return out;
+    };
+    // The types it reads, each expanded once.
+    let mut named = Vec::new();
+    sequence.visit(&mut |element| {
+        if let ElementKind::Hole(hole) = &element.kind {
+            aliases_in(&hole.ty, &mut named);
+        }
+    });
+    named.retain(|other| *other != id);
+    named.dedup();
+    for other in named {
+        let other = working_set.get_type_alias(other);
+        if let Some(written) = &other.written {
+            let text = String::from_utf8_lossy(working_set.get_span_contents(written.span));
+            let _ = writeln!(out, "where `{}` = `{text}`\n", other.name);
+        }
+    }
+    let order = if unordered(sequence) {
+        "any order: a repeated group of alternatives"
+    } else {
+        "in the order written"
+    };
+    let _ = write!(
+        out,
+        "---\nReads the characters of one word where a word is taken (a flag's value, a \
+         positional, a hole), and whole words as a rest (`...name: {}`). Its parts come {order}.",
+        alias.name
+    );
+    out
+}
+
+/// The aliases a type names, directly.
+fn aliases_in(ty: &TypeExpr, out: &mut Vec<TypeAliasId>) {
+    match &ty.kind {
+        TypeKind::Alias(id) => out.push(*id),
+        TypeKind::List(inner) => aliases_in(inner, out),
+        TypeKind::Record(fields) => fields.iter().for_each(|f| aliases_in(&f.ty, out)),
+        TypeKind::Sequence(sequence) => sequence.visit(&mut |element| {
+            if let ElementKind::Hole(hole) = &element.kind {
+                aliases_in(&hole.ty, out);
+            }
+        }),
+        _ => {}
+    }
+}
+
+/// Whether a sequence takes its parts in any order: `( a | b | … )*` alone.
+fn unordered(sequence: &Sequence) -> bool {
+    match sequence.branches.as_slice() {
+        [branch] => match branch.elements.as_slice() {
+            [element] => matches!(
+                &element.kind,
+                ElementKind::Group(group)
+                    if matches!(group.repeat, Repeat::ZeroOrMore | Repeat::OneOrMore)
+                        && group.body.branches.len() > 1
+            ),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn hover_source(working_set: &StateWorkingSet, source: &TableSource, keys: &[String]) -> String {
+    let name = String::from_utf8_lossy(working_set.get_span_contents(source.table_span));
+    let kind = match &source.table {
+        TableRef::Provider(_) => "provider",
+        TableRef::Const(_) => "const table",
+        TableRef::Builtin(_) => "builtin table",
+    };
+    let mut out = format!("Source `{name}` ({kind})");
+    let columns = table_columns(working_set, &source.table).unwrap_or_default();
+    if !columns.is_empty() {
+        out.push_str("\n\n```nu\n");
+        let schema: Vec<String> = (columns.iter())
+            .map(|(column, ty)| format!("{column}: {ty}"))
+            .collect();
+        let _ = writeln!(out, "table<{}>", schema.join(", "));
+        out.push_str("```");
+    }
+    match &source.column {
+        Some(column) => {
+            let _ = write!(out, "\n\nOffers `{}`", column.item);
+        }
+        None => out.push_str("\n\nOffers its only column, or the one named like the hole"),
+    }
+    for fixed in &source.fixed {
+        let _ = write!(
+            out,
+            ", where `{}` = `{}`",
+            fixed.column.item, fixed.value.item
+        );
+    }
+    out.push('.');
+    let offered = source.column.as_ref().map(|c| c.item.as_str());
+    let joins: Vec<&str> = (columns.iter())
+        .map(|(column, _)| column.as_str())
+        .filter(|column| Some(*column) != offered && keys.iter().any(|key| key == column))
+        .collect();
+    if !joins.is_empty() {
+        let joins: Vec<String> = joins.iter().map(|join| format!("`{join}`")).collect();
+        let _ = write!(
+            out,
+            "\n\nRows narrow to the values the line gives {}.",
+            joins.join(", ")
+        );
+    }
+    out
+}
+
+fn hover_route(meta: &ExternMeta, name: &str) -> String {
+    let words: Vec<&str> = (meta.route.iter())
+        .filter_map(|part| match part {
+            RoutePart::Word(word) => Some(word.item.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut out = format!("```nu\nextern \"{name}\"\n```\n---\n");
+    let flags: Vec<String> = (meta.route.iter())
+        .filter_map(|part| match part {
+            RoutePart::Flag { flag, value } => Some(match value {
+                Some(value) => format!("`{} {}`", flag.item, value.item),
+                None => format!("`{}`", flag.item),
+            }),
+            _ => None,
+        })
+        .collect();
+    let readings = meta.readings.len() + 1;
+    if !flags.is_empty() {
+        let _ = write!(
+            out,
+            "Section of `{}`, opened by {}: its flags join the parent's once the line gives it.",
+            words.join(" "),
+            flags.join(" and ")
+        );
+    } else if let Some(RoutePart::Type(_)) = meta.route.first() {
+        out.push_str("Section of a type, opened inside each of its instances.");
+    } else if words.len() > 1 {
+        let _ = write!(
+            out,
+            "Subcommand `{}` of `{}`.",
+            words[words.len() - 1],
+            words[..words.len() - 1].join(" ")
+        );
+    } else {
+        let _ = write!(out, "Command `{}`.", words.join(" "));
+    }
+    if readings > 1 {
+        let _ = write!(
+            out,
+            " Reading {readings} of {readings}: all readings stay live until the line rules one out."
+        );
+    }
+    out.push_str(" Flags come in any order, positionals in sequence.");
+    out
+}
+
+fn hover_flag(flag: &FlagSpec, description: &str) -> String {
+    let mut out = format!("```nu\n{}\n```\n", flag.spellings().join(", "));
+    if !description.is_empty() {
+        let _ = writeln!(out, "{description}\n");
+    }
+    let mut notes = Vec::new();
+    if flag.negatable.is_some() {
+        notes.push("negatable: the last of the pair wins");
+    }
+    if flag.optional_attached.is_some() {
+        notes.push("its value is optional and only `=`-attached");
+    }
+    if flag.repeatable.is_some() {
+        notes.push("may be given more than once");
+    }
+    if flag.is_glued() {
+        notes.push("its value is glued to its spelling");
+    }
+    if matches!(flag.value, FlagValue::Variadic(_)) {
+        notes.push("takes words up to the next flag");
+    }
+    if !notes.is_empty() {
+        let _ = write!(out, "---\n{}.", notes.join("; "));
+    }
+    out
+}
+
+/// Where `part` is defined.
+pub(crate) fn definition(working_set: &StateWorkingSet, part: &Part) -> Option<Span> {
+    match part {
+        Part::Type(id) => Some(working_set.get_type_alias(*id).span),
+        Part::Source { source, .. } => match &source.table {
+            TableRef::Provider(decl_id) => {
+                let block_id = working_set.get_decl(*decl_id).block_id()?;
+                working_set.get_block(block_id).span
+            }
+            TableRef::Const(_) => {
+                let name = working_set.get_span_contents(source.table_span);
+                let var_id = working_set.find_variable(name)?;
+                Some(working_set.get_variable(var_id).declaration_span)
+            }
+            TableRef::Builtin(_) => None,
+        },
+        Part::RouteFlag { parent, spelling } => {
+            let signature = working_set.get_decl(*parent).signature();
+            let meta = signature.extern_meta.as_deref()?;
+            (meta.readings.iter())
+                .filter_map(|reading| reading.extern_meta.as_deref())
+                .chain([meta])
+                .find_map(|meta| meta.flag(spelling))
+                .map(|flag| flag.span)
+        }
+        Part::Route { .. } | Part::Flag { .. } => None,
+    }
+}

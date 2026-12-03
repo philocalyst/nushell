@@ -3,7 +3,7 @@ use lsp_server::{Connection, IoThreads, Message, Response, ResponseError};
 use lsp_textdocument::{FullTextDocument, TextDocuments};
 use lsp_types::{
     InitializeResult, InlayHint, MessageType, OneOf, Position, Range, ReferencesOptions,
-    RenameOptions, SemanticToken, SemanticTokenType, SemanticTokensLegend, SemanticTokensOptions,
+    RenameOptions, SemanticToken, SemanticTokensLegend, SemanticTokensOptions,
     SemanticTokensServerCapabilities, ServerCapabilities, ServerInfo, SignatureHelpOptions,
     TextDocumentSyncKind, Uri, WorkDoneProgressOptions, WorkspaceFolder,
     WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities,
@@ -32,6 +32,7 @@ mod diagnostics;
 mod goto;
 mod hints;
 mod hover;
+mod language;
 mod notification;
 mod semantic_tokens;
 mod signature;
@@ -153,9 +154,10 @@ impl LanguageServer {
             workspace_symbol_provider: Some(OneOf::Left(true)),
             semantic_tokens_provider: Some(
                 SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
-                    // NOTE: only internal command names with space supported for now
+                    // Internal command names with a space, and the parts of the completion
+                    // language in externs and types.
                     legend: SemanticTokensLegend {
-                        token_types: vec![SemanticTokenType::FUNCTION],
+                        token_types: semantic_tokens::TOKEN_TYPES.to_vec(),
                         token_modifiers: vec![],
                     },
                     full: Some(lsp_types::SemanticTokensFullOptions::Bool(true)),
@@ -398,6 +400,19 @@ impl LanguageServer {
         uri: &Uri,
         pos: Position,
     ) -> Result<(StateWorkingSet<'a>, Id, Span, Span)> {
+        let (working_set, block, location, file_span) = self.parse_at(engine_state, uri, pos)?;
+        let (id, span) = ast::find_id(&block, &working_set, &location)
+            .ok_or_else(|| miette!("\nFailed to find current name"))?;
+        Ok((working_set, id, span, file_span))
+    }
+
+    /// Parse the file at `uri`, giving its block, the offset of `pos` in it, and its span.
+    pub(crate) fn parse_at<'a>(
+        &mut self,
+        engine_state: &'a mut EngineState,
+        uri: &Uri,
+        pos: Position,
+    ) -> Result<(StateWorkingSet<'a>, Arc<Block>, usize, Span)> {
         let (block, file_span, working_set) = self
             .parse_file(engine_state, uri, false)
             .ok_or_else(|| miette!("\nFailed to parse current file"))?;
@@ -410,9 +425,7 @@ impl LanguageServer {
             .get_document(uri)
             .ok_or_else(|| miette!("\nFailed to get document"))?;
         let location = file.offset_at(pos) as usize + file_span.start;
-        let (id, span) = ast::find_id(&block, &working_set, &location)
-            .ok_or_else(|| miette!("\nFailed to find current name"))?;
-        Ok((working_set, id, span, file_span))
+        Ok((working_set, block, location, file_span))
     }
 
     pub(crate) fn parse_file<'a>(

@@ -966,6 +966,27 @@ mod tests {
         assert_eq!(texts, sorted);
     }
 
+    /// Writing an extern in a file completes the completion language's parts: a provider's
+    /// declared columns after `@source.`, the parent's flags in a section's name, types.
+    #[rstest]
+    #[case::columns("extern other [b: string@git-refs.]", (1, 33), &["kind", "name"])]
+    #[case::fixed_key("extern other [b: string@git-refs.name(k)]", (1, 39), &["kind"])]
+    #[case::route_flag("extern \"tool --m\" []", (1, 16), &["--mode"])]
+    #[case::type_name("extern other [b: ssh-t]", (1, 22), &["ssh-target"])]
+    fn completes_the_completion_language(
+        #[case] line: &str,
+        #[case] cursor: (u32, u32),
+        #[case] expected: &[&str],
+    ) {
+        let text = format!(
+            "def git-refs []: nothing -> table<name: string, kind: string> {{ [] }}\n{line}\n\
+             extern tool [--mode: string]\ntype ssh-target = [host: string]\n"
+        );
+        let response = complete_text(None, &text, cursor);
+        let labels = labels(&response);
+        assert_eq!(labels, expected, "{response}");
+    }
+
     #[test]
     fn completes_in_the_file_after_punctuation() {
         // Nothing before `(` completes as a prefix, yet the whole file knows `ls` follows,

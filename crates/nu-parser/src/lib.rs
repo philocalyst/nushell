@@ -32,6 +32,7 @@ mod type_check;
 pub use deparse::escape_for_script_arg;
 pub use flatten::{
     FlatShape, flatten_block, flatten_expression, flatten_pipeline, flatten_pipeline_element,
+    written_type,
 };
 pub use known_external::{KnownExternal, StructuredOutput};
 pub use lex::{

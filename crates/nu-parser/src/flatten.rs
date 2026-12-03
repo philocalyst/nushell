@@ -11,6 +11,8 @@ use std::fmt::{Display, Formatter, Result};
 
 mod sequence;
 
+pub use sequence::written_type;
+
 #[derive(Debug, Eq, PartialEq, Ord, Clone, PartialOrd)]
 pub enum FlatShape {
     Binary,
