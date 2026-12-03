@@ -1,0 +1,796 @@
+//! Parsing the completion language in `extern`, `type`, sources and attributes.
+
+use nu_parser::parse;
+use nu_protocol::{
+    BuiltinTable, Completion, Delegation, Element, ElementKind, ExternMeta, FlagSpec, FlagValue,
+    Hole, LedgerOp, ParseError, RefreshPolicy, Repeat, RoutePart, Sequence, SequenceBuiltin,
+    Signature, Span, SpellingPart, SyntaxShape, TableRef, TypeExpr, TypeKind,
+    engine::{EngineState, StateWorkingSet},
+};
+use std::time::Duration;
+
+/// Parse `source` into a fresh engine, returning the engine with the definitions merged and the
+/// errors reported.
+fn parse_source(source: &str) -> (EngineState, Vec<ParseError>) {
+    let mut engine_state = nu_cmd_lang::create_default_context();
+    let mut working_set = StateWorkingSet::new(&engine_state);
+    let _ = parse(&mut working_set, None, source.as_bytes(), false);
+    let errors = working_set.parse_errors.clone();
+    let delta = working_set.render();
+    engine_state.merge_delta(delta).expect("merge");
+    (engine_state, errors)
+}
+
+/// Parse `source`, which must have no errors.
+fn parse_ok(source: &str) -> EngineState {
+    let (engine_state, errors) = parse_source(source);
+    assert!(errors.is_empty(), "unexpected errors: {errors:#?}");
+    engine_state
+}
+
+fn errors(source: &str) -> Vec<ParseError> {
+    parse_source(source).1
+}
+
+fn signature(engine_state: &EngineState, name: &str) -> Signature {
+    let decl_id = engine_state
+        .find_decl(name.as_bytes(), &[])
+        .unwrap_or_else(|| panic!("`{name}` is not declared"));
+    engine_state.get_decl(decl_id).signature()
+}
+
+fn meta(signature: &Signature) -> &ExternMeta {
+    signature.extern_meta.as_deref().expect("an extern meta")
+}
+
+fn text(engine_state: &EngineState, span: Span) -> String {
+    String::from_utf8_lossy(engine_state.get_span_contents(span)).into_owned()
+}
+
+fn hole(element: &Element) -> &Hole {
+    match &element.kind {
+        ElementKind::Hole(hole) => hole,
+        other => panic!("expected a hole, got {other:?}"),
+    }
+}
+
+fn flag(element: &Element) -> &FlagSpec {
+    match &element.kind {
+        ElementKind::Flag(flag) => flag,
+        other => panic!("expected a flag, got {other:?}"),
+    }
+}
+
+fn alias_sequence(engine_state: &EngineState, name: &str) -> Sequence {
+    let id = engine_state
+        .find_type_alias(name.as_bytes(), &[])
+        .unwrap_or_else(|| panic!("no type `{name}`"));
+    let alias = engine_state.get_type_alias(id);
+    alias
+        .sequence
+        .as_deref()
+        .cloned()
+        .expect("a sequence alias")
+}
+
+fn alias_name(engine_state: &EngineState, ty: &TypeExpr) -> String {
+    match ty.kind {
+        TypeKind::Alias(id) => engine_state.get_type_alias(id).name.clone(),
+        ref other => panic!("expected an alias, got {other:?}"),
+    }
+}
+
+fn has_error(errors: &[ParseError], code: &str) -> bool {
+    use miette::Diagnostic;
+    errors
+        .iter()
+        .any(|error| error.code().is_some_and(|c| c.to_string() == code))
+}
+
+#[test]
+fn classic_extern_keeps_its_signature() {
+    let engine_state = parse_ok(
+        "extern cmd [
+            --jobs(-j): int  # how many
+            --verbose        # say more
+            -Z: string@[a b]
+            name?: string
+            ...rest: int
+        ]",
+    );
+    let signature = signature(&engine_state, "cmd");
+    let jobs = &signature.named[0];
+    assert_eq!(
+        (jobs.long.as_str(), jobs.short, jobs.arg.clone()),
+        ("jobs", Some('j'), Some(SyntaxShape::Int))
+    );
+    assert_eq!(jobs.desc, "how many");
+    assert_eq!(signature.named[1].long, "verbose");
+    assert_eq!(signature.named[1].arg, None);
+    assert_eq!(signature.named[2].short, Some('Z'));
+    assert!(matches!(
+        signature.named[2].completion,
+        Some(Completion::List(_))
+    ));
+    assert_eq!(signature.optional_positional[0].name, "name");
+    let rest = signature.rest_positional.as_ref().expect("rest");
+    assert_eq!(
+        (rest.name.as_str(), &rest.shape),
+        ("rest", &SyntaxShape::Int)
+    );
+    assert_eq!(meta(&signature).body.len(), 5);
+}
+
+#[test]
+fn ssh_reads_its_destination_through_a_type() {
+    let engine_state = parse_ok(
+        r#"
+        def ssh-hosts [] { [[user host]; [alice prod]] }
+        type ssh-target = [(user: string@ssh-hosts.user "@")? host: string@ssh-hosts.host (":" port: int)?]
+        export extern ssh [
+          destination: ssh-target
+          -J: list<ssh-target>
+          -o*: record<ControlMaster: string@[yes no ask auto autoask], Compression: bool, IdentityFile: path>
+          -i*: path, -p: int, -v*
+          ...command: string@(remote destination)
+        ]
+        "#,
+    );
+    let ssh = signature(&engine_state, "ssh");
+    let body = &meta(&ssh).body;
+
+    let destination = hole(&body[0]);
+    assert_eq!(alias_name(&engine_state, &destination.ty), "ssh-target");
+    assert_eq!(ssh.required_positional[0].shape, SyntaxShape::String);
+
+    let jump = flag(&body[1]);
+    assert_eq!(jump.text(), "-J");
+    let FlagValue::Value(TypeExpr {
+        kind: TypeKind::List(inner),
+        ..
+    }) = &jump.value
+    else {
+        panic!("expected list<ssh-target>, got {:?}", jump.value);
+    };
+    assert_eq!(alias_name(&engine_state, inner), "ssh-target");
+
+    let options = flag(&body[2]);
+    assert!(options.repeatable.is_some());
+    let FlagValue::Value(TypeExpr {
+        kind: TypeKind::Record(fields),
+        ..
+    }) = &options.value
+    else {
+        panic!("expected a record");
+    };
+    let keys: Vec<_> = fields.iter().map(|field| field.key.item.as_str()).collect();
+    assert_eq!(keys, ["ControlMaster", "Compression", "IdentityFile"]);
+    assert!(matches!(fields[0].ty.completion, Some(Completion::List(_))));
+
+    assert!(flag(&body[3]).repeatable.is_some());
+    assert!(matches!(flag(&body[5]).value, FlagValue::Switch));
+    let command = hole(&body[6]);
+    assert!(command.rest);
+    assert!(matches!(
+        &command.ty.completion,
+        Some(Completion::Delegation(Delegation::Remote { destination: Some(name) })) if name.item == "destination"
+    ));
+
+    // Classic one-letter spellings reach the signature, as Nushell calls them.
+    let shorts: Vec<_> = ssh.named.iter().filter_map(|flag| flag.short).collect();
+    assert_eq!(shorts, ['J', 'o', 'i', 'p', 'v']);
+    assert_eq!(ssh.named[0].arg, Some(SyntaxShape::String));
+
+    // The type's sequence keeps every part with its span.
+    let target = alias_sequence(&engine_state, "ssh-target");
+    let elements = &target.branches[0].elements;
+    let ElementKind::Group(user) = &elements[0].kind else {
+        panic!("expected a group");
+    };
+    assert_eq!(user.repeat, Repeat::Optional);
+    assert_eq!(text(&engine_state, user.repeat_span.expect("?")), "?");
+    let user_hole = hole(&user.body.branches[0].elements[0]);
+    let name = user_hole.name.as_ref().expect("named");
+    assert_eq!(text(&engine_state, name.span), "user");
+    assert_eq!(text(&engine_state, user_hole.ty.span), "string");
+    assert_eq!(
+        text(&engine_state, user_hole.ty.completion_span.expect("source")),
+        "@ssh-hosts.user"
+    );
+    let Some(Completion::Table(source)) = &user_hole.ty.completion else {
+        panic!("expected a table source");
+    };
+    assert!(matches!(source.table, TableRef::Provider(_)));
+    assert_eq!(text(&engine_state, source.table_span), "ssh-hosts");
+    assert_eq!(
+        source.column.as_ref().map(|c| c.item.as_str()),
+        Some("user")
+    );
+    let at = &user.body.branches[0].elements[1];
+    assert!(matches!(&at.kind, ElementKind::Literal(literal) if literal == "@"));
+    assert_eq!(text(&engine_state, at.span), "\"@\"");
+}
+
+#[test]
+fn unnamed_hole_joins_by_its_column() {
+    let engine_state = parse_ok(
+        "def procs [] { [[pid user]; [1 root]] }
+        export extern ps [-u: list<string@procs.user>, -p: list<int@procs.pid>]",
+    );
+    let ps = signature(&engine_state, "ps");
+    let FlagValue::Value(ty) = &flag(&meta(&ps).body[0]).value else {
+        panic!("expected a value");
+    };
+    assert_eq!(ty.column(), Some("user"));
+}
+
+#[test]
+fn types_refer_to_each_other_in_any_order() {
+    let engine_state = parse_ok(
+        r##"
+        def tmux-variables [] { [pane_current_command] }
+        type tmux-format = [(text | "#{" tmux-expr "}")*]
+        type tmux-expr = string@tmux-variables
+                       | ["?" tmux-expr "," tmux-format "," tmux-format]
+                       | [("==" | "!=") ":" tmux-expr "," tmux-expr]
+        extern tmux [-F: tmux-format]
+        "##,
+    );
+    let format = alias_sequence(&engine_state, "tmux-format");
+    let ElementKind::Group(group) = &format.branches[0].elements[0].kind else {
+        panic!("expected a group");
+    };
+    assert_eq!(group.repeat, Repeat::ZeroOrMore);
+    assert_eq!(group.body.branches.len(), 2);
+    assert!(matches!(
+        hole(&group.body.branches[0].elements[0]).ty.kind,
+        TypeKind::Builtin(SequenceBuiltin::Text)
+    ));
+    let expr = &group.body.branches[1].elements[1];
+    assert_eq!(alias_name(&engine_state, &hole(expr).ty), "tmux-expr");
+
+    let expr = alias_sequence(&engine_state, "tmux-expr");
+    assert_eq!(expr.branches.len(), 3);
+    assert!(matches!(
+        hole(&expr.branches[0].elements[0]).ty.completion,
+        Some(Completion::Command(_))
+    ));
+    assert_eq!(
+        alias_name(&engine_state, &hole(&expr.branches[1].elements[1]).ty),
+        "tmux-expr"
+    );
+    assert_eq!(
+        alias_name(&engine_state, &hole(&expr.branches[1].elements[3]).ty),
+        "tmux-format"
+    );
+}
+
+#[test]
+fn types_hold_flags_and_delegations() {
+    let engine_state = parse_ok(
+        r#"
+        type find-expr = [find-term (("-o" | "-a")? find-term)*]
+        type find-term = ["!" find-term] | ["(" find-expr ")"] | [-name: glob] | [-type: string@[f d l]]
+                       | [-newer: path] | [-exec: string@(command --until [";" "+"])] | [-print] | [-delete]
+        export extern find [...start: path, ...expr: find-expr]
+        "#,
+    );
+    let term = alias_sequence(&engine_state, "find-term");
+    assert_eq!(term.branches.len(), 8);
+    let name = flag(&term.branches[2].elements[0]);
+    assert_eq!(name.text(), "-name");
+    assert!(matches!(
+        &name.value,
+        FlagValue::Value(TypeExpr {
+            kind: TypeKind::Shape(SyntaxShape::GlobPattern),
+            ..
+        })
+    ));
+    let exec = flag(&term.branches[5].elements[0]);
+    let FlagValue::Value(ty) = &exec.value else {
+        panic!("expected a value");
+    };
+    assert_eq!(
+        ty.completion,
+        Some(Completion::Delegation(Delegation::Command {
+            until: vec![";".into(), "+".into()],
+            repeat: false,
+            lazy: false,
+        }))
+    );
+    assert!(matches!(
+        flag(&term.branches[6].elements[0]).value,
+        FlagValue::Switch
+    ));
+}
+
+#[test]
+fn flags_are_spelled_as_the_program_spells_them() {
+    let engine_state = parse_ok(
+        r#"extern tool [
+            --[no-]track(-t)
+            --color[=]: string@[always never auto]
+            -I*: directory
+            --files: ...path
+            --arg*: [name: string, value: string]
+            -L<dir>: directory
+            -std=<std>: string@[c11 c17]
+            "-c:<stream>": string
+            +<toolchain>: string
+            /MIR
+            -exec
+            source: path
+            --
+            target: path
+        ]"#,
+    );
+    let tool = signature(&engine_state, "tool");
+    let body = &meta(&tool).body;
+
+    let track = flag(&body[0]);
+    assert_eq!(track.text(), "--track");
+    assert_eq!(
+        text(&engine_state, track.negatable.expect("[no-]")),
+        "[no-]"
+    );
+    assert_eq!(track.short.as_ref().map(|s| s.item), Some('t'));
+    assert_eq!(track.spellings(), ["--track", "--no-track", "-t"]);
+
+    let color = flag(&body[1]);
+    assert_eq!(
+        text(&engine_state, color.optional_attached.expect("[=]")),
+        "[=]"
+    );
+    assert!(flag(&body[2]).repeatable.is_some());
+    assert!(matches!(flag(&body[3]).value, FlagValue::Variadic(_)));
+    let FlagValue::Words(words) = &flag(&body[4]).value else {
+        panic!("expected words");
+    };
+    let names: Vec<_> = words
+        .iter()
+        .map(|hole| hole.name.as_ref().expect("named").item.as_str())
+        .collect();
+    assert_eq!(names, ["name", "value"]);
+
+    let glued = flag(&body[5]);
+    assert_eq!(glued.text(), "-L<dir>");
+    assert_eq!(glued.leading_text(), "-L");
+    assert!(
+        matches!(&glued.spelling[1], SpellingPart::Hole(name) if text(&engine_state, name.span) == "dir")
+    );
+    assert_eq!(flag(&body[6]).name(), "std");
+    let stream = flag(&body[7]);
+    assert_eq!(stream.text(), "-c:<stream>");
+    assert_eq!(text(&engine_state, stream.span), "\"-c:<stream>\"");
+    assert_eq!(flag(&body[8]).text(), "+<toolchain>");
+    assert_eq!(flag(&body[9]).text(), "/MIR");
+    assert_eq!(flag(&body[10]).text(), "-exec");
+    assert!(matches!(body[12].kind, ElementKind::Terminator));
+
+    // Only the classic spellings are Nushell flags; the others pass through as written.
+    let named: Vec<_> = tool
+        .named
+        .iter()
+        .map(|flag| match flag.short {
+            Some(short) if flag.long.is_empty() => format!("-{short}"),
+            _ => format!("--{}", flag.long),
+        })
+        .collect();
+    assert_eq!(named, ["--track", "--no-track", "-I"]);
+    let positionals: Vec<_> = tool
+        .required_positional
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(positionals, ["source", "target"]);
+}
+
+#[test]
+fn groups_carry_their_cardinality() {
+    let engine_state = parse_ok(
+        r#"
+        def git-refs []: nothing -> table<name: string, kind: string> { [[name kind]; [main branch]] }
+        export extern "git switch" [branch?: string@git-refs.name(kind: branch), (--create(-c): string | --detach(-d))?, --[no-]track(-t)]
+        "#,
+    );
+    let switch = signature(&engine_state, "git switch");
+    let body = &meta(&switch).body;
+    let branch = hole(&body[0]);
+    assert!(branch.optional);
+    let Some(Completion::Table(source)) = &branch.ty.completion else {
+        panic!("expected a table");
+    };
+    assert_eq!(source.fixed[0].column.item, "kind");
+    assert_eq!(source.fixed[0].value.item, "branch");
+    assert_eq!(text(&engine_state, source.fixed[0].value.span), "branch");
+
+    let ElementKind::Group(group) = &body[1].kind else {
+        panic!("expected a group");
+    };
+    assert_eq!(group.repeat, Repeat::Optional);
+    assert_eq!(group.body.branches.len(), 2);
+    let longs: Vec<_> = switch.named.iter().map(|flag| flag.long.as_str()).collect();
+    assert_eq!(longs, ["create", "detach", "track", "no-track"]);
+    let words: Vec<_> = meta(&switch)
+        .route
+        .iter()
+        .map(|part| match part {
+            RoutePart::Word(word) => word.item.as_str(),
+            other => panic!("expected a word, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(words, ["git", "switch"]);
+}
+
+#[test]
+fn sources_of_every_kind() {
+    let engine_state = parse_ok(
+        r#"
+        const codecs = [[ext codec]; [webm vp9]]
+        const words = [a b]
+        extern ld [...args: string]
+        extern cc [
+            -a: string@$codecs.codec(ext: webm)
+            -b: string@$words
+            -c: string@hosts
+            -d: string@(labels streams --declare)
+            -e: string@(argv-of ld --split ",")
+            -f: string@(script sh)
+            -g: string@command
+            -h: string@(command --lazy)
+            -k: string@ld
+            -l: string@none
+            "-Wl,<args>": list<ld>
+        ]
+        "#,
+    );
+    let cc = signature(&engine_state, "cc");
+    let completion = |index: usize| match &flag(&meta(&cc).body[index]).value {
+        FlagValue::Value(ty) => ty.completion.clone(),
+        other => panic!("expected a value, got {other:?}"),
+    };
+    let Some(Completion::Table(codecs)) = completion(0) else {
+        panic!("expected a const table");
+    };
+    assert!(matches!(codecs.table, TableRef::Const(_)));
+    assert_eq!(text(&engine_state, codecs.table_span), "$codecs");
+    assert!(matches!(completion(1), Some(Completion::List(_))));
+    assert!(matches!(
+        completion(2),
+        Some(Completion::Table(table)) if table.table == TableRef::Builtin(BuiltinTable::Hosts)
+    ));
+    assert!(matches!(
+        completion(3),
+        Some(Completion::Ledger(ledger)) if ledger.name.item == "streams" && ledger.op == LedgerOp::Declare
+    ));
+    assert!(matches!(
+        completion(4),
+        Some(Completion::Delegation(Delegation::ArgvOf { command, split: Some(split) })) if command.item == "ld" && split == ","
+    ));
+    assert!(matches!(
+        completion(5),
+        Some(Completion::Delegation(Delegation::Script { shell })) if shell.item == "sh"
+    ));
+    assert!(matches!(
+        completion(6),
+        Some(Completion::Delegation(Delegation::Command {
+            lazy: false,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        completion(7),
+        Some(Completion::Delegation(Delegation::Command {
+            lazy: true,
+            ..
+        }))
+    ));
+    assert!(matches!(completion(8), Some(Completion::Command(_))));
+    assert!(matches!(
+        completion(9),
+        Some(Completion::Table(table)) if table.table == TableRef::Builtin(BuiltinTable::None)
+    ));
+    let FlagValue::Value(TypeExpr {
+        kind: TypeKind::List(inner),
+        ..
+    }) = &flag(&meta(&cc).body[10]).value
+    else {
+        panic!("expected list<ld>");
+    };
+    assert_eq!(inner.kind, TypeKind::Command("ld".into()));
+}
+
+#[test]
+fn same_name_externs_are_readings() {
+    let engine_state = parse_ok(
+        "def procs [] { [[pid user]; [1 root]] }
+        export extern ps [-e, -f, -u: list<string@procs.user>, -p: list<int@procs.pid>]
+        export extern ps [bundle: [(string@[a u x e f l w])+], ...pids: int@procs.pid]
+        export extern ps [--help]",
+    );
+    let ps = signature(&engine_state, "ps");
+    let readings = &meta(&ps).readings;
+    assert_eq!(readings.len(), 2);
+    assert_eq!(readings[0].named[0].short, Some('e'));
+    assert_eq!(readings[1].required_positional[0].name, "bundle");
+    assert!(
+        readings
+            .iter()
+            .all(|reading| meta(reading).readings.is_empty())
+    );
+    assert_eq!(ps.named[0].long, "help");
+}
+
+#[test]
+fn an_inner_block_shadows_instead_of_adding_a_reading() {
+    let engine_state = parse_ok(
+        "extern sudo [-u: string]
+        do { extern sudo [-g: string] }",
+    );
+    assert!(meta(&signature(&engine_state, "sudo")).readings.is_empty());
+}
+
+#[test]
+fn routes_have_sections_holes_and_types() {
+    let engine_state = parse_ok(
+        r#"
+        def git-refs []: nothing -> table<name: string> { [[name]; [main]] }
+        type ff-output = [(-f: string | -c: string)* out: text]
+        extern iptables [--table(-t): string, --match(-m)*: string, --protocol(-p): string]
+        extern "iptables -m state" [--state: list<string@[NEW ESTABLISHED]>]
+        extern "iptables --match tcp" [--dport: int]
+        extern git [--version]
+        extern "git checkout <branch: string@git-refs.name>" [--force]
+        extern "git checkout --" [...paths: path]
+        extern "ff-output -f mp4" [-movflags: string]
+        "#,
+    );
+    let state = signature(&engine_state, "iptables -m state");
+    let route = &meta(&state).route;
+    assert!(matches!(&route[0], RoutePart::Word(word) if word.item == "iptables"));
+    assert!(matches!(
+        &route[1],
+        RoutePart::Flag { flag, value: Some(value) } if flag.item == "-m" && value.item == "state"
+    ));
+    assert!(meta(&state).is_section());
+
+    let checkout = signature(&engine_state, "git checkout <branch: string@git-refs.name>");
+    let RoutePart::Hole(branch) = &meta(&checkout).route[2] else {
+        panic!("expected a hole");
+    };
+    assert_eq!(branch.join_key(), Some("branch"));
+    assert_eq!(
+        text(&engine_state, branch.name.as_ref().expect("named").span),
+        "branch"
+    );
+
+    let paths = signature(&engine_state, "git checkout --");
+    assert!(matches!(meta(&paths).route[2], RoutePart::Terminator(_)));
+
+    let mp4 = signature(&engine_state, "ff-output -f mp4");
+    assert!(matches!(meta(&mp4).route[0], RoutePart::Type(_)));
+}
+
+#[test]
+fn a_section_flag_must_be_declared_on_the_parent() {
+    let reported = errors(
+        "extern iptables [--table(-t): string]
+        extern \"iptables -m state\" [--state: string]",
+    );
+    assert!(
+        has_error(&reported, "nu::parser::route_flag_not_declared"),
+        "{reported:#?}"
+    );
+
+    let reported = errors(
+        "type ff-output = [(-f: string)* out: text]
+        extern \"ff-output -x mp4\" [-movflags: string]",
+    );
+    assert!(
+        has_error(&reported, "nu::parser::route_flag_not_declared"),
+        "{reported:#?}"
+    );
+}
+
+#[test]
+fn attributes_describe_the_extern() {
+    let engine_state = parse_ok(
+        "def git-aliases [] { [[name expansion]; [co checkout]] }
+        @alias [neww]
+        @prefix
+        @no-terminator
+        @bundle
+        @expand git-aliases
+        @at-most-one [--oneline --format]
+        @last-wins [-m]
+        extern tool [--oneline, --format: string, --match(-m)*: string]",
+    );
+    let tool = signature(&engine_state, "tool");
+    let meta = meta(&tool);
+    assert_eq!(meta.aliases[0].item, "neww");
+    assert!(meta.prefix && meta.no_terminator && meta.bundle);
+    assert!(meta.expand.is_some());
+    assert_eq!(meta.at_most_one[0].item, ["--oneline", "--format"]);
+    assert_eq!(meta.last_wins[0].item, "-m");
+}
+
+#[test]
+fn attributes_name_declared_flags() {
+    let errors = errors("@last-wins [-x]\nextern tool [--match(-m)*: string]");
+    assert!(!errors.is_empty());
+}
+
+#[test]
+fn extern_attributes_do_not_apply_to_a_def() {
+    let errors = errors("@prefix\ndef tool [] {}");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("only applies to an `extern`")),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn refresh_says_when_rows_go_stale() {
+    let cases = [
+        ("@refresh once", RefreshPolicy::Once),
+        ("@refresh live", RefreshPolicy::Live),
+        (
+            "@refresh 30sec",
+            RefreshPolicy::Ttl(Duration::from_secs(30)),
+        ),
+        (
+            "@refresh --watch [.git/HEAD]",
+            RefreshPolicy::Watch(vec![".git/HEAD".into()]),
+        ),
+        (
+            "@refresh 2min --watch [a b]",
+            RefreshPolicy::TtlAndWatch {
+                ttl: Duration::from_secs(120),
+                paths: vec!["a".into(), "b".into()],
+            },
+        ),
+    ];
+    for (attribute, policy) in cases {
+        let engine_state = parse_ok(&format!("{attribute}\ndef provider [] {{ [] }}"));
+        assert_eq!(
+            signature(&engine_state, "provider").refresh,
+            Some(policy),
+            "{attribute}"
+        );
+    }
+    assert!(!errors("@refresh live --watch [a]\ndef provider [] { [] }").is_empty());
+    assert!(!errors("@refresh soon\ndef provider [] { [] }").is_empty());
+    assert!(!errors("@refresh once\nextern tool []").is_empty());
+}
+
+#[test]
+fn unknown_columns_are_reported() {
+    let provider = "def git-refs []: nothing -> table<name: string, kind: string> { [] }\n";
+    let errors_of = |body: &str| errors(&format!("{provider}{body}"));
+    assert!(has_error(
+        &errors_of("extern git [b: string@git-refs.nmae]"),
+        "nu::parser::unknown_source_column"
+    ));
+    assert!(has_error(
+        &errors_of("extern git [b: string@git-refs.name(knd: branch)]"),
+        "nu::parser::unknown_source_column"
+    ));
+    assert!(has_error(
+        &errors("const t = [[a b]; [1 2]]\nextern x [y: string@$t.c]"),
+        "nu::parser::unknown_source_column"
+    ));
+    // A provider without a declared table is not checked.
+    assert!(errors("def p [] { [] }\nextern x [y: string@p.anything]").is_empty());
+}
+
+#[test]
+fn joined_columns_agree_with_their_holes() {
+    let source = "def procs []: nothing -> table<pid: int, user: string> { [] }
+        extern kill [-u: string@procs.user, pid: string]";
+    assert!(has_error(&errors(source), "nu::parser::join_type_mismatch"));
+    let source = "def procs []: nothing -> table<pid: int, user: string> { [] }
+        extern kill [-u: string@procs.user, pid: int]";
+    assert!(errors(source).is_empty());
+}
+
+#[test]
+fn provider_parameters_must_be_bound() {
+    let provider = "def clusters [--profile: string, --region: string] { [] }\n";
+    let errors_of = |body: &str| errors(&format!("{provider}{body}"));
+    let reported = errors_of(
+        "extern databricks [--profile(-p): string]
+        extern \"databricks clusters start\" [id: string@clusters.id]",
+    );
+    assert!(has_error(
+        &reported,
+        "nu::parser::unbound_provider_parameter"
+    ));
+    assert!(
+        reported
+            .iter()
+            .all(|error| !error.to_string().contains("`profile`")),
+        "--profile is bound by the parent: {reported:#?}"
+    );
+    assert!(
+        errors_of(
+            "extern databricks [--profile(-p): string, --region: string]
+        extern \"databricks clusters start\" [id: string@clusters.id]",
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn sequences_are_checked() {
+    assert!(has_error(
+        &errors("type t = [text text]"),
+        "nu::parser::adjacent_text"
+    ));
+    let reported = errors("extern x [y: [text text]]");
+    assert!(
+        matches!(reported.as_slice(), [ParseError::AdjacentText(_)]),
+        "reported once: {reported:#?}"
+    );
+    assert!(has_error(
+        &errors(r#"type sed = ["s" delim: string $delm]"#),
+        "nu::parser::invalid_sequence"
+    ));
+    assert!(has_error(
+        &errors("extern x [...c: string@(remote nowhere)]"),
+        "nu::parser::invalid_sequence"
+    ));
+    assert!(has_error(
+        &errors("extern x [y: string@(nope)]"),
+        "nu::parser::invalid_sequence"
+    ));
+    assert!(!errors("extern x [y: nope]").is_empty());
+}
+
+#[test]
+fn a_type_with_a_source_lends_it_to_def_parameters() {
+    let engine_state = parse_ok("type color = string@[red green]\ndef paint [c: color] {}");
+    let paint = signature(&engine_state, "paint");
+    assert_eq!(paint.required_positional[0].shape, SyntaxShape::String);
+    assert!(matches!(
+        paint.required_positional[0].completion,
+        Some(Completion::List(_))
+    ));
+}
+
+#[test]
+fn def_rejects_the_completion_language() {
+    for source in [
+        "def f [--[no-]track] {}",
+        "def f [-I*: string] {}",
+        "def f [-I<dir>: string] {}",
+        "def f [--color[=]: string] {}",
+        "def f [-exec] {}",
+        "def f [(--a | --b)?] {}",
+        "def f [x: [a b]] {}",
+        "def f [--files: ...path] {}",
+        "def f [x: string@git-refs.name] {}",
+    ] {
+        assert!(
+            has_error(&errors(source), "nu::parser::extern_only_syntax"),
+            "{source}: {:#?}",
+            errors(source)
+        );
+    }
+}
+
+#[test]
+fn extern_strict_rejects_spellings_it_cannot_check() {
+    assert!(!errors("extern --strict tool [-exec]").is_empty());
+    assert!(errors("extern --strict tool [--verbose(-v), -n: int]").is_empty());
+}
+
+#[test]
+fn an_ordinary_type_alias_keeps_its_order() {
+    // Only types written in the completion language are declared ahead.
+    assert!(has_error(
+        &errors("def f [x: Size] {}; type Size = filesize"),
+        "nu::parser::type_alias_used_before_definition"
+    ));
+}
