@@ -669,6 +669,20 @@ fn rest_has_begun(call: &Call, signature: &Signature, cursor: usize) -> bool {
     given > named
 }
 
+/// `atoms` of a call parsed up to the cursor, at the last of which (`hole`) the cursor is, with
+/// the words of the call that follow on the line (see [`Context::after`]).
+fn with_trailing_words<'a>(
+    atoms: &mut Vec<nu_completion::Atom<'a>>,
+    hole: usize,
+    site: &CompletionSite,
+    context: &Context<'a>,
+) {
+    if hole + 1 == atoms.len() {
+        let cursor = site.cursor.saturating_sub(context.offset);
+        atoms.extend(nu_parser::cursor::trailing_atoms(context.after, cursor));
+    }
+}
+
 /// Whether `item` was found by completing part of the line as a command line of its own.
 fn is_delegated(item: &SemanticSuggestion) -> bool {
     item.source
@@ -1211,6 +1225,11 @@ pub(crate) struct Context<'a> {
     pub offset: usize,
     /// The commandline (or file) up to the cursor.
     pub buffer: &'a str,
+    /// What follows the cursor on its line, when only [`Self::buffer`] was parsed (as the line
+    /// editor completes): the later words of an external call, which narrow what declared
+    /// completions offer for earlier ones (`ffmpeg -c:v ⌶ out.webm`). Empty when the parse
+    /// holds what follows (a file).
+    pub after: &'a str,
     /// The nesting levels the cursor lives in, read by a completer declaring `contexts`.
     pub contexts: &'a [Level<'a>],
     /// Set while the line is one delegated from another: where it is from, and what stands
@@ -1522,7 +1541,7 @@ impl<'engine> CompletionEngine<'engine> {
                 );
             }
         }
-        self.dispatch_completions_at(query.typed(), query.cursor())
+        self.dispatch_completions_at(query.typed(), query.cursor(), &query.after)
     }
 
     pub fn fetch_completions_at(&self, line: &str, position: usize) -> Vec<SemanticSuggestion> {
@@ -1615,7 +1634,14 @@ impl<'engine> CompletionEngine<'engine> {
         }
     }
 
-    fn dispatch_completions_at(&self, line: &str, position: usize) -> Vec<SemanticSuggestion> {
+    /// Complete `line` at `position`, parsing it only up to there; `after` is what follows on
+    /// the line (see [`Context::after`]).
+    fn dispatch_completions_at(
+        &self,
+        line: &str,
+        position: usize,
+        after: &str,
+    ) -> Vec<SemanticSuggestion> {
         let safe_position = line.floor_char_boundary(position);
         // Parse only up to the cursor.
         let sliced_line = &line[..safe_position];
@@ -1630,11 +1656,11 @@ impl<'engine> CompletionEngine<'engine> {
             false,
         );
 
-        self.fetch_completions_by_block(
-            block,
-            self.context(&working_set, sliced_line, span_offset),
-            sliced_line,
-        )
+        let context = Context {
+            after,
+            ..self.context(&working_set, sliced_line, span_offset)
+        };
+        self.fetch_completions_by_block(block, context, sliced_line)
     }
 
     pub fn fetch_completions_within_file(
@@ -2037,6 +2063,7 @@ impl<'engine> CompletionEngine<'engine> {
             site.cursor,
             context.offset,
         );
+        with_trailing_words(&mut atoms, hole, site, context);
         let program_raw = external_program(working_set, head);
         if let Some(first) = atoms.first_mut()
             && first.text != Some(program_raw.as_str())
@@ -2224,12 +2251,13 @@ impl<'engine> CompletionEngine<'engine> {
         // An extern a user's `export complete` spec also covers is answered by the spec first;
         // the extern's own completers answer only what the spec leaves.
         if declaration.is_known_external() {
-            let (atoms, hole, typed_in_hole) = nu_parser::cursor::native_atoms(
+            let (mut atoms, hole, typed_in_hole) = nu_parser::cursor::native_atoms(
                 context.working_set,
                 call,
                 site.cursor,
                 context.offset,
             );
+            with_trailing_words(&mut atoms, hole, site, context);
             let world = if context.delegation.is_some_and(Delegation::is_remote) {
                 nu_completion::World::Named("remote".into())
             } else {
@@ -3282,6 +3310,7 @@ impl<'engine> CompletionEngine<'engine> {
             prefix: &[],
             offset,
             buffer: text,
+            after: "",
             contexts: &[],
             delegation: self.delegation.as_deref(),
             usage: self.usage.as_ref(),

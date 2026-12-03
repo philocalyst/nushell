@@ -342,13 +342,34 @@ fn dd_operands() {
         offered(DD, "dd if=x status="),
         ["none", "noxfer", "progress"]
     );
-    let operands = offered(DD, "dd ");
-    for operand in ["bs=", "if=", "of=", "status="] {
-        assert!(
-            operands.iter().any(|o| o.trim_matches('\'') == operand),
-            "{operands:?}"
-        );
-    }
+    // An operand is offered bare, and the cursor stays after its `=`.
+    let (engine, stack) = load(DD);
+    let mut completer = NuCompleter::new(Arc::new(engine), Arc::new(stack));
+    let operands: Vec<(String, bool)> = (completer.complete_blocking("dd st", 5).iter())
+        .map(|s| (s.value.clone(), s.append_whitespace))
+        .collect();
+    assert_eq!(operands, [("status=".to_owned(), false)]);
+    assert_eq!(offered(DD, "dd "), ["bs=", "if=", "of=", "status="]);
+}
+
+/// The line editor reads the words right of the cursor too.
+#[test]
+fn words_right_of_the_cursor_narrow_in_the_line_editor() {
+    assert_eq!(
+        offered(FFMPEG, "ffmpeg -i in.mkv -c:v ⌶ out.webm"),
+        ["libvpx-vp9"]
+    );
+    assert_eq!(
+        offered(FFMPEG, "ffmpeg -i in.mkv -c:a ⌶ my.song.mp3 | ignore"),
+        ["libmp3lame"]
+    );
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let file = dir.path().join("data.json");
+    std::fs::write(&file, r#"{"name": "nu", "version": 1}"#).expect("written");
+    let line = format!("jq .⌶ {}", file.display());
+    assert_eq!(offered(JQ, &line), ["name", "version"]);
+    let quoted = format!("jq -r .⌶ '{}'", file.display());
+    assert_eq!(offered(JQ, &quoted), ["name", "version"]);
 }
 
 /// A bare `@name` in a declared extern is a provider whose records offer `value`, as a custom

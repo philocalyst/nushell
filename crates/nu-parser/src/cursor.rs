@@ -1161,6 +1161,84 @@ pub fn external_atoms<'a>(
     locate_hole(atoms, cursor, base)
 }
 
+/// The words of `after`, the text right of the cursor on its line, that continue the call the
+/// cursor is in, as atoms starting at byte `at` of the line: the call's later arguments, which
+/// narrow what is offered for earlier ones (`ffmpeg -c:v ⌶ out.webm`). The rest of the word at
+/// the cursor is not one of them; they end where the call does (a pipe, `;`, a redirection, or
+/// the bracket that closes an enclosing subexpression). A quoted word is read without its
+/// quotes; one whose quotes escape characters is left unread.
+pub fn trailing_atoms(after: &str, at: usize) -> Vec<Atom<'_>> {
+    let after = &after[..call_end(after)];
+    let (tokens, _) = lex(after.as_bytes(), 0, &[], &[], true);
+    let mut atoms = Vec::new();
+    for token in tokens {
+        if token.contents != TokenContents::Item {
+            break;
+        }
+        // The rest of the word at the cursor.
+        if token.span.start == 0 {
+            continue;
+        }
+        let (start, end) = (token.span.start, token.span.end);
+        let text = &after[start..end];
+        let span = at + start..at + end;
+        let quote = text
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '"' | '\'' | '`'));
+        let atom = match quote {
+            Some(quote) if text.len() >= 2 && text.ends_with(quote) => {
+                let inner = &text[1..text.len() - 1];
+                let quoting = match quote {
+                    '"' => Quoting::Double,
+                    '\'' => Quoting::Single,
+                    _ => Quoting::Bare,
+                };
+                let escaped = quote == '"' && inner.contains('\\');
+                Atom {
+                    text: (!escaped).then_some(inner),
+                    spread: false,
+                    inner: Some(span.start + 1..span.end - 1),
+                    span,
+                    quoting,
+                }
+            }
+            _ => Atom::bare(text, span),
+        };
+        atoms.push(atom);
+    }
+    atoms
+}
+
+/// Where the call that `text` continues ends: at the first bracket outside quotes that closes
+/// one opened before `text`.
+fn call_end(text: &str) -> usize {
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && q == '"' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' | '`' => quote = Some(c),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' if depth == 0 => return i,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            },
+        }
+    }
+    text.len()
+}
+
 /// Extract [`nu_completion::Atom`]s and cursor hole `(atoms, hole, typed_in_hole)` for an
 /// internal [`Call`] at global byte offset `cursor`.
 pub fn native_atoms<'a>(
