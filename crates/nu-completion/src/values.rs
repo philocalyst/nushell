@@ -114,7 +114,7 @@ impl Call<'_, '_> {
     pub(crate) fn declared(&self) -> Given {
         let (spec, words) = (self.spec, self.words);
         let mut out = Given::new();
-        let mut tails = BTreeSet::new();
+        let (mut tails, mut runs) = (BTreeSet::new(), BTreeSet::new());
         let superseded = superseded_switches(spec, self.scan);
         for ev in &self.scan.events {
             if ev.atom == self.hole {
@@ -132,6 +132,21 @@ impl Call<'_, '_> {
                     }
                 }
                 Kind::Attached { slot } if spec.slots()[slot].glued.is_some() => {}
+                // `--arg name value`: the words an option takes, read by a words sequence.
+                Kind::Operand { slot }
+                    if matches!(
+                        spec.domain(slot),
+                        Some(Domain::Sequence {
+                            granularity: Granularity::Words,
+                            ..
+                        })
+                    ) =>
+                {
+                    let run = self.operand_run(slot, ev.atom);
+                    if runs.insert(run.start) {
+                        out.extend(self.words_given(slot, run));
+                    }
+                }
                 Kind::Operand { slot }
                 | Kind::Attached { slot }
                 | Kind::Positional { slot: Some(slot) } => {
@@ -153,7 +168,7 @@ impl Call<'_, '_> {
                     }
                 }
                 Kind::Tail { slot } if tails.insert(slot) => {
-                    out.extend(self.tail_given(slot, ev.atom));
+                    out.extend(self.words_given(slot, ev.atom..words.len()));
                 }
                 _ => {}
             }
@@ -177,8 +192,26 @@ impl Call<'_, '_> {
         }
     }
 
-    /// What an inline words sequence read from `start` gives, the word at the cursor aside.
-    fn tail_given(&self, slot: usize, start: usize) -> Given {
+    /// The words around `atom` that option `slot` takes, one after another (`name value` of
+    /// `--arg name value`).
+    pub(crate) fn operand_run(&self, slot: usize, atom: usize) -> Range<usize> {
+        let takes = |at: usize| {
+            (self.scan.events.iter()).any(|ev| ev.atom == at && ev.kind == Kind::Operand { slot })
+        };
+        let mut run = atom..atom + 1;
+        while run.start > 0 && takes(run.start - 1) {
+            run.start -= 1;
+        }
+        while takes(run.end) {
+            run.end += 1;
+        }
+        run
+    }
+
+    /// What an inline words sequence read over the words `run` gives, the word at the cursor
+    /// aside.
+    fn words_given(&self, slot: usize, run: Range<usize>) -> Given {
+        let start = run.start;
         let grammar = self.spec.sequences();
         let Some(Domain::Sequence { id, .. }) = self.spec.domain(slot) else {
             return Given::new();
@@ -186,7 +219,7 @@ impl Call<'_, '_> {
         if !grammar.rule(*id).name.is_empty() {
             return Given::new();
         }
-        let mut tail: Vec<Option<&str>> = self.words[start..].to_vec();
+        let mut tail: Vec<Option<&str>> = self.words[run].to_vec();
         if let Some(at) = self.hole.checked_sub(start).filter(|&at| at < tail.len()) {
             tail[at] = None;
         }
@@ -343,18 +376,19 @@ impl Router<'_> {
         );
     }
 
-    /// The words from `start`, read by rule `id`, with the cursor in word `hole`.
+    /// The words `run`, read by rule `id`, with the cursor in word `hole`.
     pub(crate) fn answer_words(
         &self,
         cx: &Call<'_, '_>,
         slot: usize,
         id: SeqId,
-        start: usize,
+        run: Range<usize>,
         typed_in_hole: usize,
         sections: &mut Vec<Section>,
     ) {
         let grammar = cx.spec.sequences();
-        let tail: Vec<Option<&str>> = cx.words[start..].to_vec();
+        let start = run.start;
+        let tail: Vec<Option<&str>> = cx.words[run].to_vec();
         let cursor = Cursor {
             at: cx.hole - start,
             offset: typed_in_hole,
@@ -1830,6 +1864,47 @@ mod tests {
         assert_eq!(shelf.offered("jq .⌶ a.json b.json"), ["both"]);
         assert_eq!(shelf.offered("jq --raw --no-raw .⌶ a.json"), ["cooked"]);
         assert_eq!(shelf.offered("jq --no-raw --raw .⌶ a.json"), ["raw"]);
+    }
+
+    /// `--arg*: [name: string, value: string@[…]]`: the words an option takes are read by a
+    /// words sequence, and what they bind reaches the call's providers.
+    #[test]
+    fn options_taking_several_words_read_them_as_a_sequence() {
+        let mut g = SeqGrammar::default();
+        let name = hole(&mut g, Some("name"), Lexeme::Free, None);
+        let value = hole(
+            &mut g,
+            Some("value"),
+            Lexeme::Free,
+            Some(words(&["on", "off"])),
+        );
+        let pair = g.anonymous(SeqAtom::Group(vec![name, value]));
+        let g = Arc::new(g);
+        let slots = vec![
+            Slot {
+                once: false,
+                values: crate::spec::Values::Words(2),
+                ..flag("--arg", None, true)
+            },
+            Slot::valued("query", SlotKind::Optional),
+        ];
+        let domains = vec![
+            (
+                0,
+                Domain::Sequence {
+                    id: pair,
+                    granularity: Granularity::Words,
+                },
+            ),
+            (1, column("vars", "var", &[], &["name"])),
+        ];
+        let shelf = Shelf {
+            specs: vec![extern_("tool", slots, domains, ExternMeta::default(), &g)],
+            ..Shelf::default()
+        }
+        .table("vars name=a,b", &["var"], &[&["$a"], &["$b"]]);
+        assert_eq!(shelf.offered("tool --arg color o⌶"), ["off", "on"]);
+        assert_eq!(shelf.offered("tool --arg a on --arg b off ⌶"), ["$a", "$b"]);
     }
 
     /// Labels declared on the line and not yet consumed.

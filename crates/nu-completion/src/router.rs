@@ -1010,6 +1010,26 @@ impl<'a> Router<'a> {
                     sections,
                 );
             }
+            // `--arg name value`: the words an option takes, read by a words sequence.
+            Some((Kind::Operand { slot }, _))
+                if let Some(Domain::Sequence {
+                    id,
+                    granularity: Granularity::Words,
+                }) = spec.domain(slot) =>
+            {
+                let cx = Call {
+                    spec,
+                    atoms,
+                    words,
+                    scan,
+                    hole,
+                    fits,
+                    inherited,
+                    depth,
+                };
+                let run = cx.operand_run(slot, hole);
+                self.answer_words(&cx, slot, *id, run, typed_in_hole, sections);
+            }
             Some((Kind::Operand { slot }, _)) => {
                 self.answer_value(
                     spec,
@@ -1986,7 +2006,7 @@ impl<'a> Router<'a> {
                     inherited,
                     depth,
                 };
-                self.answer_words(&cx, slot, *id, start, typed_in_hole, sections);
+                self.answer_words(&cx, slot, *id, start..words.len(), typed_in_hole, sections);
             }
             Domain::Grammar { grammar, .. } if grammar.alphabet() == Alphabet::Argv => {
                 let tail_words = &words[start..];
