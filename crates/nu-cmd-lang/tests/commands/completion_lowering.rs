@@ -424,6 +424,13 @@ fn tmux_formats_targets_and_command_lists() {
         shelf.offered("tmux neww ; ⌶"),
         ["new-window", "split-window"]
     );
+    // The options leading the line reach the providers of every command in it.
+    let shelf = shelf.table("tmux-panes L=sock", &["session"], &[&["remote"]]);
+    assert_eq!(shelf.offered("tmux -L sock neww -t ⌶"), ["remote"]);
+    assert_eq!(
+        shelf.offered("tmux -L sock neww -d ; split-window -t ⌶"),
+        ["remote"]
+    );
 }
 
 /// A provider's parameter binds to an option of a parent route; a fixed cell narrows.

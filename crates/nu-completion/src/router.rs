@@ -654,32 +654,6 @@ impl<'a> Router<'a> {
         if family.is_empty() {
             return;
         }
-        // `(command --until [";"] --repeat)`: a line of several calls of the command (`tmux neww
-        // ; splitw`); the words after the last `until` word before the hole are a call of their
-        // own.
-        let repeated = (family.iter())
-            .flat_map(|s| (0..s.slots().len()).filter_map(|i| s.domain(i)))
-            .find_map(|d| match d {
-                Domain::Command {
-                    until,
-                    repeat: true,
-                    ..
-                } => Some(until),
-                _ => None,
-            });
-        if let Some(until) = repeated
-            && let Some(end) = (base + 1..hole).rev().find(|&i| {
-                words[i].is_some_and(|w| until.iter().any(|t| t.ends(w, &words[base + 1..i])))
-            })
-        {
-            let again: Vec<Atom<'_>> = std::iter::once(atoms[base].clone())
-                .chain(atoms[end + 1..].iter().cloned())
-                .collect();
-            let hole = hole - end;
-            self.route_call(&again, 0, hole, typed_in_hole, fits, depth + 1, sections);
-            return;
-        }
-
         // A section (`"iptables -m state"`) is keyed by a flag of a reading of the same route.
         let is_section =
             |s: &Spec| (s.meta().keys.iter()).any(|k| matches!(k, RouteKey::Flag { .. }));
@@ -719,6 +693,31 @@ impl<'a> Router<'a> {
                 root_spec = Some((root, root_scan));
                 sub_start = reach;
             }
+        }
+        // `(command --until [";"] --repeat)`: a line of several calls of the command (`tmux neww
+        // ; splitw`); the words after the last `until` word before the hole are a call of their
+        // own, given the options that lead the whole line (`tmux -L sock neww ; splitw`).
+        let repeated = (family.iter())
+            .flat_map(|s| (0..s.slots().len()).filter_map(|i| s.domain(i)))
+            .find_map(|d| match d {
+                Domain::Command {
+                    until,
+                    repeat: true,
+                    ..
+                } => Some(until),
+                _ => None,
+            });
+        if let Some(until) = repeated
+            && let Some(end) = (sub_start..hole).rev().find(|&i| {
+                words[i].is_some_and(|w| until.iter().any(|t| t.ends(w, &words[sub_start..i])))
+            })
+        {
+            let again: Vec<Atom<'_>> = (atoms[base..sub_start].iter().cloned())
+                .chain(atoms[end + 1..].iter().cloned())
+                .collect();
+            let hole = hole - (end + 1) + (sub_start - base);
+            self.route_call(&again, 0, hole, typed_in_hole, fits, depth + 1, sections);
+            return;
         }
         if let Some((root, root_scan)) = &root_spec {
             let (root, root_scan) = (*root, root_scan);
