@@ -1,0 +1,367 @@
+//! Externs and types written in the completion language, completed in the line editor.
+
+use super::support::{merge_input, new_engine};
+use nu_cli::NuCompleter;
+use nu_engine::eval_block;
+use nu_parser::parse;
+use nu_protocol::{
+    PipelineData, Span,
+    debugger::WithoutDebug,
+    engine::{EngineState, Stack, StateWorkingSet},
+};
+use std::sync::Arc;
+
+/// An engine with `source` loaded, which must parse cleanly.
+fn load(source: &str) -> (EngineState, Stack) {
+    let (_, _, mut engine, mut stack) = new_engine();
+    let mut working_set = StateWorkingSet::new(&engine);
+    let _ = parse(&mut working_set, None, source.as_bytes(), false);
+    assert!(
+        working_set.parse_errors.is_empty(),
+        "{:#?}",
+        working_set.parse_errors
+    );
+    let loaded = merge_input(source.as_bytes(), &mut engine, &mut stack);
+    assert!(loaded.is_ok(), "{loaded:?}");
+    (engine, stack)
+}
+
+/// The values offered at `⌶` (or the end of `line`) once `source` is loaded, sorted.
+fn offered(source: &str, line: &str) -> Vec<String> {
+    let (engine, stack) = load(source);
+    let mut completer = NuCompleter::new(Arc::new(engine), Arc::new(stack));
+    let (before, after) = line.split_once('⌶').unwrap_or((line, ""));
+    let text = format!("{before}{after}");
+    let mut out: Vec<String> = completer
+        .complete_blocking(&text, before.len())
+        .iter()
+        .map(|suggestion| suggestion.value.clone())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What `command` evaluates to, as text, once `source` is loaded.
+fn run(source: &str, command: &str) -> String {
+    let (mut engine, mut stack) = load(source);
+    let block = {
+        let mut working_set = StateWorkingSet::new(&engine);
+        let block = parse(&mut working_set, None, command.as_bytes(), false);
+        assert!(
+            working_set.parse_errors.is_empty(),
+            "{:?}",
+            working_set.parse_errors
+        );
+        let delta = working_set.render();
+        engine.merge_delta(delta).expect("merge");
+        block
+    };
+    let out = eval_block::<WithoutDebug>(&engine, &mut stack, &block, PipelineData::empty())
+        .expect("the command runs");
+    let value = out.body.into_value(Span::unknown()).expect("a value");
+    value.coerce_into_string().expect("text")
+}
+
+/// `line` without its cursor mark, and the `--cursor` argument for where it was.
+fn at_cursor(line: &str) -> String {
+    let (before, after) = line.split_once('⌶').unwrap_or((line, ""));
+    format!("r#'{before}{after}'# --cursor {}", before.len())
+}
+
+/// What `completion why` says at `⌶` in `line`, which is read whole.
+fn why(source: &str, line: &str) -> String {
+    run(source, &format!("completion why {}", at_cursor(line)))
+}
+
+/// The values `completion preview` offers at `⌶` in `line`, which is read whole, sorted.
+fn previewed(source: &str, line: &str) -> Vec<String> {
+    let command = format!(
+        "completion preview {} | get value | str join (char nl)",
+        at_cursor(line)
+    );
+    let mut out: Vec<String> = run(source, &command).lines().map(str::to_owned).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+const SSH: &str = r#"
+    def ssh-hosts [] { [[user host]; [alice prod] [alice dev] [bob staging]] }
+    type ssh-target = [(user: string@ssh-hosts.user "@")? host: string@ssh-hosts.host (":" port: int)?]
+    extern ssh [
+      destination: ssh-target
+      -J: list<ssh-target>
+      -o*: record<ControlMaster: string@[yes no ask auto autoask], Compression: bool, IdentityFile: path>
+      -i*: path, -p: int, -v*
+      ...command: string@(remote destination)
+    ]
+"#;
+
+const FFMPEG: &str = r#"
+    const ff_containers = [[ext stream codec]; [webm v libvpx-vp9] [webm a libopus] [mp4 v libx264] [mp4 a aac] [mp3 a libmp3lame]]
+    def ff-codecs []: nothing -> table<ext: string, stream: string, codec: string> { $ff_containers }
+    extern "ff-output -f mp4" [-movflags: string@[faststart frag_keyframe]]
+    type ff-output = [
+      ("-c:<stream: string@[v a s d]>": string@ff-codecs.codec | -f: string@[mp4 webm mp3])*
+      out: [text "." ext: string@ff-codecs.ext]
+    ]
+    extern ffmpeg [-i*: path, -y, ...outputs: ff-output]
+"#;
+
+const PS: &str = r#"
+    def procs [] { [[pid user name]; [1 root init] [42 alice vim] [43 alice zsh] [77 bob top]] }
+    extern ps [-e, -f, -u: list<string@procs.user>, -p: list<int@procs.pid>]
+    extern ps [bundle: [(string@[a u x e f l w])+], ...pids: int@procs.pid]
+"#;
+
+const IPTABLES: &str = r#"
+    def ipt-chains [] { [[table chain]; [filter INPUT] [filter OUTPUT] [nat PREROUTING]] }
+    extern iptables [--table(-t): string@ipt-chains.table, --append(-A): string@ipt-chains.chain, --match(-m)*: string, --protocol(-p): string]
+    extern "iptables -m state" [--state: list<string@[NEW ESTABLISHED RELATED INVALID]>]
+    extern "iptables -p tcp" [--dport: int, --sport: int]
+"#;
+
+const GIT: &str = r#"
+    @refresh --watch [.git/HEAD]
+    def git-refs []: nothing -> table<name: string, kind: string, description: string> {
+      [[name kind description]; [main branch "the default"] [dev branch "work"] [v1.0 tag "a release"]]
+    }
+    def git-aliases [] { [[name expansion]; [co checkout] [sw switch]] }
+    @expand git-aliases
+    extern git [-C: directory, --version]
+    extern "git switch" [branch?: string@git-refs.name(kind: branch), (--create(-c): string | --detach(-d))?, --[no-]track(-t)]
+    extern "git checkout" [branch?: string@git-refs.name, --force(-f)]
+"#;
+
+const TMUX: &str = r##"
+    def tmux-variables [] { [pane_current_command session_name window_index] }
+    type tmux-format = [(text | "#{" tmux-expr "}")*]
+    type tmux-expr = string@tmux-variables
+                   | ["#{" tmux-expr "}"]
+                   | ["?" tmux-expr "," tmux-format "," tmux-format]
+                   | [("==" | "!=") ":" tmux-expr "," tmux-expr]
+    def tmux-panes [--socket(-L): string] {
+      [[session window pane description]; [work 1 0 editor] [work 2 0 shell] [play 1 0 game]]
+    }
+    type tmux-target = [session: string@tmux-panes.session (":" window: string@tmux-panes.window ("." pane: string@tmux-panes.pane)?)?]
+    @prefix
+    extern tmux [-L: string, ...commands: string@(command --until [";"] --repeat)]
+    @alias [neww]
+    extern "tmux new-window" [-d, -t: tmux-target, -F: tmux-format]
+    extern "tmux split-window" [-h, -t: tmux-target]
+"##;
+
+const DATABRICKS: &str = r#"
+    def dbx-profiles [] { [[name]; [work] [home]] }
+    def dbx-clusters [--profile: string] {
+      if $profile == work {
+        '[{"cluster_id": "c1", "cluster_name": "etl", "state": "TERMINATED"}, {"cluster_id": "c2", "cluster_name": "adhoc", "state": "RUNNING"}]'
+      } else { '[]' }
+      | from json | select cluster_id cluster_name state
+    }
+    extern databricks [--profile(-p): string@dbx-profiles.name, --output(-o): string@[text json]]
+    extern "databricks clusters start" [cluster_id: string@dbx-clusters.cluster_id(state: TERMINATED)]
+"#;
+
+const CARGO: &str = r#"
+    def cargo-toolchains [] { [stable nightly] }
+    def cargo-bins [] { '{"packages": [{"targets": [{"name": "app", "kind": ["bin"]}, {"name": "lib", "kind": ["lib"]}, {"name": "tool", "kind": ["bin"]}]}]}' | from json | get packages.0.targets | where ("bin" in $it.kind) | select name }
+    extern cargo [+<toolchain>: string@cargo-toolchains, --verbose(-v)]
+    extern "cargo run" [--bin: string@cargo-bins.name, --release]
+"#;
+
+const KUBECTL: &str = r#"
+    def kube-resources [--namespace: string] {
+      let namespace = $namespace | default default
+      [[namespace kind name]; [default pod web-1] [default pod web-2] [kube-system pod dns] [default svc web]]
+      | where namespace == $namespace
+    }
+    type kube-ref = [kind: string@kube-resources.kind "/" name: string@kube-resources.name]
+    extern kubectl [--namespace(-n): string@[default kube-system]]
+    extern "kubectl get" [resource: kube-ref]
+"#;
+
+const FIND: &str = r#"
+    type find-expr = [find-term (("-o" | "-a")? find-term)*]
+    type find-term = ["!" find-term] | ["(" find-expr ")"] | [-name: glob] | [-type: string@[f d l]]
+                   | [-newer: path] | [-exec: string@(command --until [";" "+"])] | [-print] | [-delete]
+    extern find [...start: path, ...expr: find-expr]
+"#;
+
+const DD: &str = r#"
+    extern dd [...ops: record<if: path, of: path, bs: string@[512 1K 4M], status: string@[none noxfer progress]>]
+"#;
+
+const JQ: &str = r#"
+    def jq-keys [file?: path] { if $file == null { [] } else { open $file | columns | wrap key } }
+    type jq-filter = [ws "." key: string@jq-keys]
+    extern jq [--raw-output(-r), filter: jq-filter, file?: path]
+"#;
+
+#[test]
+fn ssh_targets_and_options() {
+    assert_eq!(offered(SSH, "ssh alice@"), ["dev", "prod"]);
+    assert_eq!(offered(SSH, "ssh ali"), ["alice"]);
+    assert_eq!(
+        offered(SSH, "ssh -o ControlMaster=a"),
+        ["ask", "auto", "autoask"]
+    );
+    assert_eq!(offered(SSH, "ssh -J bob@"), ["staging"]);
+    assert_eq!(offered(SSH, "ssh -"), ["-J", "-i", "-o", "-p", "-v"]);
+}
+
+#[test]
+fn ffmpeg_codecs_containers_and_scoped_sections() {
+    assert_eq!(
+        offered(FFMPEG, "ffmpeg -i in.mkv -c:"),
+        ["a", "d", "s", "v"]
+    );
+    assert_eq!(
+        offered(FFMPEG, "ffmpeg -i in.mkv -c:a "),
+        ["aac", "libmp3lame", "libopus"]
+    );
+    assert_eq!(
+        offered(FFMPEG, "ffmpeg -i in.mkv out."),
+        ["mp3", "mp4", "webm"]
+    );
+    assert_eq!(
+        offered(FFMPEG, "ffmpeg -i in.mkv -f mp4 -mov"),
+        ["-movflags"]
+    );
+    assert!(!offered(FFMPEG, "ffmpeg -i in.mkv -f webm -mov").contains(&"-movflags".to_owned()));
+    // The whole line is read: the output file right of the cursor narrows the codecs.
+    assert_eq!(
+        previewed(FFMPEG, "ffmpeg -i in.mkv -c:v ⌶ out.webm"),
+        ["libvpx-vp9"]
+    );
+    assert_eq!(
+        previewed(FFMPEG, "ffmpeg -i in.mkv -c:a ⌶ my.song.mp3"),
+        ["libmp3lame"]
+    );
+    let why = why(FFMPEG, "ffmpeg -i in.mkv -c:v ⌶ out.webm");
+    assert!(
+        why.contains("ff-codecs.codec where stream=v, stream=v, ext=webm"),
+        "{why}"
+    );
+}
+
+#[test]
+fn ps_readings_join_by_list_membership() {
+    assert_eq!(offered(PS, "ps -u alice -p "), ["42", "43"]);
+    assert_eq!(offered(PS, "ps -u alice,bob -p "), ["42", "43", "77"]);
+    assert_eq!(offered(PS, "ps aux "), ["1", "42", "43", "77"]);
+    assert_eq!(offered(PS, "ps -"), ["-e", "-f", "-p", "-u"]);
+    let why = why(PS, "ps -");
+    assert!(why.contains("reading 1 of 2"), "{why}");
+}
+
+#[test]
+fn iptables_sections() {
+    assert_eq!(offered(IPTABLES, "iptables -t nat -A "), ["PREROUTING"]);
+    assert_eq!(offered(IPTABLES, "iptables -m "), ["state"]);
+    assert_eq!(
+        offered(IPTABLES, "iptables -m state --state NEW,"),
+        ["ESTABLISHED", "INVALID", "NEW", "RELATED"]
+    );
+    assert_eq!(offered(IPTABLES, "iptables -p tcp --dp"), ["--dport"]);
+    assert!(offered(IPTABLES, "iptables --dp").is_empty());
+}
+
+#[test]
+fn git_refs_aliases_and_rules() {
+    assert_eq!(offered(GIT, "git switch "), ["dev", "main"]);
+    assert_eq!(offered(GIT, "git co "), ["dev", "main", "v1.0"]);
+    assert_eq!(offered(GIT, "git sw d"), ["dev"]);
+    assert_eq!(offered(GIT, "git -C . switch d"), ["dev"]);
+    assert_eq!(
+        offered(GIT, "git switch -c x --"),
+        ["--no-track", "--track"]
+    );
+    assert_eq!(offered(GIT, "git "), ["checkout", "switch"]);
+}
+
+#[test]
+fn jq_keys_come_from_the_file_right_of_the_cursor() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let file = dir.path().join("data.json");
+    std::fs::write(&file, r#"{"name": "nu", "version": 1}"#).expect("written");
+    let line = format!("jq .⌶ {}", file.display());
+    assert_eq!(previewed(JQ, &line), ["name", "version"]);
+}
+
+#[test]
+fn tmux_formats_targets_and_command_lists() {
+    assert_eq!(offered(TMUX, "tmux neww -t work:"), ["1", "2"]);
+    assert_eq!(offered(TMUX, "tmux neww -t "), ["play", "work"]);
+    assert_eq!(offered(TMUX, "tmux new-w -"), ["-F", "-d", "-t"]);
+    assert_eq!(
+        offered(TMUX, "tmux neww -d ';' split-window -"),
+        ["-h", "-t"]
+    );
+    assert_eq!(
+        offered(TMUX, "tmux neww -F \"#{?#{==:#{pane_c"),
+        ["pane_current_command"]
+    );
+}
+
+#[test]
+fn databricks_clusters_from_json_by_profile() {
+    assert_eq!(
+        offered(DATABRICKS, "databricks --profile work clusters start "),
+        ["c1"]
+    );
+    assert!(offered(DATABRICKS, "databricks clusters start ").is_empty());
+    assert_eq!(offered(DATABRICKS, "databricks -p "), ["home", "work"]);
+}
+
+#[test]
+fn cargo_toolchains_and_binaries() {
+    assert_eq!(offered(CARGO, "cargo +n"), ["nightly"]);
+    assert_eq!(offered(CARGO, "cargo +nightly run --bin "), ["app", "tool"]);
+}
+
+#[test]
+fn kubectl_names_by_kind_and_namespace() {
+    assert_eq!(offered(KUBECTL, "kubectl -n kube-system get pod/"), ["dns"]);
+    assert_eq!(offered(KUBECTL, "kubectl get pod/"), ["web-1", "web-2"]);
+    assert_eq!(offered(KUBECTL, "kubectl get s"), ["svc"]);
+}
+
+#[test]
+fn find_expressions() {
+    assert_eq!(offered(FIND, "find . -ty"), ["-type"]);
+    assert_eq!(offered(FIND, "find . -type "), ["d", "f", "l"]);
+    let flags = ["-delete", "-exec", "-name", "-newer", "-print", "-type"];
+    assert_eq!(offered(FIND, "find . '(' -name x -o -"), flags);
+}
+
+#[test]
+fn dd_operands() {
+    assert_eq!(
+        offered(DD, "dd if=x status="),
+        ["none", "noxfer", "progress"]
+    );
+    let operands = offered(DD, "dd ");
+    for operand in ["bs=", "if=", "of=", "status="] {
+        assert!(
+            operands.iter().any(|o| o.trim_matches('\'') == operand),
+            "{operands:?}"
+        );
+    }
+}
+
+/// A bare `@name` in a declared extern is a provider whose records offer `value`, as a custom
+/// completer's do; an extern that uses nothing of the language keeps its own completer.
+#[test]
+fn bare_providers_and_classic_externs() {
+    let source = r#"
+        def modes [] { [{value: fast, description: quick} {value: slow, description: careful}] }
+        def classic [] { [from-completer] }
+        extern tool [--mode: string@modes, -v*]
+        extern plain [--mode: string@classic]
+    "#;
+    assert_eq!(offered(source, "tool --mode "), ["fast", "slow"]);
+    assert_eq!(offered(source, "plain --mode "), ["from-completer"]);
+    assert!(why(source, "plain --mode ").contains("no declared completion spec"));
+}

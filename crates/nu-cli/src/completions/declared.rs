@@ -1,19 +1,23 @@
-//! Bridge between `nu-completion` (`export complete`, `export syntax`, `@complete spec`,
-//! shipped wrapper specs, world inventory, and `by <cmd>` dynamic providers) and Nushell's
-//! completion engine + `completion` CLI commands.
+//! Bridge between `nu-completion` (`extern`s written in the completion language, `export
+//! complete`, `export syntax`, `@complete spec`, shipped wrapper specs, world inventory, and
+//! the Nu commands that provide values) and Nushell's completion engine + `completion` CLI
+//! commands.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use nu_completion::{
-    Admission, Answer, Asked, Atom, Catalog, Found, Grammar, Inventory, Relation, Router, Spec,
-    World,
+    Admission, Answer, Asked, Atom, Catalog, Found, Freshness, Grammar, Inventory, Provided,
+    Relation, Router, Spec, Table, World,
 };
 use nu_engine::eval_ir_call;
-use nu_parser::cursor::{self, Wants};
+use nu_parser::{
+    cursor::{self, Wants},
+    extern_spec::{DeclaredExterns, table_of_value},
+};
 use nu_protocol::{
-    PipelineData, Span, Value,
+    DeclId, PipelineData, Span, Value,
     engine::{EngineState, Stack, StateWorkingSet},
     ir,
 };
@@ -220,13 +224,16 @@ impl Drop for ProviderSlot {
 }
 
 /// A [`Catalog`] implementation backed by the live [`EngineState`], [`StateWorkingSet`],
-/// [`Inventory`], shipped wrapper specs, and `@non-destructive` Nu provider commands.
+/// [`Inventory`], shipped wrapper specs, `extern`s written in the completion language, and the
+/// Nu commands that provide their values.
 pub(crate) struct NuCatalog<'a> {
     engine_state: &'a EngineState,
     working_set: &'a StateWorkingSet<'a>,
     stack: &'a Stack,
     specs: Vec<Arc<Spec>>,
     user_commands: HashSet<String>,
+    /// The providers the lowered `extern`s name, by the name they name them.
+    providers: HashMap<String, DeclId>,
     published: nu_completion::Published,
     /// The commandline up to the cursor, which a provider that declares `buffer` is handed.
     buffer: &'a str,
@@ -253,7 +260,19 @@ impl<'a> NuCatalog<'a> {
                 by_route.insert(spec.route().to_vec(), Arc::clone(spec));
             }
         }
-        let specs = by_route.into_values().collect();
+        // `extern`s written in the completion language replace any other spec of their
+        // command; their readings share routes, so they are not keyed by route.
+        let declared = DeclaredExterns::of(working_set);
+        let mut specs: Vec<Arc<Spec>> = by_route
+            .into_values()
+            .filter(|spec| !(spec.route().first()).is_some_and(|head| declared.covers(head)))
+            .collect();
+        for spec in &declared.specs {
+            if let Some(first) = spec.route().first() {
+                user_commands.insert(first.clone());
+            }
+        }
+        specs.extend(declared.specs);
         let published = engine_state.inventory.snapshot();
         Self {
             engine_state,
@@ -261,9 +280,71 @@ impl<'a> NuCatalog<'a> {
             stack,
             specs,
             user_commands,
+            providers: declared.providers,
             published,
             buffer: "",
         }
+    }
+
+    /// Run the provider `name` with the parameters `bind` gives it, within the provider
+    /// budget, returning what its pipeline ends in.
+    fn run_provider(
+        &self,
+        decl_id: DeclId,
+        asked: &Asked<'_>,
+        bind: impl FnOnce(&mut ir::CallBuilder, &mut Stack, &nu_protocol::Signature, Span)
+        + Send
+        + 'static,
+    ) -> Option<Value> {
+        if PROVIDER_RUNNING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= PROVIDER_LIMIT {
+            PROVIDER_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        let guard = ProviderSlot;
+        let signature = self.working_set.get_decl(decl_id).signature();
+        let mut engine = self.engine_state.clone();
+        let _ = engine.merge_delta(self.working_set.delta.clone());
+        let interrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        engine.set_signals(nu_protocol::Signals::new(Arc::clone(&interrupt)));
+        let mut stack = self.stack.clone();
+        // A call that names its directory (`git -C sub add`) is asked about in it.
+        if let Some(dir) = asked.cwd
+            && let Ok(cwd) = self.engine_state.cwd(Some(&stack))
+        {
+            let dir = nu_path::expand_path_with(dir, &cwd, true);
+            if dir.is_dir() {
+                stack.add_env_var(
+                    "PWD".into(),
+                    Value::string(dir.to_string_lossy(), Span::unknown()),
+                );
+            }
+        }
+        let result = crate::completions::host::run_with_timeout(
+            "completion-provider",
+            crate::completions::host::budget(PROVIDER_BUDGET),
+            move || {
+                let _keep = guard;
+                crate::completions::catch_completion_panic(|| {
+                    let span = Span::unknown();
+                    let mut call = ir::Call::build(decl_id, span);
+                    bind(&mut call, &mut stack, &signature, span);
+                    eval_ir_call(&engine, &mut stack, call, PipelineData::empty())
+                })
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|out| out.into_value(Span::unknown()).ok())
+            },
+        );
+        if result.is_none() {
+            interrupt.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        result.flatten()
+    }
+
+    /// The provider an `extern` names `name`: the declaration it was lowered with, else the
+    /// command of that name in scope.
+    fn provider(&self, name: &str) -> Option<DeclId> {
+        (self.providers.get(name).copied()).or_else(|| self.working_set.find_decl(name.as_bytes()))
     }
 
     /// The catalog, handing providers that declare `buffer` the commandline up to the cursor.
@@ -351,62 +432,43 @@ impl Catalog for NuCatalog<'_> {
         if !safe {
             return None;
         }
-        if PROVIDER_RUNNING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= PROVIDER_LIMIT {
-            PROVIDER_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            return None;
-        }
-        let guard = ProviderSlot;
-        let signature = decl.signature();
         let inputs = inputs.to_vec();
         let inputs_asked = asked_inputs(asked, self.buffer);
-        let mut engine = self.engine_state.clone();
-        let _ = engine.merge_delta(self.working_set.delta.clone());
-        let interrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        engine.set_signals(nu_protocol::Signals::new(Arc::clone(&interrupt)));
-        let mut stack = self.stack.clone();
-        // A call that names its directory (`git -C sub add`) is asked about in it.
-        if let Some(dir) = asked.cwd
-            && let Ok(cwd) = self.engine_state.cwd(Some(&stack))
-        {
-            let dir = nu_path::expand_path_with(dir, &cwd, true);
-            if dir.is_dir() {
-                stack.add_env_var(
-                    "PWD".into(),
-                    Value::string(dir.to_string_lossy(), Span::unknown()),
-                );
-            }
-        }
-        let result = crate::completions::host::run_with_timeout(
-            "completion-provider",
-            crate::completions::host::budget(PROVIDER_BUDGET),
-            move || {
-                let _keep = guard;
-                crate::completions::catch_completion_panic(|| {
-                    let span = Span::unknown();
-                    let mut call = ir::Call::build(decl_id, span);
-                    bind_inputs(
-                        &mut call,
-                        &mut stack,
-                        &signature,
-                        &inputs,
-                        &inputs_asked,
-                        span,
-                    );
-                    eval_ir_call(&engine, &mut stack, call, PipelineData::empty())
-                })
-                .ok()
-                .and_then(Result::ok)
-                .and_then(|out| out.into_value(Span::unknown()).ok())
-                .map(extract_items)
-            },
-        );
-        match result {
-            Some(items) => items,
-            None => {
-                interrupt.store(true, std::sync::atomic::Ordering::Relaxed);
-                None
-            }
-        }
+        let value = self.run_provider(decl_id, asked, move |call, stack, signature, span| {
+            bind_inputs(call, stack, signature, &inputs, &inputs_asked, span)
+        })?;
+        Some(extract_items(value))
+    }
+
+    fn provide_table(
+        &self,
+        name: &str,
+        params: &[(String, Vec<String>)],
+        asked: &Asked<'_>,
+    ) -> Option<Provided> {
+        let decl_id = self.provider(name)?;
+        let params = params.to_vec();
+        let inputs_asked = asked_inputs(asked, self.buffer);
+        let value = self.run_provider(decl_id, asked, move |call, stack, signature, span| {
+            bind_params(call, stack, signature, &params, &inputs_asked, span)
+        })?;
+        Some(Provided {
+            table: Arc::new(table_of_answer(value)?),
+            freshness: Freshness::Fresh,
+        })
+    }
+
+    /// `@expand PROVIDER`: the provider is handed the word as its parameter `word` if it
+    /// declares one, and answers the words it stands for, or a table of `name` and `expansion`
+    /// (or a record by name) from which the word's row is taken.
+    fn expand(&self, provider: &str, word: &str) -> Option<Vec<String>> {
+        let decl_id = self.provider(provider)?;
+        let params = vec![("word".to_owned(), vec![word.to_owned()])];
+        let asked = Asked::default();
+        let value = self.run_provider(decl_id, &asked, move |call, stack, signature, span| {
+            bind_params(call, stack, signature, &params, &[], span)
+        })?;
+        expansion_of(value, word)
     }
 
     /// A provider handed the token, by declaring `token`, narrows its answer itself.
@@ -532,6 +594,117 @@ fn bind_inputs(
             Some(shape) => {
                 call.add_named(stack, &flag.long, &short, span, value_for(shape, val));
             }
+        }
+    }
+}
+
+/// Hand a provider the values the line gives its parameters, by name: a list parameter takes
+/// every value, any other the last; a switch is set by `true`. What it is `asked` goes to the
+/// parameters `token`, `place` and `buffer` it declares.
+fn bind_params(
+    call: &mut ir::CallBuilder,
+    stack: &mut Stack,
+    signature: &nu_protocol::Signature,
+    params: &[(String, Vec<String>)],
+    asked: &[(&'static str, Value)],
+    span: Span,
+) {
+    use nu_protocol::SyntaxShape;
+    let value_of = |shape: &SyntaxShape, values: &[String]| match shape {
+        SyntaxShape::List(_) => Value::list(
+            values.iter().map(|v| Value::string(v, span)).collect(),
+            span,
+        ),
+        SyntaxShape::Boolean => Value::bool(values.last().is_some_and(|v| v == "true"), span),
+        SyntaxShape::Int => (values.last())
+            .and_then(|v| v.parse().ok())
+            .map_or_else(|| Value::nothing(span), |v| Value::int(v, span)),
+        _ => values
+            .last()
+            .map_or_else(|| Value::nothing(span), |v| Value::string(v, span)),
+    };
+    let given = |name: &str| {
+        (params.iter())
+            .find(|(key, values)| key == name && !values.is_empty())
+            .map(|(_, values)| values.as_slice())
+    };
+    let positionals: Vec<&nu_protocol::PositionalArg> = (signature.required_positional.iter())
+        .chain(&signature.optional_positional)
+        .collect();
+    let value_for = |positional: &nu_protocol::PositionalArg| match given(&positional.name) {
+        Some(values) => Some(value_of(&positional.shape, values)),
+        None => (asked.iter())
+            .find(|(key, _)| *key == positional.name)
+            .map(|(_, val)| val.clone()),
+    };
+    // A missing value before a given one is `null`; none is passed after the last given one.
+    let last = positionals.iter().rposition(|p| value_for(p).is_some());
+    for positional in positionals.iter().take(last.map_or(0, |last| last + 1)) {
+        let val = value_for(positional).unwrap_or_else(|| Value::nothing(span));
+        call.add_positional(stack, span, val);
+    }
+    if let Some(rest) = &signature.rest_positional
+        && let Some(values) = given(&rest.name)
+    {
+        for value in values {
+            call.add_positional(stack, span, Value::string(value, span));
+        }
+    }
+    for flag in &signature.named {
+        let short = flag.short.map(String::from).unwrap_or_default();
+        let name = if flag.long.is_empty() {
+            &short
+        } else {
+            &flag.long
+        };
+        let Some(values) = given(name) else {
+            continue;
+        };
+        match &flag.arg {
+            None if values.last().is_some_and(|v| v == "true") => {
+                call.add_flag(stack, &flag.long, &short, span);
+            }
+            None => {}
+            Some(shape) => {
+                call.add_named(stack, &flag.long, &short, span, value_of(shape, values));
+            }
+        }
+    }
+}
+
+/// The table a provider answered: its rows, or a custom completer's `completions`.
+fn table_of_answer(value: Value) -> Option<Table> {
+    match value {
+        Value::Record { val, .. } if val.contains("completions") => {
+            table_of_answer(val.into_owned().remove("completions")?)
+        }
+        value => table_of_value(&value),
+    }
+}
+
+/// The words `word` stands for, by what an expanding provider answered.
+fn expansion_of(value: Value, word: &str) -> Option<Vec<String>> {
+    let words =
+        |text: &str| -> Vec<String> { text.split_whitespace().map(str::to_owned).collect() };
+    match value {
+        Value::String { val, .. } => Some(words(&val)),
+        Value::Record { val, .. } => Some(words(&val.get(word)?.coerce_str().ok()?)),
+        Value::List { vals, .. } if vals.iter().all(|v| matches!(v, Value::String { .. })) => Some(
+            vals.iter()
+                .filter_map(|v| v.coerce_str().ok())
+                .map(|s| s.into_owned())
+                .collect(),
+        ),
+        value => {
+            let table = table_of_value(&value)?;
+            let (name, expansion) = match table.columns() {
+                [first, second, ..] if table.column("name").is_none() => {
+                    (first.clone(), second.clone())
+                }
+                _ => ("name".to_owned(), "expansion".to_owned()),
+            };
+            let row = (table.rows().iter()).find(|row| table.cell(row, &name) == Some(word))?;
+            Some(words(table.cell(row, &expansion)?))
         }
     }
 }

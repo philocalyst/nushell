@@ -1,5 +1,6 @@
 mod answers;
 mod closure_values;
+mod completion_language;
 mod declared;
 mod delegation;
 mod git_scripts;
