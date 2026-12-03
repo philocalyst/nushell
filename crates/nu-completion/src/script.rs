@@ -144,9 +144,37 @@ pub fn encode_for_quoting(value: &str, quoting: Quoting) -> Option<String> {
             }
             Some(out)
         }
+        // `=` is literal inside a word (`status=none`, `ControlMaster=`); only a word that is an
+        // operator as a whole (`=`, `==`, `!=`, `+=`) needs quotes.
         Quoting::Bare => {
-            let special = |c: char| c.is_whitespace() || "'\"\\$`;|&<>()#*?[]{}~=".contains(c);
-            (!value.chars().any(special)).then(|| value.to_owned())
+            let special = |c: char| c.is_whitespace() || "'\"\\$`;|&<>()#*?[]{}~".contains(c);
+            let operator = value.contains('=') && value.chars().all(|c| "=!~+*/".contains(c));
+            (!operator && !value.chars().any(special)).then(|| value.to_owned())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Quoting, encode_for_quoting};
+
+    #[test]
+    fn an_equals_sign_inside_a_bare_word_is_literal() {
+        assert_eq!(
+            encode_for_quoting("status=", Quoting::Bare).as_deref(),
+            Some("status=")
+        );
+        assert_eq!(
+            encode_for_quoting("a=b", Quoting::Bare).as_deref(),
+            Some("a=b")
+        );
+        for operator in ["=", "==", "!=", "+=", "=~"] {
+            assert_eq!(
+                encode_for_quoting(operator, Quoting::Bare),
+                None,
+                "{operator}"
+            );
+        }
+        assert_eq!(encode_for_quoting("a b", Quoting::Bare), None);
     }
 }
