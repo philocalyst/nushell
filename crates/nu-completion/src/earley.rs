@@ -754,10 +754,15 @@ impl<'g> Compiled<'g> {
         }
     }
 
-    /// Whether `term` is a free word among words, which yields to structure the same way.
+    /// Whether `term` is a free word among words, which yields to structure the same way: a
+    /// free hole, or one whose rule begins with no literal (`out: [text "." ext]`).
     fn is_free_word(&self, term: Term<'g>) -> bool {
         self.mode == Granularity::Words
-            && matches!(term, Term::Hole(h) if self.grammar.hole(h).lexeme == Lexeme::Free)
+            && matches!(term, Term::Hole(h) if match &self.grammar.hole(h).lexeme {
+                Lexeme::Free => true,
+                Lexeme::Seq(rule) => self.grammar.leading_literal(*rule).is_none(),
+                _ => false,
+            })
     }
 
     fn first_of_term(&self, term: Term<'g>) -> First<'g> {
@@ -983,12 +988,11 @@ impl<'g, 'i> Chart<'g, 'i> {
                 match prod.rhs.get(item.dot as usize).copied() {
                     None => self.complete(i, k, &item)?,
                     Some(Sym::Nt(nt)) => self.predict(i, k, &item, nt)?,
+                    Some(Sym::T(term)) if self.c.is_free(term) || self.c.is_free_word(term) => {
+                        free.push((item.clone(), term));
+                    }
                     Some(Sym::T(term)) => {
-                        if self.c.is_free(term) || self.c.is_free_word(term) {
-                            free.push((item.clone(), term));
-                        } else {
-                            self.scan(i, &item, term)?;
-                        }
+                        self.scan(i, &item, term)?;
                         self.inject(i, &item, term)?;
                     }
                 }
@@ -996,6 +1000,7 @@ impl<'g, 'i> Chart<'g, 'i> {
             }
             for (item, term) in free {
                 self.scan(i, &item, term)?;
+                self.inject(i, &item, term)?;
             }
         }
         Ok(())
@@ -1137,18 +1142,43 @@ impl<'g, 'i> Chart<'g, 'i> {
     /// Whether some item of the set at `at` reads a literal or flag that the input there begins
     /// with: free text does not begin where structure does (`#{` opens an expression).
     fn structure_at(&self, at: usize) -> bool {
+        self.structure(at).any(|lit| match self.input {
+            Input::Chars(s) => {
+                s[at..].starts_with(lit) && at_boundaries(s, at, at + lit.len(), lit)
+            }
+            Input::Words(words) => words.get(at).copied().flatten() == Some(lit),
+        })
+    }
+
+    /// Whether the word typed at the cursor in set `at` is written toward structure: a prefix
+    /// of a literal or flag that may come there (`-mov` of `-movflags`), or begins with the
+    /// literal a glued word begins with (`-c:` of `-c:<stream>`).
+    fn toward_structure(&self, at: usize, typed: &str) -> bool {
+        let words = matches!(self.input, Input::Words(_));
         let grammar = self.c.grammar;
-        self.sets[at].items.iter().any(|item| {
-            let lit = match self.c.prods[item.prod as usize].rhs.get(item.dot as usize) {
-                Some(Sym::T(Term::Lit(lit))) => *lit,
-                Some(Sym::T(Term::Flag(flag))) => grammar.flag(*flag).spelling.as_str(),
-                _ => return false,
-            };
-            match self.input {
-                Input::Chars(s) => {
-                    s[at..].starts_with(lit) && at_boundaries(s, at, at + lit.len(), lit)
-                }
-                Input::Words(words) => words.get(at).copied().flatten() == Some(lit),
+        let glued = self.sets[at].items.iter().any(|item| {
+            match self.c.prods[item.prod as usize].rhs.get(item.dot as usize) {
+                Some(Sym::T(Term::Hole(hole))) => match &grammar.hole(*hole).lexeme {
+                    Lexeme::Seq(rule) => (grammar.leading_literal(*rule))
+                        .is_some_and(|lit| typed.starts_with(lit) || lit.starts_with(typed)),
+                    _ => false,
+                },
+                _ => false,
+            }
+        });
+        words
+            && !typed.is_empty()
+            && (glued || self.structure(at).any(|lit| lit.starts_with(typed)))
+    }
+
+    /// The literals and flag spellings the items of set `at` expect next.
+    fn structure(&self, at: usize) -> impl Iterator<Item = &'g str> + '_ {
+        let grammar = self.c.grammar;
+        self.sets[at].items.iter().filter_map(move |item| {
+            match self.c.prods[item.prod as usize].rhs.get(item.dot as usize) {
+                Some(Sym::T(Term::Lit(lit))) => Some(*lit),
+                Some(Sym::T(Term::Flag(flag))) => Some(grammar.flag(*flag).spelling.as_str()),
+                _ => None,
             }
         })
     }
@@ -1271,6 +1301,11 @@ impl<'g, 'i> Chart<'g, 'i> {
                         // A word that is structure here (`-type` of `find [...start: path,
                         // ...expr: find-expr]`) is no free word.
                         (Lexeme::Free, Some(_)) if self.structure_at(at) => Vec::new(),
+                        (Lexeme::Seq(_), Some(_))
+                            if self.c.is_free_word(term) && self.structure_at(at) =>
+                        {
+                            Vec::new()
+                        }
                         (_, None) | (Lexeme::Free, _) => vec![(at + 1, whole(hole))],
                         (Lexeme::Int, Some(w)) if is_int(w) => vec![(at + 1, whole(hole))],
                         (Lexeme::OneOf(ws), Some(w)) if ws.iter().any(|x| x == w) => {
@@ -1394,6 +1429,10 @@ impl<'g, 'i> Chart<'g, 'i> {
         let Some(typed) = self.typed(at) else {
             return Ok(());
         };
+        // A word typed toward structure (`-mov` of `-movflags`) is not free text too.
+        if self.c.is_free_word(term) && self.toward_structure(at, typed) {
+            return Ok(());
+        }
         let Some(expect) = self.expect(item, term, typed) else {
             return Ok(());
         };
