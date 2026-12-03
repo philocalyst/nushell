@@ -6,7 +6,7 @@
 use crate::{
     earley::Granularity,
     grammar::{Alphabet, Grammar, Pool},
-    scan::{Kind, Scan, is_dashed, spelling_of},
+    scan::{Kind, Scan, is_leader, spelling_of, starts_option},
     script::{Quoting, encode_for_quoting, split_simple_command},
     spec::{Domain, Lookup, Mount, Provider, RouteKey, RuleKind, SlotKind, Spec},
     table::Table,
@@ -810,7 +810,10 @@ impl<'a> Router<'a> {
                 }
             }
         }
-        if !root_claims_hole && !selectors.is_empty() && !is_dashed(typed) && typed != "-" {
+        let option_like = |word: &str| {
+            (family.iter()).any(|s| starts_option(s, word) || is_leader(s, word)) || word == "-"
+        };
+        if !root_claims_hole && !selectors.is_empty() && !option_like(typed) {
             let mut key = vec![head.to_owned()];
             for w in words.iter().take(hole).skip(sub_start).flatten() {
                 key.push((*w).to_owned());
@@ -941,7 +944,7 @@ impl<'a> Router<'a> {
             Some((Kind::Tail { slot }, _)) => {
                 // `sudo`/`env`: if the cursor is right on the first word of the command tail and
                 // typing `-`, offer wrapper options when options are still allowed.
-                if value == "-" && scan.options_allowed_at_hole {
+                if is_leader(spec, value) && scan.options_allowed_at_hole {
                     self.answer_options(spec, atoms, scan, hole, at, fits, sections);
                 } else {
                     self.answer_tail(
@@ -1061,7 +1064,7 @@ impl<'a> Router<'a> {
                 );
             }
             Some((Kind::Positional { slot: Some(slot) }, _)) => {
-                if value == "-" && scan.options_allowed_at_hole {
+                if is_leader(spec, value) && scan.options_allowed_at_hole {
                     self.answer_options(spec, atoms, scan, hole, at, fits, sections);
                 } else {
                     self.answer_value(
@@ -1084,13 +1087,13 @@ impl<'a> Router<'a> {
             }
             Some((Kind::Option { .. } | Kind::Name, _)) => {
                 self.answer_options(spec, atoms, scan, hole, at, fits, sections);
-                self.answer_dashed_by_provider(
+                self.answer_option_word_as_value(
                     spec, atoms, words, scan, hole, at, inherited, fits, depth, sections,
                 );
             }
-            Some((Kind::Unproved, _)) if is_dashed(value) => {
+            Some((Kind::Unproved, _)) if starts_option(spec, value) => {
                 self.answer_options(spec, atoms, scan, hole, at, fits, sections);
-                self.answer_dashed_by_provider(
+                self.answer_option_word_as_value(
                     spec, atoms, words, scan, hole, at, inherited, fits, depth, sections,
                 );
             }
@@ -1185,13 +1188,15 @@ impl<'a> Router<'a> {
                 continue;
             }
             // Match either long (`--foo`) or short (`-f`): a lone `-` starts either, so both are
-            // offered; past it, the first spelling that fits, long before short.
-            let spellings = [Some(slot.name.as_str()), slot.short.as_deref()];
+            // offered; past it, the first spelling that fits, long before short. A glued
+            // spelling is offered as what it begins with (`-I` of `-I<dir>`).
+            let lead = (slot.glued).and_then(|id| spec.sequences().leading_literal(id));
+            let spellings = [lead.or(Some(slot.name.as_str())), slot.short.as_deref()];
             let mut fitting = spellings.into_iter().flatten().filter(|s| {
                 if typed.starts_with("--") {
                     s.starts_with("--") && fits(typed, s)
                 } else {
-                    typed == "-" || fits(typed, s)
+                    (typed == "-" && s.starts_with('-')) || fits(typed, s)
                 }
             });
             let chosen: Vec<&str> = match typed {
@@ -1274,11 +1279,13 @@ impl<'a> Router<'a> {
         }
     }
 
-    /// A dashed word where the next positional is answered by a provider handed the token: the
-    /// provider reads what is typed itself, so it may know options the spec doesn't (the flags
-    /// of the command an alias stands for), and answers beside the spec's own.
+    /// A word written like an option that the next positional may also take, answered beside
+    /// the options: where a provider handed the token answers it (it reads what is typed itself,
+    /// so it may know options the spec doesn't, the flags of the command an alias stands for),
+    /// or where the word begins with other punctuation than `-` (`/` of a path where `/MIR` is
+    /// an option).
     #[allow(clippy::too_many_arguments)]
-    fn answer_dashed_by_provider(
+    fn answer_option_word_as_value(
         &self,
         spec: &Spec,
         atoms: &[Atom<'_>],
@@ -1305,7 +1312,7 @@ impl<'a> Router<'a> {
             spec.domain(slot),
             Some(Domain::Provider(provider)) if self.catalog.narrows(&provider.command)
         );
-        if narrows {
+        if narrows || !words[hole].is_some_and(|w| w.starts_with('-')) {
             let whole = 0..words[hole].map_or(0, str::len);
             self.answer_value(
                 spec,

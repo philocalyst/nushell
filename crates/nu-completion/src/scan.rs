@@ -321,7 +321,7 @@ impl Scan {
                     push(Kind::Operand { slot: opt }, whole);
                     continue;
                 }
-                let known = (said.filter(|w| lazy && !typing && is_dashed(w)))
+                let known = (said.filter(|w| lazy && !typing && starts_option(spec, w)))
                     .and_then(|w| spelled(spec, prof, w));
                 if let Some((parts, pend)) = known {
                     owed = pend.map(owe);
@@ -358,7 +358,11 @@ impl Scan {
             }
             match owed {
                 // `--files a b -x`: an option ends the words it takes.
-                Some((_, None)) if said.is_some_and(|w| w.starts_with('-')) => owed = None,
+                Some((_, None))
+                    if said.is_some_and(|w| starts_option(spec, w) || is_leader(spec, w)) =>
+                {
+                    owed = None
+                }
                 Some((slot, None)) => {
                     push(Kind::Operand { slot }, whole);
                     continue;
@@ -395,14 +399,24 @@ impl Scan {
                 Some("-") if prof.lexing.assignments && st.options && !typing => {
                     push(Kind::Terminator, whole);
                 }
-                // Typing `-` at option position is starting an option name, not a command/operand.
-                Some("-") if st.options && typing => {
+                // Typing `-` (or `+` where options begin so) at option position is starting an
+                // option name, not a command/operand.
+                Some(lead) if st.options && typing && is_leader(spec, lead) => {
                     push(Kind::Name, whole);
                 }
                 Some(opt) if st.options && prof.is_number_option(opt) => {
                     push(Kind::NumberOption, whole);
                 }
-                Some(opt) if st.options && is_dashed(opt) && !prof.is_number(opt) => {
+                // A word starting like a non-dashed option (`/MIR`) that names none is an operand
+                // (`/usr/bin`) unless it is being typed toward one.
+                Some(opt)
+                    if st.options
+                        && starts_option(spec, opt)
+                        && !prof.is_number(opt)
+                        && (opt.starts_with('-')
+                            || spelled(spec, prof, opt).is_some()
+                            || (typing && spellings(spec).any(|sp| sp.starts_with(opt)))) =>
+                {
                     match spelled(spec, prof, opt) {
                         Some((parts, pend)) => {
                             owed = pend.map(owe);
@@ -498,6 +512,42 @@ impl Scan {
 
 pub fn is_dashed(s: &str) -> bool {
     s.len() > 1 && s.starts_with('-')
+}
+
+/// How an option of `spec` may be spelled: its names and the literal a glued spelling begins
+/// with (`-I` of `-I<dir>`, `+` of `+<toolchain>`).
+pub fn spellings(spec: &Spec) -> impl Iterator<Item = &str> + '_ {
+    (spec.slots().iter())
+        .filter(|slot| slot.kind == SlotKind::Option)
+        .flat_map(|slot| {
+            let lead = slot
+                .glued
+                .and_then(|id| spec.sequences().leading_literal(id));
+            [Some(slot.name.as_str()), slot.short.as_deref(), lead]
+        })
+        .flatten()
+}
+
+/// Whether an option of `spec` may begin with `c`: `-`, or for an `extern` the punctuation
+/// another declared spelling begins with (`+sb`, `/MIR`, `+<toolchain>`).
+fn leads_options(spec: &Spec, c: char) -> bool {
+    c == '-'
+        || (spec.is_inferred()
+            && !c.is_alphanumeric()
+            && spellings(spec).any(|sp| sp.starts_with(c)))
+}
+
+/// Whether `word` is spelled like an option of `spec`: a dashed word, or one beginning with what
+/// another of its declared spellings begins with.
+pub fn starts_option(spec: &Spec, word: &str) -> bool {
+    let mut chars = word.chars();
+    chars.next().is_some_and(|c| leads_options(spec, c)) && chars.next().is_some()
+}
+
+/// Whether `word` is only what begins an option of `spec` (`-`, `+`).
+pub fn is_leader(spec: &Spec, word: &str) -> bool {
+    let mut chars = word.chars();
+    chars.next().is_some_and(|c| leads_options(spec, c)) && chars.next().is_none()
 }
 
 pub fn spelling_of(s: &str) -> &str {

@@ -1647,6 +1647,62 @@ mod tests {
         assert!(shelf.offered("databricks clusters start ⌶").is_empty());
     }
 
+    /// Options need not begin with `-`: `+<toolchain>` (cargo +nightly), `+sb`, `/MIR`; a word
+    /// starting so that names none is still an operand.
+    #[test]
+    fn options_may_begin_with_other_punctuation() {
+        let mut g = SeqGrammar::default();
+        let toolchain = hole(
+            &mut g,
+            Some("toolchain"),
+            Lexeme::Free,
+            Some(words(&["nightly", "stable"])),
+        );
+        let plus = g.anonymous(SeqAtom::Group(vec![SeqAtom::lit("+"), toolchain]));
+        let g = Arc::new(g);
+        let cargo = extern_(
+            "cargo",
+            vec![
+                Slot {
+                    glued: Some(plus),
+                    ..flag("+toolchain", None, false)
+                },
+                flag("--verbose", Some("-v"), false),
+            ],
+            Vec::new(),
+            ExternMeta::default(),
+            &g,
+        );
+        let build = extern_(
+            "cargo build",
+            vec![flag("--release", None, false)],
+            Vec::new(),
+            ExternMeta::default(),
+            &g,
+        );
+        let robocopy = extern_(
+            "robocopy",
+            vec![
+                flag("/MIR", None, false),
+                flag("/E", None, false),
+                Slot::valued("source", SlotKind::Optional),
+            ],
+            vec![(2, words(&["/src", "C:\\data"]))],
+            ExternMeta::default(),
+            &g,
+        );
+        let shelf = Shelf {
+            specs: vec![cargo, build, robocopy],
+            ..Shelf::default()
+        };
+        assert_eq!(shelf.offered("cargo +ni⌶"), ["nightly"]);
+        assert_eq!(shelf.offered("cargo +nightly b⌶"), ["build"]);
+        assert_eq!(shelf.offered("cargo -⌶"), ["--verbose", "-v"]);
+        assert_eq!(shelf.offered("robocopy /M⌶"), ["/MIR"]);
+        assert_eq!(shelf.offered("robocopy /⌶"), ["/E", "/MIR", "/src"]);
+        assert_eq!(shelf.offered("robocopy /MIR /s⌶"), ["/src"]);
+    }
+
     /// Labels declared on the line and not yet consumed.
     #[test]
     fn ledgers_offer_available_labels() {
