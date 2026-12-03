@@ -57,8 +57,8 @@ fn providers_are_handed_the_token_and_the_line() {
     assert_eq!(offered(source, "tool a b"), ["b-tool.a.b-8"]);
 }
 
-/// A provider handed the token may narrow its answer itself; what it gives is still matched
-/// against what is typed.
+/// A provider handed the token narrows its answer itself: what it gives is offered as it is,
+/// not matched against what is typed again.
 #[test]
 fn a_provider_handed_the_token_narrows_its_answer() {
     let source = "
@@ -70,7 +70,8 @@ fn a_provider_handed_the_token_narrows_its_answer() {
         ]
     ";
     assert_eq!(offered(source, "tool ba"), ["banana"]);
-    assert!(offered(source, "tool an").is_empty());
+    assert_eq!(offered(source, "tool an"), ["banana"]);
+    assert!(offered(source, "tool x").is_empty());
 }
 
 /// A call that names its directory (`git -C dir add`) runs its subcommand's providers there.
