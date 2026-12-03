@@ -16,6 +16,9 @@ use std::{
 /// pattern that matches below that directory (`**`, `*/x`) reads the tree below it, any other
 /// only what the directory holds.
 pub fn record_glob_read(engine_state: &EngineState, cwd: &Path, pattern: &str) {
+    if !engine_state.is_watching_file_reads() {
+        return;
+    }
     let mut base = PathBuf::new();
     let mut components = Path::new(pattern).components();
     let mut deep = false;
@@ -129,9 +132,11 @@ mod tests {
     use nu_protocol::engine::{FileRead, FileReads};
 
     #[test]
-    fn a_glob_read_is_deep_only_when_it_descends() {
+    fn a_glob_read_is_noted_only_while_watched_and_deep_only_when_it_descends() {
         let mut engine_state = EngineState::new();
         let cwd = Path::new("/work");
+        record_glob_read(&engine_state, cwd, "*.rs");
+        assert!(!engine_state.is_watching_file_reads());
         let reads = FileReads::default();
         engine_state.watch_file_reads(reads.clone());
         record_glob_read(&engine_state, cwd, "src/*.rs");

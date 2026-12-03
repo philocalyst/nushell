@@ -447,6 +447,12 @@ impl EngineState {
         }
     }
 
+    /// Whether anyone watches what this state's runs read, so commands need not work out what
+    /// they read when nobody does.
+    pub fn is_watching_file_reads(&self) -> bool {
+        self.file_reads.is_some()
+    }
+
     /// Merges a `StateDelta` onto the current state. These deltas come from a system, like the parser, that
     /// creates a new set of definitions and visible symbols in the current scope. We make this transactional
     /// as there are times when we want to run the parser and immediately throw away the results (namely:
