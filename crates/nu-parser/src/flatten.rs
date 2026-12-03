@@ -1,13 +1,15 @@
 use nu_protocol::{
-    DeclId, GetSpan, Span, SyntaxShape, VarId,
+    DeclId, ExternMeta, GetSpan, Span, SyntaxShape, VarId,
     ast::{
-        Argument, Block, Expr, Expression, ExternalArgument, ImportPatternMember, ListItem,
+        Argument, Block, Call, Expr, Expression, ExternalArgument, ImportPatternMember, ListItem,
         MatchPattern, PathMember, Pattern, Pipeline, PipelineElement, PipelineRedirection,
         RecordItem, RedirectionTarget,
     },
     engine::StateWorkingSet,
 };
 use std::fmt::{Display, Formatter, Result};
+
+mod sequence;
 
 #[derive(Debug, Eq, PartialEq, Ord, Clone, PartialOrd)]
 pub enum FlatShape {
@@ -228,8 +230,15 @@ fn flatten_expression_into(
 ) {
     match &expr.expr {
         Expr::AttributeBlock(ab) => {
+            let start = output.len();
             for attr in &ab.attributes {
                 flatten_expression_into(working_set, &attr.expr, output);
+            }
+            // The completion language's attributes name the extern's flags and providers.
+            if let Expr::Call(call) = &ab.item.expr
+                && let Some(meta) = extern_meta(call)
+            {
+                sequence::attributes(meta, &mut output[start..]);
             }
             flatten_expression_into(working_set, &ab.item, output);
         }
@@ -328,10 +337,19 @@ fn flatten_expression_into(
                 .chain(&signature.optional_positional);
 
             let arg_start = output.len();
+            let extern_meta = extern_meta(call);
             for arg in &call.arguments {
                 match arg {
                     Argument::Positional(positional) => {
                         let positional_arg = positional_args.next();
+                        // An extern's name written in the completion language is a route.
+                        if let Some(meta) = extern_meta
+                            && let Expr::String(_) = positional.expr
+                            && sequence::is_route_of(meta, positional.span)
+                        {
+                            output.extend(sequence::route(working_set, meta, positional.span));
+                            continue;
+                        }
                         let shape = positional_arg
                             .or(signature.rest_positional.as_ref())
                             .map(|arg| &arg.shape)
@@ -611,10 +629,24 @@ fn flatten_expression_into(
         }
         Expr::Keyword(kw) => {
             output.push((kw.span, FlatShape::Keyword));
-            flatten_expression_into(working_set, &kw.expr, output);
+            // The right-hand side of a `type` written in the completion language.
+            let written = matches!(kw.expr.expr, Expr::String(_))
+                .then(|| sequence::written_type(working_set, kw.expr.span))
+                .flatten();
+            match written {
+                Some(written) => output.extend(sequence::type_definition(
+                    working_set,
+                    &written,
+                    kw.expr.span,
+                )),
+                None => flatten_expression_into(working_set, &kw.expr, output),
+            }
         }
         Expr::Operator(_) => output.push((expr.span, FlatShape::Operator)),
-        Expr::Signature(_) => output.push((expr.span, FlatShape::Signature)),
+        Expr::Signature(signature) => match &signature.extern_meta {
+            Some(meta) => output.extend(sequence::extern_body(working_set, meta, expr.span)),
+            None => output.push((expr.span, FlatShape::Signature)),
+        },
         Expr::String(_) => output.push((expr.span, FlatShape::String)),
         Expr::RawString(_) => output.push((expr.span, FlatShape::RawString)),
         Expr::Table(table) => {
@@ -670,6 +702,15 @@ fn flatten_expression_into(
             }
         }
     }
+}
+
+/// The completion language's parts of the extern `call` declares, if it declares one.
+fn extern_meta(call: &Call) -> Option<&ExternMeta> {
+    call.positional_iter()
+        .find_map(|positional| match &positional.expr {
+            Expr::Signature(signature) => signature.extern_meta.as_deref(),
+            _ => None,
+        })
 }
 
 fn flatten_pattern_into(match_pattern: &MatchPattern, output: &mut Vec<(Span, FlatShape)>) {
