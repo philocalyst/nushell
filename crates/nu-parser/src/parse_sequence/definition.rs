@@ -269,17 +269,27 @@ pub(crate) fn predeclared_type(
     let errors = working_set.parse_errors.len();
     let definition = parse_type_definition(working_set, rhs);
     working_set.parse_errors.truncate(errors);
-    let mut alias = TypeAlias::new(name, definition.shape, statement);
-    alias.sequence = definition.sequence.map(Arc::new);
-    alias.completion = definition.completion;
-    alias
+    definition.alias(name, statement)
 }
 
 /// What the right-hand side of a `type` written in the completion language defines.
 pub(crate) struct TypeDefinition {
     pub shape: SyntaxShape,
-    pub sequence: Option<Sequence>,
+    pub sequence: Option<Arc<Sequence>>,
     pub completion: Option<Completion>,
+    /// The right-hand side as written.
+    pub written: Arc<Sequence>,
+}
+
+impl TypeDefinition {
+    /// The alias `name` this defines, declared by the statement at `span`.
+    pub fn alias(self, name: impl Into<String>, span: Span) -> TypeAlias {
+        let mut alias = TypeAlias::new(name, self.shape, span);
+        alias.sequence = self.sequence;
+        alias.completion = self.completion;
+        alias.written = Some(self.written);
+        alias
+    }
 }
 
 /// Parse the right-hand side of a `type` written in the completion language: alternatives
@@ -363,6 +373,7 @@ pub(crate) fn parse_type_definition(
             shape: nushell_shape(working_set, ty),
             completion: type_completion(working_set, ty),
             sequence: None,
+            written: Arc::new(sequence),
         };
     }
     let shape = match sequence.branches.as_slice() {
@@ -381,10 +392,12 @@ pub(crate) fn parse_type_definition(
         .flat_map(|branch| branch.elements.iter().cloned())
         .collect();
     check_declaration(working_set, &elements, None);
+    let sequence = Arc::new(sequence);
     TypeDefinition {
         shape,
-        sequence: Some(sequence),
+        sequence: Some(Arc::clone(&sequence)),
         completion: None,
+        written: sequence,
     }
 }
 

@@ -22,7 +22,7 @@ use itertools::Itertools;
 use nu_protocol::{
     CommandWideCompleter, CustomExample, DeclId, ExternMeta, FlagValue, FromValue, ParseError,
     PositionalArg, RefreshPolicy, Signature, Span, Spanned, SyntaxShape, Type, Value,
-    ast::{AttributeBlock, Call, Expr, Expression, Pipeline},
+    ast::{Argument, AttributeBlock, Call, Expr, Expression, Pipeline},
     category_from_string,
     engine::Command,
     engine::{CommandType, StateWorkingSet},
@@ -798,7 +798,7 @@ fn parse_extern_inner(
         return (garbage(working_set, Span::concat(spans)), None);
     }
 
-    let (call, call_span) = match find_keyword_decl(working_set, extern_call)
+    let (mut call, call_span) = match find_keyword_decl(working_set, extern_call)
         .or_else(|| working_set.permanent().find_decl(extern_call, &[]))
     {
         None => {
@@ -841,6 +841,8 @@ fn parse_extern_inner(
     };
 
     let mut result = None;
+    // The route and attributes read below, which the call's signature keeps for editors.
+    let mut written_meta = None;
 
     let (name_and_sig_exprs, body_expr) = {
         let mut positional_iter = call.positional_iter();
@@ -928,6 +930,7 @@ fn parse_extern_inner(
                     if strict {
                         check_strict(working_set, meta);
                     }
+                    written_meta = Some(meta.clone());
                     if let Some(mut earlier) = earlier {
                         if let Some(earlier_meta) = earlier.extern_meta.as_deref_mut() {
                             meta.readings = std::mem::take(&mut earlier_meta.readings);
@@ -1016,6 +1019,19 @@ fn parse_extern_inner(
                 "Could not get string from string expression".into(),
                 name_expr.span,
             ));
+        }
+    }
+
+    if let Some(meta) = written_meta {
+        let signature = (call.arguments.iter_mut()).find_map(|argument| match argument {
+            Argument::Positional(Expression {
+                expr: Expr::Signature(signature),
+                ..
+            }) => Some(signature),
+            _ => None,
+        });
+        if let Some(signature) = signature {
+            signature.extern_meta = Some(Box::new(meta));
         }
     }
 

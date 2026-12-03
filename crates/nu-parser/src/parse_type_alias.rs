@@ -8,7 +8,6 @@ use crate::{
     parse_shape_specs::{BUILTIN_TYPE_NAMES, parse_shape_name},
     parser::{ArgumentParsingLevel, CallKind, ParsedInternalCall, parse_internal_call},
 };
-use std::sync::Arc;
 
 use nu_protocol::{
     ParseError, Span, SyntaxShape, Type, TypeAlias, TypeAliasId,
@@ -163,8 +162,7 @@ pub fn parse_type_alias(
         return (garbage_pipeline(working_set, spans), None);
     }
 
-    let mut sequence = None;
-    let mut completion = None;
+    let mut definition = None;
     let (type_span, shape) = if type_spans.is_empty() {
         working_set.error(ParseError::MissingType(equals_span));
         (Span::point(equals_span.end), SyntaxShape::Any)
@@ -173,10 +171,10 @@ pub fn parse_type_alias(
         working_set.get_span_contents(Span::concat(type_spans)),
     ) {
         let type_span = Span::concat(type_spans);
-        let definition = parse_type_definition(working_set, type_span);
-        sequence = definition.sequence.map(Arc::new);
-        completion = definition.completion;
-        (type_span, definition.shape)
+        let parsed = parse_type_definition(working_set, type_span);
+        let shape = parsed.shape.clone();
+        definition = Some(parsed);
+        (type_span, shape)
     } else {
         // A generic type such as `record<a: int, b: string>` is split into several spans at its
         // spaces. Join them and read them again as one type, as a `let` annotation does.
@@ -211,13 +209,11 @@ pub fn parse_type_alias(
     };
 
     let statement_span = Span::concat(lite_command.command_parts());
-    let mut alias = TypeAlias::new(
-        String::from_utf8_lossy(&name).into_owned(),
-        shape,
-        call_span,
-    );
-    alias.sequence = sequence;
-    alias.completion = completion;
+    let alias_name = String::from_utf8_lossy(&name).into_owned();
+    let alias = match definition {
+        Some(definition) => definition.alias(alias_name, call_span),
+        None => TypeAlias::new(alias_name, shape, call_span),
+    };
     let predeclared = working_set
         .find_type_alias(&name)
         .filter(|id| id.get() >= working_set.permanent().num_type_aliases())

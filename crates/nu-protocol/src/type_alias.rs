@@ -31,6 +31,10 @@ pub struct TypeAlias {
     pub sequence: Option<Arc<Sequence>>,
     /// The `@source` written after a single type on the right (`type pid = int@procs.pid`).
     pub completion: Option<Completion>,
+    /// The right-hand side of an alias written in the completion language, as written, with
+    /// the span of every part: the [`sequence`](Self::sequence) of a sequence alias, or the one
+    /// hole `T@source`. Editors read it (highlighting, hover, go-to-definition).
+    pub written: Option<Arc<Sequence>>,
 }
 
 impl TypeAlias {
@@ -42,6 +46,7 @@ impl TypeAlias {
             span,
             sequence: None,
             completion: None,
+            written: None,
         }
     }
 }
