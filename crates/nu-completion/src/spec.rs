@@ -601,23 +601,32 @@ impl Spec {
     pub fn with_sections<'s>(&self, sections: impl IntoIterator<Item = &'s Spec>) -> Self {
         let mut out = self.clone();
         for section in sections {
+            // The section's sequences join the reading's, its ids moved along.
+            let shift = (!Arc::ptr_eq(&out.sequences, &section.sequences))
+                .then(|| Arc::make_mut(&mut out.sequences).absorb(&section.sequences));
             let mut moved = Vec::with_capacity(section.slots.len());
             for (i, slot) in section.slots.iter().enumerate() {
+                let mut slot = slot.clone();
+                let mut domain = section.domains[i].clone();
+                if let Some(shift) = shift {
+                    slot.glued = slot.glued.map(|id| shift.rule(id));
+                    domain = domain.map(|d| shift.domain(&d));
+                }
                 let same = (slot.kind == SlotKind::Option)
                     .then(|| out.option(&slot.name))
                     .flatten();
                 let at = match same {
                     Some(at) => {
-                        out.slots[at] = slot.clone();
+                        out.slots[at] = slot;
                         at
                     }
                     None => {
-                        out.slots.push(slot.clone());
+                        out.slots.push(slot);
                         out.domains.push(None);
                         out.slots.len() - 1
                     }
                 };
-                out.domains[at] = section.domains[i].clone();
+                out.domains[at] = domain;
                 moved.push(at);
             }
             for rule in &section.rules {

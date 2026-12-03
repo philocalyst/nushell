@@ -208,6 +208,56 @@ pub struct SeqGrammar {
     flags: Vec<SeqFlag>,
 }
 
+/// Where the rules, holes and flags of a grammar absorbed into another now are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shift {
+    rules: u32,
+    holes: u32,
+    flags: u32,
+}
+
+impl Shift {
+    pub fn rule(self, id: SeqId) -> SeqId {
+        SeqId(id.0 + self.rules)
+    }
+
+    pub fn hole(self, id: HoleId) -> HoleId {
+        HoleId(id.0 + self.holes)
+    }
+
+    pub fn flag(self, id: FlagId) -> FlagId {
+        FlagId(id.0 + self.flags)
+    }
+
+    /// `domain`, its sequence moved with the grammar.
+    pub fn domain(self, domain: &Domain) -> Domain {
+        match domain {
+            Domain::Sequence { id, granularity } => Domain::Sequence {
+                id: self.rule(*id),
+                granularity: *granularity,
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn atom(self, atom: &SeqAtom) -> SeqAtom {
+        let many = |items: &[SeqAtom]| items.iter().map(|a| self.atom(a)).collect();
+        match atom {
+            SeqAtom::Hole(id) => SeqAtom::Hole(self.hole(*id)),
+            SeqAtom::TypeRef(id) => SeqAtom::TypeRef(self.rule(*id)),
+            SeqAtom::Flag(id) => SeqAtom::Flag(self.flag(*id)),
+            SeqAtom::Group(items) => SeqAtom::Group(many(items)),
+            SeqAtom::Alt(items) => SeqAtom::Alt(many(items)),
+            SeqAtom::Optional(inner) => SeqAtom::Optional(Box::new(self.atom(inner))),
+            SeqAtom::Repeat { atom, min } => SeqAtom::Repeat {
+                atom: Box::new(self.atom(atom)),
+                min: *min,
+            },
+            other => other.clone(),
+        }
+    }
+}
+
 /// A parse gave up: the input or the chart grew past its bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Overflow;
@@ -248,6 +298,33 @@ impl SeqGrammar {
             body: Some(body),
         });
         SeqId(self.rules.len() as u32 - 1)
+    }
+
+    /// Append `other`'s rules, holes and flags, returning where its ids moved. Its named rules
+    /// keep their names; [`SeqGrammar::find`] still finds this grammar's first.
+    pub fn absorb(&mut self, other: &SeqGrammar) -> Shift {
+        let shift = Shift {
+            rules: self.rules.len() as u32,
+            holes: self.holes.len() as u32,
+            flags: self.flags.len() as u32,
+        };
+        self.rules.extend(other.rules.iter().map(|rule| SeqRule {
+            name: rule.name.clone(),
+            body: rule.body.as_ref().map(|b| shift.atom(b)),
+        }));
+        self.holes.extend(other.holes.iter().map(|hole| Hole {
+            name: hole.name.clone(),
+            lexeme: match &hole.lexeme {
+                Lexeme::Seq(id) => Lexeme::Seq(shift.rule(*id)),
+                other => other.clone(),
+            },
+            domain: hole.domain.as_ref().map(|d| shift.domain(d)),
+        }));
+        self.flags.extend(other.flags.iter().map(|flag| SeqFlag {
+            value: flag.value.map(|v| shift.hole(v)),
+            ..flag.clone()
+        }));
+        shift
     }
 
     pub fn find(&self, name: &str) -> Option<SeqId> {

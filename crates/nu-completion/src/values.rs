@@ -1703,6 +1703,62 @@ mod tests {
         assert_eq!(shelf.offered("robocopy /MIR /s⌶"), ["/src"]);
     }
 
+    /// A section's sequences come from its own grammar: their ids move into the reading's.
+    #[test]
+    fn sections_bring_their_own_sequences() {
+        let mut parent_g = SeqGrammar::default();
+        let port = hole(&mut parent_g, Some("port"), Lexeme::Int, None);
+        let port = parent_g.anonymous(port);
+        let parent_g = Arc::new(parent_g);
+        let parent = extern_(
+            "fw",
+            vec![
+                Slot {
+                    once: false,
+                    ..flag("--match", Some("-m"), true)
+                },
+                flag("--port", None, true),
+            ],
+            vec![(1, chars(port))],
+            ExternMeta::default(),
+            &parent_g,
+        );
+        let mut section_g = SeqGrammar::default();
+        let state = hole(
+            &mut section_g,
+            Some("state"),
+            Lexeme::OneOf(vec!["NEW".into(), "RELATED".into()]),
+            None,
+        );
+        let states = section_g.anonymous(SeqAtom::Group(vec![
+            state.clone(),
+            SeqAtom::star(SeqAtom::Group(vec![SeqAtom::lit(","), state])),
+        ]));
+        let meta = ExternMeta {
+            keys: vec![RouteKey::Flag {
+                name: "-m".into(),
+                value: Some("state".into()),
+            }],
+            ..ExternMeta::default()
+        };
+        let section = extern_(
+            "fw",
+            vec![flag("--state", None, true)],
+            vec![(0, chars(states))],
+            meta,
+            &Arc::new(section_g),
+        );
+        let shelf = Shelf {
+            specs: vec![parent, section],
+            ..Shelf::default()
+        };
+        assert_eq!(
+            shelf.offered("fw -m state --state NEW,⌶"),
+            ["NEW", "RELATED"]
+        );
+        assert_eq!(shelf.offered("fw -m state --port 2⌶"), Vec::<String>::new());
+    }
+
     /// Labels declared on the line and not yet consumed.
     #[test]
     fn ledgers_offer_available_labels() {
