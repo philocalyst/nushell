@@ -23,7 +23,7 @@ use nu_protocol::{
     ir,
 };
 
-use super::tables;
+use super::{data, tables};
 
 /// Built-in wrapper command specs using the declarative completion language.
 /// Every wrapper uses `posix-v1` / `posix-assign-v1` / `posix-numbers-v1` (options stop at the
@@ -348,10 +348,13 @@ impl<'a> NuCatalog<'a> {
             env: *(self.env).get_or_init(|| tables::env_signature(self.engine_state, self.stack)),
         };
         let refresh = tables::provider_refresh(self.working_set, decl_id, cwd.as_deref());
-        let cache = &self.engine_state.completion.tables;
-        Some(tables::fetch(cache, key, refresh, || {
-            self.provider_run(decl_id, cwd, bind)
-        }))
+        Some(tables::fetch(
+            self.engine_state,
+            self.stack,
+            key,
+            refresh,
+            || self.provider_run(decl_id, cwd, bind),
+        ))
     }
 
     /// A run of the provider `decl_id` in `cwd`, with the parameters `bind` gives it: what its
@@ -391,27 +394,41 @@ impl<'a> NuCatalog<'a> {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            Some(value.map(Arc::new).map_err(|error| error.to_string()))
+            Some(
+                value
+                    .map(|value| Arc::new(data::clipped(value)))
+                    .map_err(|error| error.to_string()),
+            )
         }
     }
 
-    /// What a provider that declares `token`, `place` or `buffer` is handed besides its
-    /// parameters, as part of what its answer is kept by.
+    /// What a provider that declares `token`, `place` or `buffer` is handed of those, as part
+    /// of what its answer is kept by: only what it declares, so a provider that takes none is
+    /// kept across keystrokes.
     fn asked_key(&self, decl_id: DeclId, asked: &Asked<'_>) -> Option<(String, Vec<String>)> {
         let signature = self.working_set.get_decl(decl_id).signature();
-        let declares = (signature.required_positional.iter())
+        let declared: Vec<&str> = (signature.required_positional.iter())
             .chain(&signature.optional_positional)
             .map(|p| p.name.as_str())
             .chain(signature.named.iter().map(|f| f.long.as_str()))
-            .any(|name| matches!(name, "token" | "place" | "buffer"));
-        declares.then(|| {
-            let words = asked.words.iter().map(|w| (*w).to_owned());
-            let asked = [self.buffer.to_owned(), asked.typed.to_owned()];
-            (
-                "(asked)".to_owned(),
-                asked.into_iter().chain(words).collect(),
-            )
-        })
+            .collect();
+        let mut key = Vec::new();
+        let span = |key: &mut Vec<String>| {
+            key.push(format!("{}..{}", asked.span.start, asked.span.end));
+        };
+        if declared.contains(&"token") {
+            key.push(asked.typed.to_owned());
+            span(&mut key);
+        }
+        if declared.contains(&"place") {
+            key.extend(asked.words.iter().map(|w| (*w).to_owned()));
+            key.push(self.buffer.len().to_string());
+            span(&mut key);
+        }
+        if declared.contains(&"buffer") {
+            key.push(self.buffer.to_owned());
+        }
+        (!key.is_empty()).then(|| ("(asked)".to_owned(), key))
     }
 
     /// The provider an `extern` names `name`: the declaration it was lowered with, else the

@@ -29,7 +29,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// The most sources kept; the one fetched longest ago goes first.
+/// The most sources kept; the one used longest ago goes first.
 const CAPACITY: usize = 256;
 /// The most entries of a watched directory stamped, at any depth.
 const DIRECTORY_ENTRIES: usize = 2_048;
@@ -287,6 +287,8 @@ pub struct CacheEntry {
 struct Entry<V> {
     value: V,
     fetched: Instant,
+    /// When the rows were last looked up.
+    used: Instant,
     refresh: Refresh,
     stamps: Vec<Stamp>,
     /// The requests that wanted the run that fetched it: live rows serve only those.
@@ -486,9 +488,10 @@ impl<V: Clone> TableCache<V> {
         if let (Some(run), Some(current)) = (inner.runs.get_mut(key), current) {
             run.want(current);
         }
-        let Some(entry) = inner.entries.get(key) else {
+        let Some(entry) = inner.entries.get_mut(key) else {
             return Kept::Missing;
         };
+        entry.used = Instant::now();
         let (value, live, timely) = (
             entry.value.clone(),
             entry.refresh == Refresh::Live,
@@ -575,15 +578,17 @@ impl<V: Clone> TableCache<V> {
         {
             if inner.entries.len() >= CAPACITY && !inner.entries.contains_key(&ticket.key) {
                 let oldest = (inner.entries.iter())
-                    .min_by_key(|(_, entry)| entry.fetched)
+                    .min_by_key(|(_, entry)| entry.used)
                     .map(|(key, _)| key.clone());
                 if let Some(oldest) = oldest {
                     inner.entries.remove(&oldest);
                 }
             }
+            let now = Instant::now();
             let entry = Entry {
                 value,
-                fetched: Instant::now(),
+                fetched: now,
+                used: now,
                 refresh,
                 stamps,
                 requests: wanted,
@@ -899,6 +904,20 @@ mod tests {
         });
         assert_eq!(cache.kept(&key("kept")), Kept::Fresh(2));
         assert!(!second.owes());
+    }
+
+    #[test]
+    fn the_source_used_longest_ago_is_dropped_first() {
+        let cache = TableCache::default();
+        for i in 0..CAPACITY as u32 {
+            fetch(&cache, &key(&i.to_string()), i, Refresh::Once);
+            // The first is looked up at every turn, as a table asked at every keystroke is.
+            assert!(matches!(cache.kept(&key("0")), Kept::Fresh(0)));
+        }
+        fetch(&cache, &key("more"), 0, Refresh::Once);
+        assert_eq!(cache.kept(&key("0")), Kept::Fresh(0));
+        assert_eq!(cache.kept(&key("1")), Kept::Missing);
+        assert_eq!(cache.entries().len(), CAPACITY);
     }
 
     #[test]

@@ -260,8 +260,7 @@ fn read_text(
         env: tables::env_signature(engine_state, stack),
     };
     let refresh = tables::refresh_of_block(&working_set, &block);
-    let cache = &engine_state.completion.tables;
-    let fetched = tables::fetch(cache, key, refresh, || {
+    let fetched = tables::fetch(engine_state, stack, key, refresh, || {
         evaluation(engine_state, working_set.render(), stack.clone(), block)
     });
     let (outcome, lookup) = match fetched.kept {
@@ -325,7 +324,7 @@ fn evaluation(
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        Some(given.map(|value| Arc::new(clip(value, &mut { CELLS }))))
+        Some(given.map(|value| Arc::new(clipped(value))))
     }
 }
 
@@ -355,6 +354,12 @@ fn give(state: &EngineState, mut stack: Stack, block: &Block) -> Result<Value, S
         }
         PipelineData::ByteStream(..) => Err(GIVES_BYTES.into()),
     }
+}
+
+/// `value` cut down to what completion reads, as [`clip`] cuts it with [`CELLS`] values in all:
+/// what any completion source gives is kept so.
+pub(crate) fn clipped(value: Value) -> Value {
+    clip(value, &mut { CELLS })
 }
 
 /// `value` cut down to what completion reads: at most [`ROWS`] rows, [`COLUMNS`] columns and

@@ -55,9 +55,11 @@ pub(crate) struct Fetched {
 /// The rows of `key`: kept ones, or those of a run that `prepare` makes, waited for as
 /// [`FOREGROUND`] says (longer for a script that asks; see [`host::budget`]). `prepare` is
 /// called only when a run starts. A run is handed the flag that stops it and where to note the
-/// files it reads, and gives `None` when stopped.
+/// files it reads, and gives `None` when stopped. With `completions.cache_size = 0` nothing is
+/// kept from one request to the next, whatever `refresh` says.
 pub(crate) fn fetch<R>(
-    cache: &TableCache<SourceRows>,
+    engine_state: &EngineState,
+    stack: &Stack,
     key: SourceKey,
     refresh: Refresh,
     prepare: impl FnOnce() -> R,
@@ -65,6 +67,11 @@ pub(crate) fn fetch<R>(
 where
     R: FnOnce(Arc<AtomicBool>, FileReads) -> Option<SourceRows> + Send + 'static,
 {
+    let cache = &engine_state.completion.tables;
+    let refresh = match stack.get_config(engine_state).completions.cache_size {
+        0 => Refresh::Live,
+        _ => refresh,
+    };
     let fresh = match refresh {
         Refresh::Live => Freshness::Live,
         _ => Freshness::Fresh,

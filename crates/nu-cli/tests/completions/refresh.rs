@@ -156,6 +156,34 @@ fn refresh_live_runs_a_provider_every_time() {
     assert_eq!(session.previewed("tool "), ["v1 live"]);
 }
 
+/// With `completions.cache_size = 0`, nothing is kept from one request to the next.
+#[test]
+fn cache_size_zero_keeps_no_source() {
+    let session = Session::new(|dir| {
+        format!(
+            "$env.config.completions.cache_size = 0\n{}",
+            counting("@refresh once")(dir)
+        )
+    });
+    assert_eq!(session.offered("tool "), ["v1"]);
+    assert_eq!(session.offered("tool "), ["v1"]);
+    assert_eq!(session.runs(), 2);
+}
+
+/// What a provider gives is kept clipped, as the data value completions read is.
+#[test]
+fn a_provider_is_kept_clipped() {
+    let session = Session::new(|_| {
+        "
+        def many [] { 1..3000 | each {|i| $'v($i)' } }
+        extern tool [version: string@many.value]
+        "
+        .to_owned()
+    });
+    assert_eq!(session.offered("tool v1999"), ["v1999"]);
+    assert!(session.offered("tool v2999").is_empty());
+}
+
 /// Each `completion preview` is a request of its own: a live source runs for every one.
 #[test]
 fn refresh_live_runs_for_every_preview() {
