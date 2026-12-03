@@ -175,6 +175,19 @@ impl<'a, 'b> Reader<'a, 'b> {
         }
     }
 
+    /// The bracket that closes the one at `open`, as the end of what the brackets hold and the
+    /// position just past the closer. Unclosed, as a line being written is, both are the end of
+    /// the text, and that is reported.
+    pub(super) fn bracket_bounds(&mut self, open: usize, closer: &'static str) -> (usize, usize) {
+        match self.closing(open) {
+            Some(end) => (end - 1, end),
+            None => {
+                let end = self.closing_or_report(open, closer);
+                (end, end)
+            }
+        }
+    }
+
     /// Read the quoted string at the current position, returning its text and the bounds of its
     /// contents. Double quotes take the usual escapes.
     pub(super) fn read_quoted(&mut self) -> Option<(String, usize, usize)> {
@@ -919,15 +932,15 @@ impl<'a, 'b> Reader<'a, 'b> {
     /// `list<T>`, `record<k: T, …>`, or another generic Nushell type.
     pub(super) fn parse_generic(&mut self, name_start: usize, name_end: usize) -> TypeKind {
         let open = self.pos;
-        let end = self.closing_or_report(open, ">");
+        let (inner_end, end) = self.bracket_bounds(open, ">");
         match &self.src[name_start..name_end] {
             b"list" => {
                 self.pos = open + 1;
                 self.skip_whitespace();
                 let inner = self
-                    .parse_command_name(end)
+                    .parse_command_name(inner_end)
                     .unwrap_or_else(|| self.parse_type_expr());
-                self.finish_generic(end);
+                self.finish_generic(inner_end, end);
                 TypeKind::List(Box::new(inner))
             }
             b"record" => {
@@ -935,7 +948,7 @@ impl<'a, 'b> Reader<'a, 'b> {
                 let mut fields = vec![];
                 loop {
                     self.skip_trivia();
-                    if self.pos + 1 >= end {
+                    if self.pos >= inner_end {
                         break;
                     }
                     let key = match self.peek() {
@@ -975,25 +988,25 @@ impl<'a, 'b> Reader<'a, 'b> {
         }
     }
 
-    /// Step past the `>` of a generic type that ends at `end`, reporting anything before it.
-    pub(super) fn finish_generic(&mut self, end: usize) {
+    /// Step past the `>` of a generic type whose contents end at `inner_end` and which ends at
+    /// `end`, reporting anything left before it.
+    pub(super) fn finish_generic(&mut self, inner_end: usize, end: usize) {
         self.skip_whitespace();
-        if self.pos + 1 < end {
-            let span = self.span(self.pos, end - 1);
+        if self.pos < inner_end {
+            let span = self.span(self.pos, inner_end);
             self.working_set.error(ParseError::ExtraTokens(span));
         }
         self.pos = end;
     }
 
     /// The name of an extern inside `list<…>` (`list<ld>`): a name that is no type but a
-    /// command, alone up to the `>` at `end - 1`.
-    pub(super) fn parse_command_name(&mut self, end: usize) -> Option<TypeExpr> {
+    /// command, alone up to `inner_end`, where the `>` is.
+    pub(super) fn parse_command_name(&mut self, inner_end: usize) -> Option<TypeExpr> {
         let start = self.pos;
         let (name_start, name_end) = self.read_name();
         let name = &self.src[name_start..name_end];
-        let alone = self.src[name_end..end - 1]
-            .iter()
-            .all(u8::is_ascii_whitespace);
+        let alone = (self.src.get(name_end..inner_end))
+            .is_some_and(|rest| rest.iter().all(u8::is_ascii_whitespace));
         let is_command = alone
             && !name.is_empty()
             && SequenceBuiltin::from_name(name).is_none()

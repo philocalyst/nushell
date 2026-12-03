@@ -422,11 +422,11 @@ pub(crate) fn parse_route(working_set: &mut StateWorkingSet, span: Span) -> Vec<
         };
         let start = reader.pos;
         if byte == b'<' {
-            let end = reader.closing_or_report(start, ">");
+            let (inner_end, end) = reader.bracket_bounds(start, ">");
             let inner_start = start + 1;
             let inner = Span::new(
                 reader.base + inner_start,
-                reader.base + end.saturating_sub(1).max(inner_start),
+                reader.base + inner_end.max(inner_start),
             );
             let mut inner_reader = Reader::new(reader.working_set, inner);
             inner_reader.skip_whitespace();

@@ -73,12 +73,12 @@ impl Reader<'_, '_> {
     }
 
     pub(super) fn parse_fixed(&mut self) -> Vec<FixedColumn> {
-        let end = self.closing_or_report(self.pos, ")");
+        let (inner_end, end) = self.bracket_bounds(self.pos, ")");
         self.pos += 1;
         let mut fixed = vec![];
         loop {
             self.skip_trivia();
-            if self.pos + 1 >= end {
+            if self.pos >= inner_end {
                 break;
             }
             let (key_start, key_end) = self.read_name();
@@ -101,7 +101,7 @@ impl Reader<'_, '_> {
                 },
                 _ => {
                     let start = self.pos;
-                    while self.pos + 1 < end && !ends_word(self.peek()) {
+                    while self.pos < inner_end && !ends_word(self.peek()) {
                         self.pos += 1;
                     }
                     self.spanned(start, self.pos)
@@ -220,13 +220,14 @@ impl Reader<'_, '_> {
         Some(Completion::Table(Box::new(source)))
     }
 
-    /// The words between the parentheses at the current position.
-    pub(super) fn read_source_words(&mut self, end: usize) -> Vec<SourceWord> {
+    /// The words between the parentheses at the current position, whose contents end at
+    /// `inner_end` and which end at `end`.
+    pub(super) fn read_source_words(&mut self, inner_end: usize, end: usize) -> Vec<SourceWord> {
         let mut words = vec![];
         self.pos += 1;
         loop {
             self.skip_whitespace();
-            if self.pos + 1 >= end {
+            if self.pos >= inner_end {
                 break;
             }
             let start = self.pos;
@@ -236,12 +237,12 @@ impl Reader<'_, '_> {
                     None => break,
                 },
                 Some(b'[') => {
-                    let list_end = self.closing_or_report(self.pos, "]");
+                    let (list_inner_end, list_end) = self.bracket_bounds(self.pos, "]");
                     self.pos += 1;
                     let mut items = vec![];
                     loop {
                         self.skip_trivia();
-                        if self.pos + 1 >= list_end {
+                        if self.pos >= list_inner_end {
                             break;
                         }
                         match self.peek() {
@@ -251,7 +252,7 @@ impl Reader<'_, '_> {
                             },
                             _ => {
                                 let item_start = self.pos;
-                                while self.pos + 1 < list_end
+                                while self.pos < list_inner_end
                                     && !self.peek().is_some_and(is_separator)
                                 {
                                     self.pos += 1;
@@ -264,7 +265,7 @@ impl Reader<'_, '_> {
                     (self.text(start, list_end), Some(items))
                 }
                 _ => {
-                    while self.pos + 1 < end
+                    while self.pos < inner_end
                         && !self.peek().is_some_and(|b| b.is_ascii_whitespace())
                     {
                         self.pos += 1;
@@ -285,8 +286,8 @@ impl Reader<'_, '_> {
     /// `(command …)`, `(argv-of …)`, `(script …)`, `(remote …)`, `(labels …)`.
     pub(super) fn parse_delegation(&mut self) -> Option<Completion> {
         let open = self.pos;
-        let end = self.closing_or_report(open, ")");
-        let words = self.read_source_words(end);
+        let (inner_end, end) = self.bracket_bounds(open, ")");
+        let words = self.read_source_words(inner_end, end);
         let Some((head, args)) = words.split_first() else {
             self.invalid("An empty source", "", open, end, "");
             return None;

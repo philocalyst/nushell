@@ -1058,6 +1058,36 @@ fn types_declared_below_are_sequences_already() {
     assert_eq!(alias_name(&engine_state, inner), "ssh-target");
 }
 
+/// A line being written ends inside brackets: they are reported unclosed, and what they hold is
+/// read to the end of the text, its last character included.
+#[test]
+fn unclosed_brackets_are_read_to_the_end() {
+    let providers = "def git-refs []: nothing -> table<name: string, kind: string> { [] }\n";
+    for unfinished in [
+        "extern tool [-J: list<ld",
+        "extern tool [x: string@git-refs.name(kind: b",
+        "extern tool [x: string@(command --until [\";\"",
+        "extern tool [x: string@(labels streams",
+        "type t = [r: record<a: int, b: s",
+        "extern \"tool <x: string@git-refs.name\" []",
+    ] {
+        let errors = errors(&format!("{providers}{unfinished}"));
+        assert!(!errors.is_empty(), "{unfinished}");
+    }
+    let (engine_state, errors) = parse_source(&format!(
+        "{providers}extern tool [x: string@git-refs.name(kind: b"
+    ));
+    assert!(
+        has_error(&errors, "nu::parser::unclosed_delimiter"),
+        "{errors:#?}"
+    );
+    let signature = signature(&engine_state, "tool");
+    let Some(Completion::Table(table)) = &hole(&meta(&signature).body[0]).ty.completion else {
+        panic!("expected a table source");
+    };
+    assert_eq!(table.fixed[0].value.item, "b");
+}
+
 /// A bare `@provider` in an extern written in the completion language, and a provider inside a
 /// type the extern names, must have every parameter bound; a classic extern's `@completer` is
 /// handed the line instead.
