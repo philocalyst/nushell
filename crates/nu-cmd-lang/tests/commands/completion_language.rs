@@ -942,3 +942,35 @@ fn list_and_record_types_keep_their_shape_for_def() {
             .all(|flag| flag.arg == Some(SyntaxShape::String))
     );
 }
+
+/// Provider parameters bound by a short flag, by the engine, or by an earlier reading of a
+/// parent; a path as an extern's name; a section of a flag of an earlier reading.
+#[test]
+fn no_false_diagnostics_for_bound_parameters_and_routes() {
+    let engine_state = parse_ok(
+        r#"
+        def tmux-panes [-L: string, token: string, --place: string, buffer?: string] { [] }
+        extern tmux [-L: string]
+        extern "tmux select-pane" [-t: string@tmux-panes.pane]
+
+        def chains [--table: string] { [] }
+        extern iptables [--table(-t): string]
+        extern iptables [--match(-m)*: string]
+        extern "iptables -m state" [--state: string@chains.state]
+
+        extern "/usr/bin/foo" [--x]
+        "#,
+    );
+    let foo = signature(&engine_state, "/usr/bin/foo");
+    assert!(matches!(&meta(&foo).route[0], RoutePart::Word(word) if word.item == "/usr/bin/foo"));
+
+    let reported = errors(
+        "def tmux-panes [-L: string] { [] }
+        extern tmux []
+        extern \"tmux select-pane\" [-t: string@tmux-panes.pane]",
+    );
+    assert!(
+        matches!(reported.as_slice(), [ParseError::UnboundProviderParameter { param, .. }] if param == "L"),
+        "{reported:#?}"
+    );
+}

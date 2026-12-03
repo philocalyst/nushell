@@ -428,7 +428,7 @@ pub(crate) fn parse_route(working_set: &mut StateWorkingSet, span: Span) -> Vec<
         let word = reader.spanned(start, reader.pos);
         if word.item == "--" {
             route.push(RoutePart::Terminator(word.span));
-        } else if word.item.starts_with(['-', '+', '/']) {
+        } else if !route.is_empty() && word.item.starts_with(['-', '+', '/']) {
             route.push(RoutePart::Flag {
                 flag: word,
                 value: None,

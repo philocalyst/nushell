@@ -5,9 +5,9 @@ use super::{
     source::{source_name, table_columns},
 };
 use nu_protocol::{
-    CompareTypes, Completion, Delegation, Element, ElementKind, FlagSpec, FlagValue, Hole,
-    ParseError, RoutePart, Sequence, SequenceBuiltin, Span, Spanned, SpellingPart, TableRef,
-    TableSource, Type, TypeExpr, TypeKind, engine::StateWorkingSet,
+    CompareTypes, Completion, Delegation, Element, ElementKind, ExternMeta, Flag, FlagSpec,
+    FlagValue, Hole, ParseError, RoutePart, Sequence, SequenceBuiltin, Signature, Span, Spanned,
+    SpellingPart, TableRef, TableSource, Type, TypeExpr, TypeKind, engine::StateWorkingSet,
 };
 
 /// The names and type of the holes, flags and sources of one declaration (an `extern` body or a
@@ -128,8 +128,8 @@ fn ancestor_names(working_set: &StateWorkingSet, route: &[RoutePart]) -> Vec<Str
             continue;
         };
         let signature = working_set.get_decl(decl_id).signature();
-        names.extend(signature.named.iter().map(|flag| flag.long.clone()));
-        if let Some(meta) = &signature.extern_meta {
+        names.extend(signature.named.iter().map(flag_name));
+        for meta in readings(&signature) {
             let declaration = Declaration::of(&meta.body);
             names.extend(declaration.flags.iter().map(|flag| flag.name().to_string()));
             names.extend(
@@ -143,6 +143,28 @@ fn ancestor_names(working_set: &StateWorkingSet, route: &[RoutePart]) -> Vec<Str
     }
     names
 }
+
+/// The extern meta of each reading of `signature`: its own and those of its earlier readings.
+fn readings(signature: &Signature) -> impl Iterator<Item = &ExternMeta> {
+    let meta = signature.extern_meta.as_deref();
+    meta.into_iter().chain(
+        meta.into_iter()
+            .flat_map(|meta| &meta.readings)
+            .filter_map(|reading| reading.extern_meta.as_deref()),
+    )
+}
+
+/// The name a signature flag binds a parameter by: its long name, or its letter.
+fn flag_name(flag: &Flag) -> String {
+    match flag.short {
+        Some(short) if flag.long.is_empty() => short.to_string(),
+        _ => flag.long.clone(),
+    }
+}
+
+/// The parameters completion itself gives every provider: the text at the cursor, where it
+/// is, and the whole line.
+const ENGINE_PARAMETERS: &[&str] = &["token", "place", "buffer"];
 
 fn same_name(a: &str, b: &str) -> bool {
     a.len() == b.len()
@@ -262,10 +284,12 @@ pub(crate) fn check_declaration(
                         .named
                         .iter()
                         .filter(|flag| flag.long != "help")
-                        .map(|flag| flag.long.clone()),
+                        .map(flag_name),
                 );
             for param in parameters {
-                if !bound.iter().any(|name| same_name(name, &param)) {
+                if !ENGINE_PARAMETERS.contains(&param.as_str())
+                    && !bound.iter().any(|name| same_name(name, &param))
+                {
                     errors.push(ParseError::UnboundProviderParameter {
                         provider: decl.name().to_string(),
                         param,
@@ -311,7 +335,9 @@ pub(crate) fn check_route_flags(working_set: &mut StateWorkingSet, route: &[Rout
                         let declared = working_set.find_decl(parent.as_bytes()).map(|decl_id| {
                             let signature = working_set.get_decl(decl_id).signature();
                             match &signature.extern_meta {
-                                Some(meta) => meta.flag(&flag.item).is_some(),
+                                Some(_) => {
+                                    readings(&signature).any(|meta| meta.flag(&flag.item).is_some())
+                                }
                                 None => signature.named.iter().any(|named| {
                                     flag.item.strip_prefix("--") == Some(named.long.as_str())
                                         || named.short.is_some_and(|short| {
