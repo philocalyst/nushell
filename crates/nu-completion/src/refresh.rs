@@ -272,6 +272,13 @@ pub struct Ticket {
     pub cancel: Arc<AtomicBool>,
 }
 
+impl Ticket {
+    /// The source the run fetches.
+    pub fn key(&self) -> &SourceKey {
+        &self.key
+    }
+}
+
 /// A source's state, for `completion inspect`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheEntry {
@@ -596,6 +603,23 @@ impl<V: Clone> TableCache<V> {
             inner.entries.insert(ticket.key, entry);
         }
         inner.finished += 1;
+        drop(inner);
+        self.shared.finished.notify_all();
+    }
+
+    /// Give up on the run of `key` whose stop flag is `cancel`: it is stopped, and whatever it
+    /// still gives is not kept. Another run of `key` may start at once.
+    pub fn abandon(&self, key: &SourceKey, cancel: &Arc<AtomicBool>) {
+        cancel.store(true, Ordering::Relaxed);
+        let mut inner = self.inner();
+        if inner
+            .runs
+            .get(key)
+            .is_some_and(|run| Arc::ptr_eq(&run.cancel, cancel))
+        {
+            inner.runs.remove(key);
+            inner.finished += 1;
+        }
         drop(inner);
         self.shared.finished.notify_all();
     }

@@ -136,8 +136,9 @@ impl Drop for Running {
     }
 }
 
-/// Run `run` for `ticket` on a thread of its own, for at most [`RUN_LIMIT`], and keep what it
-/// gives as `refresh` says. A failure is asked again after [`UNTRACED_TTL`] at the latest.
+/// Run `run` for `ticket` on a thread of its own, stopped after [`RUN_LIMIT`] (see
+/// [`deadlines`]), and keep what it gives as `refresh` says. A failure is asked again after
+/// [`UNTRACED_TTL`] at the latest.
 fn spawn(
     cache: &TableCache<SourceRows>,
     ticket: Ticket,
@@ -145,6 +146,10 @@ fn spawn(
     run: impl FnOnce(Arc<AtomicBool>, FileReads) -> Option<SourceRows> + Send + 'static,
 ) {
     let cancel = Arc::clone(&ticket.cancel);
+    let (key, expired) = (ticket.key().clone(), cache.clone());
+    deadlines::stop_after(RUN_LIMIT, &cancel, move |cancel| {
+        expired.abandon(&key, cancel);
+    });
     let running = Running {
         cache: cache.clone(),
         ticket: Some(ticket),
@@ -154,13 +159,9 @@ fn spawn(
         .stack_size(EVALUATION_STACK_SIZE)
         .spawn(move || {
             let reads = FileReads::default();
-            let (interrupt, watched) = (Arc::clone(&cancel), reads.clone());
-            let rows = host::run_with_timeout("completion source run", RUN_LIMIT, move || {
-                super::catch_completion_panic(|| run(interrupt, watched))
-                    .ok()
-                    .flatten()
-            })
-            .flatten();
+            let rows = super::catch_completion_panic(|| run(Arc::clone(&cancel), reads.clone()))
+                .ok()
+                .flatten();
             if rows.is_none() {
                 cancel.store(true, Ordering::Relaxed);
             }
@@ -286,5 +287,126 @@ fn text_of(value: &Value) -> Option<String> {
         }
         Value::String { val, .. } => Some(val.clone()),
         _ => None,
+    }
+}
+
+/// The one thread that stops the runs of sources that outlast their time, rather than a
+/// thread waiting beside each run.
+mod deadlines {
+    use nu_utils::time::Instant;
+    use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak, atomic::AtomicBool};
+    use std::time::Duration;
+
+    type Expire = Box<dyn FnOnce(&Arc<AtomicBool>) + Send>;
+
+    struct Deadline {
+        at: Instant,
+        /// The run's stop flag: gone once the run ended, and with it the deadline.
+        run: Weak<AtomicBool>,
+        expire: Expire,
+    }
+
+    struct Deadlines {
+        pending: Mutex<Vec<Deadline>>,
+        added: Condvar,
+    }
+
+    /// Call `expire` with the run's stop flag if the run whose flag is `run` is still going
+    /// `after` from now.
+    pub(super) fn stop_after(
+        after: Duration,
+        run: &Arc<AtomicBool>,
+        expire: impl FnOnce(&Arc<AtomicBool>) + Send + 'static,
+    ) {
+        let deadlines = deadlines();
+        let deadline = Deadline {
+            at: Instant::now() + after,
+            run: Arc::downgrade(run),
+            expire: Box::new(expire),
+        };
+        (deadlines.pending.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(deadline);
+        deadlines.added.notify_one();
+    }
+
+    fn deadlines() -> &'static Deadlines {
+        static DEADLINES: OnceLock<Deadlines> = OnceLock::new();
+        DEADLINES.get_or_init(|| {
+            // The thread waits for this initialisation to end before it watches.
+            let _ = std::thread::Builder::new()
+                .name("completion deadlines".into())
+                .spawn(|| watch(deadlines()));
+            Deadlines {
+                pending: Mutex::new(Vec::new()),
+                added: Condvar::new(),
+            }
+        })
+    }
+
+    fn watch(deadlines: &Deadlines) {
+        let lock = || {
+            deadlines
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let mut pending = lock();
+        loop {
+            let now = Instant::now();
+            let mut expired = Vec::new();
+            let mut kept = Vec::new();
+            for deadline in pending.drain(..) {
+                match deadline.run.upgrade() {
+                    Some(run) if deadline.at <= now => expired.push((run, deadline.expire)),
+                    Some(_) => kept.push(deadline),
+                    None => {}
+                }
+            }
+            *pending = kept;
+            if !expired.is_empty() {
+                drop(pending);
+                for (run, expire) in expired {
+                    expire(&run);
+                }
+                pending = lock();
+                continue;
+            }
+            pending = match pending.iter().map(|deadline| deadline.at).min() {
+                Some(next) => {
+                    let wait = next.saturating_duration_since(now);
+                    (deadlines.added.wait_timeout(pending, wait))
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => (deadlines.added.wait(pending)).unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_past_its_deadline_is_stopped_and_an_ended_one_is_not() {
+        use std::sync::atomic::AtomicUsize;
+        let expired = Arc::new(AtomicUsize::new(0));
+        let (late, ended) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        for run in [&late, &ended] {
+            let expired = Arc::clone(&expired);
+            deadlines::stop_after(Duration::from_millis(20), run, move |stopped| {
+                stopped.store(true, Ordering::Relaxed);
+                expired.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        drop(ended);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(late.load(Ordering::Relaxed));
+        assert_eq!(expired.load(Ordering::Relaxed), 1);
     }
 }

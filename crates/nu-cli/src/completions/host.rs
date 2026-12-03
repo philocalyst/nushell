@@ -36,26 +36,6 @@ pub(crate) fn budget(budget: Duration) -> Duration {
     }
 }
 
-/// Run a one-shot closure on a 32 MiB-stack thread with a hard wait timeout.
-///
-/// Used when a call needs a fresh thread (e.g. arbitrary `FnOnce` capturing non-reusable state)
-/// without duplicating `thread::Builder` + `mpsc` boilerplate.
-pub(crate) fn run_with_timeout<T: Send + 'static>(
-    name: &str,
-    timeout: Duration,
-    f: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    thread::Builder::new()
-        .name(name.to_owned())
-        .stack_size(EVALUATION_STACK_SIZE)
-        .spawn(move || {
-            let _ = tx.send(f());
-        })
-        .ok()?;
-    rx.recv_timeout(timeout).ok()
-}
-
 type BgTask = Box<dyn FnOnce() + Send>;
 
 /// A persistent FIFO background queue backed by a single 32 MiB-stack thread, spawned lazily on
