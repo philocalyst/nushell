@@ -10,6 +10,7 @@ mod place_arguments;
 mod placeholders;
 mod properties;
 mod ranking_corpus;
+mod refresh;
 mod regressions;
 mod scenarios;
 mod ssh_scripts;

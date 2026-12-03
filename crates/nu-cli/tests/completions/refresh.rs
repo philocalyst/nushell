@@ -1,0 +1,286 @@
+//! The rows of completion's sources, kept in the session's table cache as their refresh
+//! policies say: providers named by externs, and the pipelines value completions read.
+
+use super::support::{merge_input, new_engine};
+use nu_cli::NuCompleter;
+use nu_engine::eval_block;
+use nu_parser::parse;
+use nu_protocol::{
+    PipelineData, Span, Value,
+    debugger::WithoutDebug,
+    engine::{EngineState, Stack, StateWorkingSet},
+};
+use nu_utils::time::Instant;
+use reedline::Completer;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+/// An engine with declarations loaded, working in a directory of its own, whose cache of
+/// completion sources lives as long as the session.
+struct Session {
+    engine: EngineState,
+    stack: Stack,
+    dir: tempfile::TempDir,
+}
+
+impl Session {
+    /// A session whose declarations are `source(dir)`, `dir` being its working directory.
+    fn new(source: impl FnOnce(&Path) -> String) -> Self {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let source = source(dir.path());
+        let (_, _, mut engine, mut stack) = new_engine();
+        let mut working_set = StateWorkingSet::new(&engine);
+        let _ = parse(&mut working_set, None, source.as_bytes(), false);
+        assert!(
+            working_set.parse_errors.is_empty(),
+            "{:#?}",
+            working_set.parse_errors
+        );
+        let loaded = merge_input(source.as_bytes(), &mut engine, &mut stack);
+        assert!(loaded.is_ok(), "{loaded:?}");
+        let pwd = Value::string(dir.path().to_string_lossy(), Span::unknown());
+        stack.add_env_var("PWD".into(), pwd);
+        Self { engine, stack, dir }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn write(&self, name: &str, contents: &str) {
+        std::fs::write(self.path(name), contents).expect("written");
+    }
+
+    fn completer(&self) -> NuCompleter {
+        NuCompleter::new(Arc::new(self.engine.clone()), Arc::new(self.stack.clone()))
+    }
+
+    /// What the line editor offers at the end of `line`, sorted, quotes aside.
+    fn offered(&self, line: &str) -> Vec<String> {
+        let mut out: Vec<String> = (self.completer().complete_blocking(line, line.len()).iter())
+            .map(|s| s.value.trim_matches(['\'', '"', '`']).to_owned())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// What `command` evaluates to, as text.
+    fn run(&mut self, command: &str) -> String {
+        let block = {
+            let mut working_set = StateWorkingSet::new(&self.engine);
+            let block = parse(&mut working_set, None, command.as_bytes(), false);
+            assert!(working_set.parse_errors.is_empty(), "{command}");
+            let delta = working_set.render();
+            self.engine.merge_delta(delta).expect("merge");
+            block
+        };
+        let out = eval_block::<WithoutDebug>(
+            &self.engine,
+            &mut self.stack,
+            &block,
+            PipelineData::empty(),
+        )
+        .expect("the command runs");
+        let value = out.body.into_value(Span::unknown()).expect("a value");
+        value.coerce_into_string().expect("text")
+    }
+
+    /// How many times the provider counting into `runs` ran.
+    fn runs(&self) -> usize {
+        std::fs::read_to_string(self.path("runs")).map_or(0, |runs| runs.len())
+    }
+
+    /// `completion preview` at the end of `line`: each value and how fresh its source is.
+    fn previewed(&mut self, line: &str) -> Vec<String> {
+        let command = format!(
+            "completion preview r#'{line}'# | each {{|row| $'($row.value) ($row.refresh)' }} | str join (char nl)"
+        );
+        self.run(&command).lines().map(str::to_owned).collect()
+    }
+
+    /// The freshness `completion inspect` reports for the sources kept whose name starts so.
+    fn freshness(&mut self, source: &str) -> Vec<String> {
+        let command = format!(
+            "completion inspect 'x' | get cache | where ($it.source | str starts-with r#'{source}'#) | get freshness | str join (char nl)"
+        );
+        self.run(&command).lines().map(str::to_owned).collect()
+    }
+
+    /// Wait until `done` holds, for at most five seconds.
+    fn wait_until(&mut self, mut done: impl FnMut(&mut Self) -> bool) {
+        let started = Instant::now();
+        while !done(self) {
+            assert!(started.elapsed() < Duration::from_secs(5), "never settled");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// An extern whose versions come from a provider that counts its runs in `runs` and reads the
+/// versions from `version`, under `attribute`.
+fn counting(attribute: &str) -> impl FnOnce(&Path) -> String {
+    move |dir: &Path| {
+        let (runs, version) = (dir.join("runs"), dir.join("version"));
+        std::fs::write(&version, "v1").expect("written");
+        format!(
+            "
+            {attribute}
+            def versions [] {{ 'x' | save --append r#'{runs}'#; open r#'{version}'# | lines }}
+            extern tool [version: string@versions.value]
+            ",
+            runs = runs.display(),
+            version = version.display(),
+        )
+    }
+}
+
+#[test]
+fn refresh_once_runs_a_provider_once() {
+    let mut session = Session::new(counting("@refresh once"));
+    assert_eq!(session.offered("tool "), ["v1"]);
+    assert_eq!(session.offered("tool "), ["v1"]);
+    assert_eq!(session.runs(), 1);
+    assert_eq!(session.freshness("versions"), ["fresh"]);
+}
+
+#[test]
+fn refresh_live_runs_a_provider_every_time() {
+    let mut session = Session::new(counting("@refresh live"));
+    assert_eq!(session.offered("tool "), ["v1"]);
+    assert_eq!(session.offered("tool "), ["v1"]);
+    assert_eq!(session.runs(), 2);
+    assert_eq!(session.previewed("tool "), ["v1 live"]);
+}
+
+#[test]
+fn refresh_after_a_time_to_live() {
+    let session = Session::new(counting("@refresh 300ms"));
+    assert_eq!(session.offered("tool "), ["v1"]);
+    assert_eq!(session.offered("tool "), ["v1"]);
+    assert_eq!(session.runs(), 1);
+    std::thread::sleep(Duration::from_millis(400));
+    // The stale rows are refreshed, and the line editor's answer waits for them.
+    session.write("version", "v2");
+    assert_eq!(session.offered("tool "), ["v2"]);
+    assert_eq!(session.runs(), 2);
+}
+
+#[test]
+fn refresh_when_a_watched_file_changes() {
+    let session = Session::new(|dir| {
+        let marker = dir.join("marker");
+        std::fs::write(&marker, "a").expect("written");
+        counting(&format!("@refresh --watch [r#'{}'#]", marker.display()))(dir)
+    });
+    assert_eq!(session.offered("tool "), ["v1"]);
+    assert_eq!(session.offered("tool "), ["v1"]);
+    assert_eq!(session.runs(), 1);
+    session.write("marker", "bb");
+    assert_eq!(session.offered("tool "), ["v1"]);
+    assert_eq!(session.runs(), 2);
+}
+
+/// A provider that only reads files is fresh until one of them changes: `open` is traced.
+#[test]
+fn a_file_a_provider_opened_invalidates_its_rows() {
+    let mut session = Session::new(|dir| {
+        let version = dir.join("version");
+        std::fs::write(&version, "v1").expect("written");
+        format!(
+            "
+            def versions [] {{ open r#'{version}'# | lines }}
+            extern tool [version: string@versions.value]
+            ",
+            version = version.display(),
+        )
+    });
+    assert_eq!(session.offered("tool "), ["v1"]);
+    let inspect = session.run(
+        "completion inspect 'x' | get cache | where ($it.source | str starts-with versions) | first | $'($in.refresh) ($in.watched | str join)'",
+    );
+    assert_eq!(
+        inspect,
+        format!("once {}", session.path("version").display())
+    );
+    session.write("version", "v2");
+    assert_eq!(session.offered("tool "), ["v2"]);
+}
+
+/// Stale rows are offered at once, said to be refreshing, and fresh ones replace them.
+#[test]
+fn stale_rows_then_fresh_ones() {
+    let mut session = Session::new(|dir| {
+        let version = dir.join("version");
+        std::fs::write(&version, "v1").expect("written");
+        format!(
+            "
+            def versions [] {{ sleep 200ms; open r#'{version}'# | lines }}
+            extern tool [version: string@versions.value]
+            ",
+            version = version.display(),
+        )
+    });
+    assert_eq!(session.previewed("tool "), ["v1 fresh"]);
+    session.write("version", "v2");
+    assert_eq!(session.previewed("tool "), ["v1 refreshing"]);
+    session.wait_until(|session| session.freshness("versions") == ["fresh"]);
+    assert_eq!(session.previewed("tool "), ["v2 fresh"]);
+}
+
+/// A run that no newer request wants is stopped.
+#[test]
+fn runs_no_request_wants_are_cancelled() {
+    let session = Session::new(|dir| {
+        format!(
+            "
+            def slow [] {{ sleep 1sec; 'x' | save --append r#'{done}'#; [late] }}
+            def quick [] {{ [soon] }}
+            extern tool [version: string@slow.value]
+            extern other [name: string@quick.value]
+            ",
+            done = dir.join("done").display(),
+        )
+    });
+    let mut completer = session.completer();
+    let _ = completer.complete("tool ", 5);
+    std::thread::sleep(Duration::from_millis(300));
+    // A new line no longer wants `slow`.
+    let _ = completer.complete("other ", 6);
+    let started = Instant::now();
+    while completer.complete("other ", 6).suggestions().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(5), "never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        !session.path("done").exists(),
+        "the slow provider ran to its end"
+    );
+}
+
+/// The user's own pipeline is a source too: what `ls` and `open` read is traced.
+#[test]
+fn value_completions_go_through_the_cache() {
+    let mut session = Session::new(|_| String::new());
+    session.write("a.txt", "");
+    session.write("data.json", r#"{"alpha": 1}"#);
+    assert!(
+        session
+            .offered("ls | where name == ")
+            .contains(&"a.txt".to_owned())
+    );
+    session.write("b.txt", "");
+    assert!(
+        session
+            .offered("ls | where name == ")
+            .contains(&"b.txt".to_owned())
+    );
+    assert_eq!(session.offered("open data.json | get "), ["alpha"]);
+    session.write("data.json", r#"{"beta": 1}"#);
+    assert_eq!(session.offered("open data.json | get "), ["beta"]);
+    assert_eq!(session.freshness("pipeline open data.json"), ["fresh"]);
+}

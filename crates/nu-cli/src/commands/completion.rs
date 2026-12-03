@@ -1,7 +1,7 @@
 //! `completion` command family: `inspect`, `why`, `preview`, `relation set|list`, `admit`,
 //! `check`, and `diff` — first-class CLI tooling for Nushell's declarative completion language.
 
-use nu_completion::{Admission, Deferred, Note, Verdict};
+use nu_completion::{Admission, CacheEntry, Deferred, Note, Section, Verdict};
 use nu_engine::command_prelude::*;
 use nu_protocol::shell_error::generic::GenericError;
 
@@ -88,6 +88,7 @@ impl Command for CompletionInspect {
                     "world" => Value::string("local", span),
                     "offers" => Value::list(vec![], span),
                     "sections" => Value::list(vec![], span),
+                    "cache" => cache_table(engine_state, span),
                 },
                 span,
             )
@@ -122,6 +123,9 @@ impl Command for CompletionInspect {
                     .iter()
                     .map(|n| Value::string(format_note(n), span))
                     .collect();
+                let text = |text: Option<&String>| {
+                    text.map_or_else(|| Value::nothing(span), |t| Value::string(t, span))
+                };
                 Value::record(
                     record! {
                         "owner" => Value::string(sec.owner.key.join(" "), span),
@@ -129,6 +133,8 @@ impl Command for CompletionInspect {
                         "verdict" => Value::string(format_verdict(&sec.verdict), span),
                         "count" => Value::int(sec.offers.len() as i64, span),
                         "notes" => Value::list(notes, span),
+                        "source" => text(sec.witness.as_ref().map(|w| &w.relation)),
+                        "refresh" => text(sec.witness.as_ref().map(|w| &w.status)),
                     },
                     span,
                 )
@@ -140,6 +146,7 @@ impl Command for CompletionInspect {
                 "matched" => Value::bool(true, span),
                 "offers" => Value::list(offers, span),
                 "sections" => Value::list(sections, span),
+                "cache" => cache_table(engine_state, span),
             },
             span,
         )
@@ -207,6 +214,9 @@ impl Command for CompletionWhy {
             for note in &sec.notes {
                 let _ = writeln!(out, "  note: {}", format_note(note));
             }
+            if let Some(source) = source_of(sec) {
+                let _ = writeln!(out, "  source: {source}");
+            }
         }
         Ok(Value::string(out.trim_end(), call.head).into_pipeline_data())
     }
@@ -255,17 +265,20 @@ impl Command for CompletionPreview {
             return Ok(Value::list(vec![], span).into_pipeline_data());
         };
 
-        let rows: Vec<Value> = ans
-            .offers()
-            .map(|(_, o)| {
+        let rows: Vec<Value> = (ans.sections.iter())
+            .flat_map(|sec| sec.offers.iter().map(move |o| (sec, o)))
+            .map(|(sec, o)| {
                 let mut edited = line.clone();
                 if o.replace.start <= o.replace.end && o.replace.end <= edited.len() {
                     edited.replace_range(o.replace.clone(), &o.insert);
                 }
+                let refresh = (sec.witness.as_ref())
+                    .map_or_else(|| Value::nothing(span), |w| Value::string(&w.status, span));
                 Value::record(
                     record! {
                         "value" => Value::string(o.value.clone(), span),
                         "line" => Value::string(edited, span),
+                        "refresh" => refresh,
                     },
                     span,
                 )
@@ -406,7 +419,7 @@ impl Command for CompletionCheck {
     }
 
     fn description(&self) -> &str {
-        "List and validate all loaded `export complete` and `export syntax` declarations."
+        "List and validate all loaded `export complete` and `export syntax` declarations, and the sources completion keeps with their refresh state."
     }
 
     fn signature(&self) -> Signature {
@@ -454,8 +467,67 @@ impl Command for CompletionCheck {
                 span,
             ));
         }
+        // What completion's sources gave, and how fresh it is.
+        for entry in engine_state.completion.tables.entries() {
+            rows.push(Value::record(
+                record! {
+                    "name" => Value::string(entry.key.to_string(), span),
+                    "kind" => Value::string("source", span),
+                    "summary" => Value::string(summary_of(&entry), span),
+                },
+                span,
+            ));
+        }
         Ok(Value::list(rows, span).into_pipeline_data())
     }
+}
+
+/// The source a section's offers came from, and how fresh its rows are.
+fn source_of(section: &Section) -> Option<String> {
+    let witness = section.witness.as_ref()?;
+    Some(format!("{} ({})", witness.relation, witness.status))
+}
+
+/// How fresh a kept source is, how it refreshes, how old it is and what it watches.
+fn summary_of(entry: &CacheEntry) -> String {
+    use std::fmt::Write as _;
+    let mut summary = format!("{}, refresh {}", entry.freshness, entry.refresh);
+    if let Some(age) = entry.age {
+        let _ = write!(summary, ", fetched {}ms ago", age.as_millis());
+    }
+    if !entry.watched.is_empty() {
+        let watched: Vec<String> = (entry.watched.iter())
+            .map(|path| path.display().to_string())
+            .collect();
+        let _ = write!(summary, ", watching {}", watched.join(" "));
+    }
+    summary
+}
+
+/// The sources completion keeps, as a table: what each is asked with, how fresh it is, how it
+/// refreshes, how old it is and what it watches.
+fn cache_table(engine_state: &EngineState, span: Span) -> Value {
+    let rows = (engine_state.completion.tables.entries().into_iter())
+        .map(|entry| {
+            let watched = (entry.watched.iter())
+                .map(|path| Value::string(path.display().to_string(), span))
+                .collect();
+            Value::record(
+                record! {
+                    "source" => Value::string(entry.key.to_string(), span),
+                    "freshness" => Value::string(entry.freshness.to_string(), span),
+                    "refresh" => Value::string(entry.refresh.to_string(), span),
+                    "age" => entry.age.map_or_else(
+                        || Value::nothing(span),
+                        |age| Value::duration(age.as_nanos().min(i64::MAX as u128) as i64, span),
+                    ),
+                    "watched" => Value::list(watched, span),
+                },
+                span,
+            )
+        })
+        .collect();
+    Value::list(rows, span)
 }
 
 fn format_verdict(verdict: &Verdict) -> String {
