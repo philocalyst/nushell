@@ -732,9 +732,10 @@ impl CompletionQuery {
     fn new(line: &str, cursor: usize) -> Self {
         let floored = line.floor_char_boundary(cursor.min(line.len()));
         if let Some(found) = placeholder_at(line, floored) {
+            let rest = &line[found.end..];
             return Self {
                 typed: Arc::from(&line[..found.start]),
-                after: Arc::from(""),
+                after: Arc::from(rest.split('\n').next().unwrap_or_default()),
                 at_end: false,
                 placeholder: Some(Placeholder { end: found.end }),
             };
@@ -3717,6 +3718,13 @@ mod completer_tests {
         assert_eq!(found("--name=<value>"), ["<value>"]);
         assert!(found("def f [x: list<int>] {}").is_empty());
         assert!(found("a <b c> <> < d>").is_empty());
+    }
+
+    #[test]
+    fn what_follows_a_placeholder_is_after_it() {
+        let query = CompletionQuery::new("ffmpeg -c:v <codec> out.webm\nnext", 15);
+        assert_eq!(&*query.typed, "ffmpeg -c:v ");
+        assert_eq!(&*query.after, " out.webm");
     }
 
     #[test]
