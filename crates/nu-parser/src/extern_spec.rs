@@ -311,11 +311,12 @@ impl Reading {
 }
 
 /// Where the walk of an extern body is: past a literal `--`, and the rests met so far, which
-/// are lowered together at the end.
+/// are lowered together at the end: those before a literal `--`, and those after it.
 #[derive(Default)]
 struct BodyWalk {
     after_terminator: bool,
     rests: Vec<(Hole, String)>,
+    rests_after_terminator: Vec<(Hole, String)>,
 }
 
 /// The names the holes and flags of one declaration bind by, which the rows of its sources
@@ -461,7 +462,8 @@ impl Lowerer<'_> {
             }
         }
         self.elements(&mut reading, &meta.body, &scope, &mut body, None);
-        self.rests(&mut reading, &body, &scope);
+        self.rests(&mut reading, &body.rests, false, &scope);
+        self.rests(&mut reading, &body.rests_after_terminator, true, &scope);
         for group in &meta.at_most_one {
             let slots: Vec<usize> = (group.item.iter())
                 .filter_map(|spelling| option_slot(&reading.slots, spelling))
@@ -494,7 +496,11 @@ impl Lowerer<'_> {
                     first.get_or_insert(slot);
                 }
                 ElementKind::Hole(hole) if hole.rest => {
-                    body.rests.push((hole.clone(), element.description.clone()));
+                    let rests = match body.after_terminator {
+                        true => &mut body.rests_after_terminator,
+                        false => &mut body.rests,
+                    };
+                    rests.push((hole.clone(), element.description.clone()));
                 }
                 ElementKind::Hole(hole) => {
                     let after = body.after_terminator;
@@ -647,23 +653,29 @@ impl Lowerer<'_> {
         reading.push(slot, domain)
     }
 
-    /// The rest slot: one rest of an ordinary type or a delegation is read word by word; a
-    /// rest of a sequence type, or several rests, as one words sequence (`find [...start:
-    /// path, ...expr: find-expr]`).
-    fn rests(&mut self, reading: &mut Reading, body: &BodyWalk, scope: &Scope) {
-        let Some((first, description)) = body.rests.first() else {
+    /// The rest slot of the `rests` on one side of a literal `--`: one rest of an ordinary
+    /// type or a delegation is read word by word; a rest of a sequence type, or several rests,
+    /// as one words sequence (`find [...start: path, ...expr: find-expr]`).
+    fn rests(
+        &mut self,
+        reading: &mut Reading,
+        rests: &[(Hole, String)],
+        after_terminator: bool,
+        scope: &Scope,
+    ) {
+        let Some((first, description)) = rests.first() else {
             return;
         };
         let name = hole_name(first).unwrap_or("rest").to_owned();
         let mut slot = Slot {
-            post_terminator: body.after_terminator,
+            post_terminator: after_terminator,
             ..Slot::valued(name.clone(), SlotKind::Rest)
         };
         if !description.is_empty() {
             slot.description = Some(description.clone());
         }
-        let domain = if body.rests.len() > 1 || self.is_sequence(&first.ty) {
-            let atoms = (body.rests.iter())
+        let domain = if rests.len() > 1 || self.is_sequence(&first.ty) {
+            let atoms = (rests.iter())
                 .map(|(hole, _)| self.rest_atom(hole, scope))
                 .collect();
             let id = self.grammar.anonymous(SeqAtom::Group(atoms));

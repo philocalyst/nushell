@@ -599,3 +599,20 @@ fn cwd_options_rebase_paths() {
     let why = shelf.why("tar -C ⌶");
     assert!(why.iter().any(|l| l.contains("defer=dir")), "{why:?}");
 }
+
+/// Rests before and after a literal `--` are two runs of words.
+#[test]
+fn rests_before_and_after_the_terminator() {
+    let shelf = Shelf::of(
+        r#"
+        def git-refs [] { [] }
+        extern git []
+        extern "git diff" [--stat, ...revs: string@git-refs.name, --, ...paths: path]
+        "#,
+    )
+    .table("git-refs", &["name"], &[&["main"], &["dev"]]);
+    assert_eq!(shelf.offered("git diff ma⌶"), ["main"]);
+    assert_eq!(shelf.offered("git diff main d⌶"), ["dev"]);
+    assert_eq!(paths_in(&shelf, "git diff main -- ⌶"), Some(None));
+    assert_eq!(shelf.offered("git diff main -- d⌶"), Vec::<String>::new());
+}
