@@ -717,6 +717,21 @@ fn cardinality_counts_every_flag_of_a_branch() {
     );
 }
 
+/// Groups that alternate flags with positionals split an extern into at most 64 readings.
+#[test]
+fn mixed_groups_split_into_a_bounded_number_of_readings() {
+    let groups = (0..8)
+        .map(|i| format!("(--f{i} | p{i}: string@[v{i}])"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let shelf = Shelf::of(&format!("extern many [{groups}]"));
+    // Six groups split (2^6); the last two stay whole.
+    assert_eq!(shelf.readings("many").len(), 64);
+    let offered = shelf.offered("many ⌶");
+    assert!(offered.contains(&"v0".to_owned()), "{offered:?}");
+    assert!(!shelf.offered("many --f0 ⌶").contains(&"v0".to_owned()));
+}
+
 /// A value written elsewhere on the line that its `const` table lacks rules its reading out.
 #[test]
 fn written_values_outside_their_table_rule_a_reading_out() {

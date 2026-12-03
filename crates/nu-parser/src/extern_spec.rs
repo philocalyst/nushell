@@ -45,6 +45,8 @@ use std::{
 
 /// The parameters a provider is handed by the host rather than by the line.
 const ASKED: [&str; 3] = ["token", "place", "buffer"];
+/// The most readings one extern is split into by groups that alternate flags with positionals.
+const BODY_VARIANTS: usize = 64;
 
 /// The `extern` declarations of a working set that are written in the completion language,
 /// lowered: what the completion router reads them by.
@@ -1306,31 +1308,35 @@ fn cardinality(repeat: Repeat, branches: &[Vec<usize>], label: &str) -> Vec<Rule
 /// alternates flags with positionals (`(--from-file(-f): path | filter: jq-expr)`), one body
 /// per branch, since a positional cannot be ruled out by a flag the way a flag can.
 fn body_variants(elements: &[Element]) -> Vec<Vec<Element>> {
-    let mixed = elements.iter().position(|element| match &element.kind {
-        ElementKind::Group(group) => {
-            matches!(group.repeat, Repeat::Once | Repeat::Optional)
-                && group.body.branches.len() > 1
-                && (group.body.branches.iter()).any(|branch| {
-                    (branch.elements.iter())
-                        .any(|e| matches!(e.kind, ElementKind::Hole(_) | ElementKind::Literal(_)))
-                })
-                && (group.body.branches.iter()).any(|branch| {
-                    branch
-                        .elements
-                        .iter()
-                        .any(|e| matches!(e.kind, ElementKind::Flag(_)))
-                })
-        }
-        _ => false,
+    split_mixed(elements, 0, BODY_VARIANTS)
+}
+
+/// [`body_variants`] from the element at `from` on, giving at most `budget` readings: a mixed
+/// group with more branches than the budget leaves is kept whole (lowered by its cardinality).
+fn split_mixed(elements: &[Element], from: usize, budget: usize) -> Vec<Vec<Element>> {
+    let mixed = (elements.iter().enumerate().skip(from)).find_map(|(at, element)| {
+        let ElementKind::Group(group) = &element.kind else {
+            return None;
+        };
+        let branches = &group.body.branches;
+        let holds = |is: fn(&ElementKind) -> bool| {
+            (branches.iter()).any(|branch| branch.elements.iter().any(|e| is(&e.kind)))
+        };
+        (matches!(group.repeat, Repeat::Once | Repeat::Optional)
+            && branches.len() > 1
+            && holds(|kind| matches!(kind, ElementKind::Hole(_) | ElementKind::Literal(_)))
+            && holds(|kind| matches!(kind, ElementKind::Flag(_))))
+        .then_some((at, branches))
     });
-    let Some(at) = mixed else {
+    let Some((at, branches)) = mixed else {
         return vec![elements.to_vec()];
     };
-    let ElementKind::Group(group) = &elements[at].kind else {
-        unreachable!("a mixed group");
-    };
+    if branches.len() > budget {
+        return split_mixed(elements, at + 1, budget);
+    }
+    let share = budget / branches.len();
     let mut out = Vec::new();
-    for branch in &group.body.branches {
+    for branch in branches {
         let mut chosen = elements[at].clone();
         if let ElementKind::Group(group) = &mut chosen.kind {
             group.body.branches = vec![branch.clone()];
@@ -1339,7 +1345,7 @@ fn body_variants(elements: &[Element]) -> Vec<Vec<Element>> {
             .chain(std::iter::once(chosen))
             .chain(elements[at + 1..].iter().cloned())
             .collect();
-        out.extend(body_variants(&body));
+        out.extend(split_mixed(&body, at + 1, share));
     }
     out
 }
