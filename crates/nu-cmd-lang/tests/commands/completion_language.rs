@@ -572,6 +572,44 @@ fn routes_have_sections_holes_and_types() {
     assert!(matches!(meta(&mp4).route[0], RoutePart::Type(_)));
 }
 
+/// A hole in a route's name may fix columns and list values: its brackets are not parameters
+/// written against the name.
+#[test]
+fn a_route_hole_may_fix_columns() {
+    let engine_state = parse_ok(
+        r#"
+        def git-refs []: nothing -> table<name: string, kind: string> { [] }
+        extern git [--version]
+        extern "git checkout <branch: string@git-refs.name(kind: branch)>" [--force]
+        extern "git switch <mode: string@[fast slow]>" [--force]
+        "#,
+    );
+    let checkout = signature(
+        &engine_state,
+        "git checkout <branch: string@git-refs.name(kind: branch)>",
+    );
+    let RoutePart::Hole(branch) = &meta(&checkout).route[2] else {
+        panic!("expected a hole");
+    };
+    let Some(Completion::Table(source)) = &branch.ty.completion else {
+        panic!("expected a table source");
+    };
+    assert_eq!(source.fixed[0].column.item, "kind");
+    assert_eq!(source.fixed[0].value.item, "branch");
+    assert!(matches!(
+        meta(&signature(
+            &engine_state,
+            "git switch <mode: string@[fast slow]>"
+        ))
+        .route[2],
+        RoutePart::Hole(_)
+    ));
+
+    // A def's name still may not run into its parameters.
+    let reported = errors("def \"a<b\"[] {}");
+    assert!(!reported.is_empty());
+}
+
 #[test]
 fn a_section_flag_must_be_declared_on_the_parent() {
     let reported = errors(

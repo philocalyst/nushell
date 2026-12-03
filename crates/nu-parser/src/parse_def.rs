@@ -531,7 +531,7 @@ fn parse_def_inner(
     let (command_spans, rest_spans) = spans.split_at(split_id);
 
     if let Some(name_span) = decl_name_span(working_set, rest_spans)
-        && let Some(err) = detect_params_in_name(working_set, name_span, decl_id)
+        && let Some(err) = detect_params_in_name(working_set, name_span, decl_id, false)
     {
         working_set.error(err);
         return garbage_result(working_set);
@@ -814,7 +814,7 @@ fn parse_extern_inner(
             let (command_spans, rest_spans) = spans.split_at(split_id);
 
             if let Some(name_span) = decl_name_span(working_set, rest_spans)
-                && let Some(err) = detect_params_in_name(working_set, name_span, decl_id)
+                && let Some(err) = detect_params_in_name(working_set, name_span, decl_id, true)
             {
                 working_set.error(err);
                 return (garbage(working_set, Span::concat(spans)), None);
@@ -1360,10 +1360,18 @@ fn detect_params_in_name(
     working_set: &StateWorkingSet,
     name_span: Span,
     decl_id: DeclId,
+    has_holes: bool,
 ) -> Option<ParseError> {
     let name = working_set.get_span_contents(name_span);
+    // A hole in an extern's name, `<b: string@refs.name(kind: x)>`, may hold brackets.
+    let mut in_hole = 0usize;
     for (offset, char) in name.iter().enumerate() {
-        if *char == b'[' || *char == b'(' {
+        match char {
+            b'<' if has_holes => in_hole += 1,
+            b'>' => in_hole = in_hole.saturating_sub(1),
+            _ => {}
+        }
+        if in_hole == 0 && (*char == b'[' || *char == b'(') {
             return Some(ParseError::LabeledErrorWithHelp {
                 error: "no space between name and parameters".into(),
                 label: "expected space".into(),
