@@ -10,7 +10,7 @@ use crate::{
     script::{Quoting, encode_for_quoting, split_simple_command},
     spec::{Domain, Lookup, Mount, Provider, RouteKey, RuleKind, SlotKind, Spec},
     table::Table,
-    values::{Call, slot_key, switch_given},
+    values::{Call, slot_key, superseded_switches, switch_given},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -236,11 +236,12 @@ pub trait Catalog {
         None
     }
     /// Run the provider `name` (a `def` whose pipeline ends in a table) in the local world, with
-    /// its parameters bound by name, and what it is `asked`.
+    /// its parameters bound by name, and what it is `asked`. Each parameter has every value the
+    /// line gives it, in written order: a list parameter takes them all, a scalar the last.
     fn provide_table(
         &self,
         _name: &str,
-        _params: &[(String, String)],
+        _params: &[(String, Vec<String>)],
         _asked: &Asked<'_>,
     ) -> Option<Provided> {
         None
@@ -2439,10 +2440,13 @@ fn given_by_options(
     upto: usize,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    let superseded = superseded_switches(spec, scan);
     for ev in scan.events.iter().filter(|ev| ev.atom < upto) {
         let (slot, value) = match ev.kind {
             Kind::Option { slot } if !spec.slots()[slot].takes_value() => {
-                out.push(switch_given(spec, slot));
+                if !superseded.contains(&ev.atom) {
+                    out.push(switch_given(spec, slot));
+                }
                 continue;
             }
             Kind::Operand { slot } => (slot, words[ev.atom]),

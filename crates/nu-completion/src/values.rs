@@ -15,7 +15,7 @@ use crate::{
         call_cwd, push_offer, sub_range,
     },
     scan::{Kind, Scan},
-    spec::{Domain, LedgerOp, Spec, TableDomain, TableSource},
+    spec::{Domain, LedgerOp, RuleKind, Spec, TableDomain, TableSource},
 };
 use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
@@ -48,6 +48,33 @@ pub(crate) fn switch_given(spec: &Spec, slot: usize) -> (String, String) {
         Some(negated) => (slot_key(&negated.name).to_owned(), "false".into()),
         None => (slot_key(&def.name).to_owned(), "true".into()),
     }
+}
+
+/// The words of switches a later switch of the same group overrides: `--track --no-track`
+/// gives only `track=false`, and of `(--a | --b)*` only the last written counts.
+pub(crate) fn superseded_switches(spec: &Spec, scan: &Scan) -> BTreeSet<usize> {
+    let slots = spec.slots();
+    let group = |slot: usize| -> Option<usize> {
+        if let Some(of) = slots[slot].negated_of {
+            return Some(of);
+        }
+        if slots.iter().any(|s| s.negated_of == Some(slot)) {
+            return Some(slot);
+        }
+        (spec.rules().iter())
+            .position(|r| r.kind == RuleKind::Overrides && r.group.contains(&slot))
+            .map(|rule| slots.len() + rule)
+    };
+    let switches: Vec<(usize, usize)> = (scan.events.iter())
+        .filter_map(|ev| match ev.kind {
+            Kind::Option { slot } if !slots[slot].takes_value() => Some((ev.atom, group(slot)?)),
+            _ => None,
+        })
+        .collect();
+    (switches.iter().enumerate())
+        .filter(|(i, (_, g))| switches[i + 1..].iter().any(|(_, later)| later == g))
+        .map(|(_, (atom, _))| *atom)
+        .collect()
 }
 
 /// What a reading of `grammar` binds, by key, reading each binding's text with `text`.
@@ -88,6 +115,7 @@ impl Call<'_, '_> {
         let (spec, words) = (self.spec, self.words);
         let mut out = Given::new();
         let mut tails = BTreeSet::new();
+        let superseded = superseded_switches(spec, self.scan);
         for ev in &self.scan.events {
             if ev.atom == self.hole {
                 continue;
@@ -95,7 +123,7 @@ impl Call<'_, '_> {
             match ev.kind {
                 Kind::Option { slot } => {
                     let def = &spec.slots()[slot];
-                    if !def.takes_value() && def.glued.is_none() {
+                    if !def.takes_value() && def.glued.is_none() && !superseded.contains(&ev.atom) {
                         out.push(switch_given(spec, slot));
                     }
                     // A glued spelling gives the holes in it (`-c:v` gives `stream`).
@@ -618,15 +646,18 @@ impl Router<'_> {
         range: Range<usize>,
         typed: &str,
     ) {
+        // Every value of a parameter from the nearest place that gives any: the reading, the
+        // call, then the routes above it.
         let declared = cx.declared();
-        let param = |name: &str| -> Option<String> {
-            (given.first().into_iter().flatten())
-                .chain(&declared)
-                .chain(cx.inherited.values)
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.clone())
+        let reading = given.first().map_or(&[][..], Vec::as_slice);
+        let param = |name: &str| -> Option<Vec<String>> {
+            [reading, &declared, cx.inherited.values]
+                .into_iter()
+                .map(|from| values_of(from, name))
+                .find(|values| !values.is_empty())
+                .map(|values| values.into_iter().map(str::to_owned).collect())
         };
-        let params: Vec<(String, String)> = (table.params.iter())
+        let params: Vec<(String, Vec<String>)> = (table.params.iter())
             .filter_map(|p| Some((p.clone(), param(p)?)))
             .collect();
         let (rows, source) = match &table.source {
@@ -795,10 +826,12 @@ mod tests {
         fn provide_table(
             &self,
             name: &str,
-            params: &[(String, String)],
+            params: &[(String, Vec<String>)],
             _: &Asked<'_>,
         ) -> Option<Provided> {
-            let keyed: String = params.iter().map(|(k, v)| format!(" {k}={v}")).collect();
+            let keyed: String = (params.iter())
+                .map(|(k, v)| format!(" {k}={}", v.join(",")))
+                .collect();
             let (table, freshness) =
                 (self.tables.get(&format!("{name}{keyed}"))).or_else(|| self.tables.get(name))?;
             Some(Provided {
@@ -1757,6 +1790,46 @@ mod tests {
             ["NEW", "RELATED"]
         );
         assert_eq!(shelf.offered("fw -m state --port 2⌶"), Vec::<String>::new());
+    }
+
+    /// A list parameter takes every value the line gives it; a switch and its negation give
+    /// only the last written.
+    #[test]
+    fn parameters_take_every_value_and_the_last_switch() {
+        let mut g = SeqGrammar::default();
+        let key = hole(
+            &mut g,
+            Some("key"),
+            Lexeme::Free,
+            Some(column("jq-keys", "key", &[], &["files", "raw"])),
+        );
+        let filter = g.anonymous(SeqAtom::Group(vec![SeqAtom::lit("."), key]));
+        let g = Arc::new(g);
+        let slots = vec![
+            flag("--raw", None, false),
+            Slot {
+                negated_of: Some(0),
+                ..flag("--no-raw", None, false)
+            },
+            Slot::valued("filter", SlotKind::Required),
+            Slot::valued("files", SlotKind::Rest),
+        ];
+        let shelf = Shelf {
+            specs: vec![extern_(
+                "jq",
+                slots,
+                vec![(2, chars(filter)), (3, Domain::Path)],
+                ExternMeta::default(),
+                &g,
+            )],
+            ..Shelf::default()
+        }
+        .table("jq-keys files=a.json,b.json", &["key"], &[&["both"]])
+        .table("jq-keys files=a.json raw=false", &["key"], &[&["cooked"]])
+        .table("jq-keys files=a.json raw=true", &["key"], &[&["raw"]]);
+        assert_eq!(shelf.offered("jq .⌶ a.json b.json"), ["both"]);
+        assert_eq!(shelf.offered("jq --raw --no-raw .⌶ a.json"), ["cooked"]);
+        assert_eq!(shelf.offered("jq --no-raw --raw .⌶ a.json"), ["raw"]);
     }
 
     /// Labels declared on the line and not yet consumed.
