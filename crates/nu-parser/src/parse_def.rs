@@ -6,6 +6,11 @@ use crate::{
     parse_keywords::{find_keyword_decl, is_uncallable_name, reject_parser_keyword_name},
     parse_patterns::check_binding_type,
     parse_pipelines::redirecting_builtin_error,
+    parse_sequence::{
+        check_declaration, check_route_flags, is_sequence_type, parse_route, predeclared_type_shape,
+    },
+    parse_shape_specs::BUILTIN_TYPE_NAMES,
+    parse_type_alias::is_valid_type_alias_name,
     parser::{
         ArgumentParsingLevel, CallKind, ParsedInternalCall, compile_block_with_id, parse_attribute,
         parse_full_signature, parse_internal_call, parse_string,
@@ -15,10 +20,11 @@ use crate::{
 
 use itertools::Itertools;
 use nu_protocol::{
-    CommandWideCompleter, CustomExample, DeclId, FromValue, ParseError, PositionalArg, Signature,
-    Span, Spanned, SyntaxShape, Type, Value,
+    CommandWideCompleter, CustomExample, DeclId, ExternMeta, FlagValue, FromValue, ParseError,
+    PositionalArg, Signature, Span, Spanned, SyntaxShape, Type, TypeAlias, Value,
     ast::{AttributeBlock, Call, Expr, Expression, Pipeline},
     category_from_string,
+    engine::Command,
     engine::{CommandType, StateWorkingSet},
     eval_const::eval_constant,
     shell_error::generic::GenericError,
@@ -70,13 +76,26 @@ pub fn parse_def_predecl(working_set: &mut StateWorkingSet, spans: &[Span]) {
             b"def" => false,
             b"extern" => true,
             b"type" => {
-                // Only the name and position of a type alias are recorded, so that a use above
-                // the definition can be reported as such. Its type is parsed in order.
-                if let [name, equals, ..] = spans[pos..]
+                // The name and position of a type alias are recorded, so that a use above the
+                // definition can be reported as such; an ordinary type is parsed in order. One
+                // written in the completion language is declared now, so that the sequences of
+                // the block can name each other in any order; its statement fills it in.
+                if let [name, equals, ref rhs @ ..] = spans[pos..]
                     && working_set.get_span_contents(equals) == b"="
                 {
+                    let statement = Span::concat(spans);
                     let name = working_set.get_span_contents(name).to_vec();
-                    working_set.add_type_predecl(name, Span::concat(spans));
+                    if !rhs.is_empty()
+                        && is_sequence_type(working_set.get_span_contents(Span::concat(rhs)))
+                        && is_valid_type_alias_name(&name)
+                        && !BUILTIN_TYPE_NAMES.contains(&name.as_slice())
+                    {
+                        let shape = predeclared_type_shape(working_set, Span::concat(rhs));
+                        let name = String::from_utf8_lossy(&name).into_owned();
+                        working_set.add_type_alias(TypeAlias::new(name, shape, statement));
+                    } else {
+                        working_set.add_type_predecl(name, statement);
+                    }
                 }
                 return;
             }
@@ -165,6 +184,15 @@ pub fn parse_def_predecl(working_set: &mut StateWorkingSet, spans: &[Span]) {
     } else {
         CommandType::Custom
     };
+
+    // Another `extern` of the same name in the same block is another reading of it, parsed in
+    // its turn (see `parse_extern_inner`).
+    if is_extern
+        && let Some(existing) = working_set.find_predecl_in_current_scope(signature.name.as_bytes())
+        && working_set.get_decl(existing).command_type() == CommandType::External
+    {
+        return;
+    }
 
     let decl = signature.predeclare_with_command_type(command_type);
 
@@ -840,7 +868,13 @@ fn parse_extern_inner(
                 );
             }
 
-            if let Some(decl_id) = working_set.find_predecl(name.as_bytes()) {
+            let predecl = working_set.find_predecl(name.as_bytes());
+            // A second `extern` of a name in the same scope is another reading of it.
+            let earlier = predecl
+                .is_none()
+                .then(|| earlier_reading(working_set, name.as_bytes()))
+                .flatten();
+            if predecl.is_some() || earlier.is_some() {
                 let external_name = if let Some(mod_name) = module_name {
                     if name.as_bytes() == b"main" {
                         String::from_utf8_lossy(mod_name).to_string()
@@ -878,25 +912,47 @@ fn parse_extern_inner(
                     }
                 }
 
+                if let Some(meta) = signature.extern_meta.as_deref_mut() {
+                    meta.route = parse_route(working_set, name_expr.span);
+                    check_route_flags(working_set, &meta.route);
+                    check_declaration(working_set, &meta.body, Some(&meta.route));
+                    if strict {
+                        check_strict(working_set, meta);
+                    }
+                    if let Some(mut earlier) = earlier {
+                        if let Some(earlier_meta) = earlier.extern_meta.as_deref_mut() {
+                            meta.readings = std::mem::take(&mut earlier_meta.readings);
+                        }
+                        meta.readings.push(earlier);
+                    }
+                }
+
                 let (attribute_vals, examples) =
                     handle_special_attributes(attributes, working_set, &mut signature);
+                let block_id = body_expr.and_then(|x| x.as_block());
+                if block_id.is_some() && predecl.is_none() {
+                    working_set.error(ParseError::LabeledError(
+                        "An extern with a body has a single reading".into(),
+                        "declared earlier in this scope".into(),
+                        name_expr.span,
+                    ));
+                }
 
-                let declaration = working_set.get_decl_mut(decl_id);
-
-                if let Some(block_id) = body_expr.and_then(|x| x.as_block()) {
+                let declaration: Option<Box<dyn Command>> = if let Some(block_id) = block_id {
                     if signature.rest_positional.is_none() {
                         working_set.error(ParseError::InternalError(
                             "Extern block must have a rest positional argument".into(),
                             name_expr.span,
                         ));
+                        None
                     } else {
-                        *declaration = signature.clone().into_block_command(
+                        let declaration = signature.clone().into_block_command(
                             block_id,
                             attribute_vals,
                             examples,
                         );
-
                         working_set.get_block_mut(block_id).signature = signature;
+                        Some(declaration)
                     }
                 } else {
                     if signature.rest_positional.is_none() {
@@ -907,18 +963,28 @@ fn parse_extern_inner(
                         );
                     }
 
-                    let decl = KnownExternal {
+                    Some(Box::new(KnownExternal {
                         signature,
                         attributes: attribute_vals,
                         examples,
                         structured,
                         span: call_span,
-                    };
+                    }))
+                };
 
-                    *declaration = Box::new(decl);
+                match (predecl, declaration) {
+                    (Some(decl_id), declaration) => {
+                        if let Some(declaration) = declaration {
+                            *working_set.get_decl_mut(decl_id) = declaration;
+                        }
+                        result = Some((name.as_bytes().to_vec(), decl_id));
+                    }
+                    (None, Some(declaration)) => {
+                        let decl_id = working_set.add_decl(declaration);
+                        result = Some((name.as_bytes().to_vec(), decl_id));
+                    }
+                    (None, None) => {}
                 }
-
-                result = Some((name.as_bytes().to_vec(), decl_id));
             } else {
                 working_set.error(ParseError::InternalError(
                     "Predeclaration failed to add declaration".into(),
@@ -1080,6 +1146,37 @@ fn handle_special_attributes(
     signature.category = category_from_string(&category);
 
     (attribute_vals, examples)
+}
+
+/// The signature of the `extern` this block already declared under `name`, which a second
+/// `extern` of the name joins as another reading.
+fn earlier_reading(working_set: &StateWorkingSet, name: &[u8]) -> Option<Signature> {
+    let decl = working_set.get_decl(working_set.find_decl_in_current_scope(name)?);
+    if decl.command_type() != CommandType::External || decl.block_id().is_some() {
+        return None;
+    }
+    let signature = decl.signature();
+    signature.extern_meta.is_some().then_some(signature)
+}
+
+/// `extern --strict` rejects flags its signature doesn't declare, and only classic spellings
+/// are declared there, so a strict extern can't use the others.
+fn check_strict(working_set: &mut StateWorkingSet, meta: &ExternMeta) {
+    for flag in meta.flags() {
+        let classic = flag.leading_text().starts_with("--")
+            || flag.leading_text().chars().count() == 2 && flag.leading_text().starts_with('-');
+        let simple = !flag.is_glued()
+            && flag.optional_attached.is_none()
+            && matches!(flag.value, FlagValue::Switch | FlagValue::Value(_));
+        if !(classic && simple) {
+            working_set.error(ParseError::LabeledErrorWithHelp {
+                error: "`extern --strict` can't check this flag".into(),
+                label: "a spelling Nushell's call parser doesn't read".into(),
+                help: "drop `--strict`, or spell the flag `--long(-s): T`".into(),
+                span: flag.span,
+            });
+        }
+    }
 }
 
 /// The span of the name in the words after `def` or `extern`, which follows any flags, as in

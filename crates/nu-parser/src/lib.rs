@@ -22,6 +22,7 @@ mod parse_literals;
 mod parse_module;
 mod parse_patterns;
 mod parse_pipelines;
+mod parse_sequence;
 mod parse_shape_specs;
 mod parse_signatures;
 mod parse_source;

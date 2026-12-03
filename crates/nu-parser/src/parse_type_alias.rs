@@ -4,9 +4,12 @@ use crate::{
     parse_helpers::garbage_pipeline,
     parse_keywords::find_keyword_decl,
     parse_pipelines::redirecting_builtin_error,
+    parse_sequence::{is_sequence_type, parse_type_definition},
     parse_shape_specs::{BUILTIN_TYPE_NAMES, parse_shape_name},
     parser::{ArgumentParsingLevel, CallKind, ParsedInternalCall, parse_internal_call},
 };
+use std::sync::Arc;
+
 use nu_protocol::{
     ParseError, Span, SyntaxShape, Type, TypeAlias, TypeAliasId,
     ast::{Call, Expr, Expression, Keyword, Pipeline},
@@ -16,7 +19,7 @@ use nu_protocol::{
 /// Whether `name` can be used as a type alias name: a letter or `_`, then letters, digits, `_`
 /// and `-`. Other characters would be split off wherever the name is used: `@` starts a
 /// completer, `:` and `,` separate record fields, and `<` and `>` hold type parameters.
-fn is_valid_type_alias_name(name: &[u8]) -> bool {
+pub(crate) fn is_valid_type_alias_name(name: &[u8]) -> bool {
     let Ok(name) = std::str::from_utf8(name) else {
         return false;
     };
@@ -29,10 +32,12 @@ fn is_valid_type_alias_name(name: &[u8]) -> bool {
 
 /// Parse `[export] type <name> = <type>` and define the type alias in the current scope.
 ///
-/// The right-hand side is any type a parameter annotation accepts, without a `@completer`: a
-/// completer belongs to a parameter, so it is written there, as in `c: Color@[red green blue]`.
-/// A right-hand side that doesn't parse still defines the name, as `any`, so each mistake is
-/// reported once, here, and not again at every use.
+/// The right-hand side is any type a parameter annotation accepts, or one written in the
+/// completion language: a sequence `[ … ]`, alternatives `[a] | [b]`, or a type with a source
+/// (`int@procs.pid`). Such an alias was declared before its block was parsed (see
+/// [`crate::parse_def_predecl`]), so the statement fills that declaration in, and sequences may
+/// name each other in any order. A right-hand side that doesn't parse still defines the name,
+/// as `any`, so each mistake is reported once, here, and not again at every use.
 ///
 /// Returns the call to the `type` keyword and, unless the name was rejected, the new alias.
 pub fn parse_type_alias(
@@ -158,9 +163,17 @@ pub fn parse_type_alias(
         return (garbage_pipeline(working_set, spans), None);
     }
 
+    let mut sequence = None;
+    let mut completion = None;
     let (type_span, shape) = if type_spans.is_empty() {
         working_set.error(ParseError::MissingType(equals_span));
         (Span::point(equals_span.end), SyntaxShape::Any)
+    } else if is_sequence_type(working_set.get_span_contents(Span::concat(type_spans))) {
+        let type_span = Span::concat(type_spans);
+        let definition = parse_type_definition(working_set, type_span);
+        sequence = definition.sequence.map(Arc::new);
+        completion = definition.completion;
+        (type_span, definition.shape)
     } else {
         // A generic type such as `record<a: int, b: string>` is split into several spans at its
         // spaces. Join them and read them again as one type, as a `let` annotation does.
@@ -194,11 +207,25 @@ pub fn parse_type_alias(
         (type_span, parsed.unwrap_or(SyntaxShape::Any))
     };
 
-    let type_alias_id = working_set.add_type_alias(TypeAlias::new(
+    let statement_span = Span::concat(lite_command.command_parts());
+    let mut alias = TypeAlias::new(
         String::from_utf8_lossy(&name).into_owned(),
         shape,
         call_span,
-    ));
+    );
+    alias.sequence = sequence;
+    alias.completion = completion;
+    let predeclared = working_set
+        .find_type_alias(&name)
+        .filter(|id| id.get() >= working_set.permanent().num_type_aliases())
+        .filter(|id| working_set.get_type_alias(*id).span == statement_span);
+    let type_alias_id = match predeclared {
+        Some(id) => {
+            *working_set.get_type_alias_mut(id) = alias;
+            id
+        }
+        None => working_set.add_type_alias(alias),
+    };
 
     // Nothing reads these arguments at run time; they are there for `ast`, highlighting and
     // `--help`, which show the statement as written.

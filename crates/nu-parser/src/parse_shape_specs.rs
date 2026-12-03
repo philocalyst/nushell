@@ -125,6 +125,16 @@ fn type_name(bytes: &[u8]) -> &[u8] {
         .map_or(bytes, |idx| &bytes[..idx])
 }
 
+/// The completion a parameter annotated with the type alias `bytes` gets when it writes none
+/// of its own: the alias's `@source` (`type color = string@[red green]`).
+pub(crate) fn type_alias_completion(
+    working_set: &StateWorkingSet,
+    bytes: &[u8],
+) -> Option<Completion> {
+    let id = working_set.find_type_alias(bytes)?;
+    working_set.get_type_alias(id).completion.clone()
+}
+
 /// Return what the type alias `bytes` expands to, or report why `bytes` names no type.
 fn expand_type_alias(working_set: &mut StateWorkingSet, bytes: &[u8], span: Span) -> SyntaxShape {
     let name = type_name(bytes);
