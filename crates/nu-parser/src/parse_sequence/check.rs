@@ -139,10 +139,10 @@ fn ancestor_names(working_set: &StateWorkingSet, route: &[RoutePart]) -> Vec<Str
             continue;
         };
         let signature = working_set.get_decl(decl_id).signature();
-        names.extend(signature.named.iter().map(flag_name));
+        names.extend(signature.named.iter().flat_map(flag_names));
         for meta in readings(&signature) {
             let declaration = Declaration::of(&meta.body);
-            names.extend(declaration.flags.iter().map(|flag| flag.name().to_string()));
+            names.extend(declaration.flags.iter().flat_map(|flag| spec_names(flag)));
             names.extend(
                 declaration
                     .holes
@@ -171,6 +171,19 @@ fn flag_name(flag: &Flag) -> String {
         Some(short) if flag.long.is_empty() => short.to_string(),
         _ => flag.long.clone(),
     }
+}
+
+/// The names a signature flag is bound by: its long name and its letter.
+fn flag_names(flag: &Flag) -> impl Iterator<Item = String> {
+    (!flag.long.is_empty())
+        .then(|| flag.long.clone())
+        .into_iter()
+        .chain(flag.short.map(String::from))
+}
+
+/// The names a flag of a declaration binds by: its name and its letter.
+fn spec_names(flag: &FlagSpec) -> impl Iterator<Item = String> {
+    std::iter::once(flag.name().to_string()).chain(flag.short.as_ref().map(|s| s.item.to_string()))
 }
 
 /// The parameters completion itself gives every provider: the text at the cursor, where it
@@ -263,7 +276,7 @@ pub(crate) fn check_declaration(
 
     if let Some(route) = route {
         let mut bound: Vec<String> = ancestor_names(working_set, route);
-        bound.extend(declaration.flags.iter().map(|flag| flag.name().to_string()));
+        bound.extend(declaration.flags.iter().flat_map(|flag| spec_names(flag)));
         bound.extend(
             declaration
                 .holes
@@ -304,7 +317,7 @@ pub(crate) fn check_declaration(
             };
             for branch in &sequence.branches {
                 let inner = Declaration::of(&branch.elements);
-                bound.extend(inner.flags.iter().map(|flag| flag.name().to_string()));
+                bound.extend(inner.flags.iter().flat_map(|flag| spec_names(flag)));
                 bound.extend(
                     (inner.holes.iter())
                         .filter_map(|hole| hole.join_key())
@@ -328,22 +341,23 @@ pub(crate) fn check_declaration(
         for (decl_id, span) in providers {
             let decl = working_set.get_decl(decl_id);
             let signature = decl.signature();
+            // Each parameter with the names it may be bound by.
             let parameters = signature
                 .required_positional
                 .iter()
                 .chain(&signature.optional_positional)
                 .chain(&signature.rest_positional)
-                .map(|positional| positional.name.clone())
+                .map(|positional| (positional.name.clone(), vec![positional.name.clone()]))
                 .chain(
                     signature
                         .named
                         .iter()
                         .filter(|flag| flag.long != "help")
-                        .map(flag_name),
+                        .map(|flag| (flag_name(flag), flag_names(flag).collect())),
                 );
-            for param in parameters {
+            for (param, names) in parameters {
                 if !ENGINE_PARAMETERS.contains(&param.as_str())
-                    && !bound.iter().any(|name| same_name(name, &param))
+                    && !(bound.iter()).any(|bound| names.iter().any(|name| same_name(bound, name)))
                 {
                     errors.push(ParseError::UnboundProviderParameter {
                         provider: decl.name().to_string(),

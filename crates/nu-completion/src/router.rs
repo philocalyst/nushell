@@ -10,7 +10,7 @@ use crate::{
     script::{Quoting, encode_for_quoting, split_simple_command},
     spec::{Domain, Lookup, Mount, Provider, RouteKey, RuleKind, SlotKind, Spec},
     table::Table,
-    values::{Call, slot_key, superseded_switches, switch_given},
+    values::{Call, slot_given, superseded_switches, switch_given},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -2511,7 +2511,7 @@ fn given_by_options(
         let (slot, value) = match ev.kind {
             Kind::Option { slot } if !spec.slots()[slot].takes_value() => {
                 if !superseded.contains(&ev.atom) {
-                    out.push(switch_given(spec, slot));
+                    out.extend(switch_given(spec, slot));
                 }
                 continue;
             }
@@ -2520,10 +2520,7 @@ fn given_by_options(
             _ => continue,
         };
         if let Some(value) = value {
-            out.push((
-                slot_key(&spec.slots()[slot].name).to_owned(),
-                value.to_owned(),
-            ));
+            out.extend(slot_given(&spec.slots()[slot], value));
         }
     }
     out

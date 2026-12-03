@@ -246,7 +246,33 @@ pub struct TableDomain {
     pub joins: Vec<Join>,
     /// The provider's parameters, bound by name to the holes and flags of the call and of the
     /// routes it is under (`--profile`).
-    pub params: Vec<String>,
+    pub params: Vec<Param>,
+}
+
+/// A parameter of a provider, which the line gives a value by its name or its short flag's
+/// letter (`--socket(-L)` binds a `-L` or `--socket` of the call); `-` and `_` are alike.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Param {
+    /// The name the provider is handed the value by.
+    pub name: String,
+    /// The letter of the provider's short flag, if it has a long one too.
+    pub short: Option<String>,
+}
+
+impl Param {
+    /// The names the line may give the parameter by: its name, then its short letter.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.name.as_str()).chain(self.short.as_deref())
+    }
+}
+
+impl From<&str> for Param {
+    fn from(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            short: None,
+        }
+    }
 }
 
 /// What a ledger hole does with the label it holds.

@@ -601,7 +601,10 @@ fn cwd_options_rebase_paths() {
     );
     assert_eq!(paths_in(&shelf, "tar -C sub ⌶"), Some(Some("sub".into())));
     assert_eq!(paths_in(&shelf, "tar ⌶"), Some(None));
-    assert_eq!(paths_in(&shelf, "git -C sub add ⌶"), Some(Some("sub".into())));
+    assert_eq!(
+        paths_in(&shelf, "git -C sub add ⌶"),
+        Some(Some("sub".into()))
+    );
     // The option's own value is a directory.
     let why = shelf.why("tar -C ⌶");
     assert!(why.iter().any(|l| l.contains("defer=dir")), "{why:?}");
@@ -645,4 +648,28 @@ fn scoped_sections_open_in_every_branch() {
             .contains(&"faststart".to_owned())
     );
     assert!(!(shelf.offered("ffmpeg -i in.mkv -f webm -mov⌶")).contains(&"-movflags".to_owned()));
+}
+
+/// A provider's flag binds by its long name or its letter, and `-` and `_` are alike.
+#[test]
+fn provider_parameters_bind_by_long_or_short_name() {
+    let shelf = Shelf::of(
+        r#"
+        def panes [--socket(-L): string, --config_file: string] { [] }
+        extern tmux [-L: string, --config-file(-f): path, ...commands: string@(command --until [";"] --repeat)]
+        extern "tmux kill-pane" [-t: string@panes.pane]
+        def srv-panes [--socket(-L): string] { [] }
+        extern srv [--socket(-S): string]
+        extern "srv attach" [pane: string@srv-panes.pane]
+        "#,
+    )
+    .table("panes", &["pane"], &[&["local"]])
+    .table("panes socket=a", &["pane"], &[&["on-a"]])
+    .table("panes config_file=x.conf", &["pane"], &[&["from-x"]])
+    .table("srv-panes socket=a", &["pane"], &[&["on-a"]]);
+    assert_eq!(shelf.offered("tmux kill-pane -t ⌶"), ["local"]);
+    assert_eq!(shelf.offered("tmux -L a kill-pane -t ⌶"), ["on-a"]);
+    assert_eq!(shelf.offered("tmux -f x.conf kill-pane -t ⌶"), ["from-x"]);
+    assert_eq!(shelf.offered("srv --socket a attach ⌶"), ["on-a"]);
+    assert_eq!(shelf.offered("srv -S a attach ⌶"), ["on-a"]);
 }

@@ -31,8 +31,8 @@ pub use router::{
 pub use rules::{Claim, Standing};
 pub use scan::{Event, Kind, Profile, Scan};
 pub use spec::{
-    Arity, Code, Diagnostic, Domain, ExternMeta, Grammars, Join, LedgerOp, Lookup, Mount, Provider,
-    RouteKey, Rule, RuleKind, Slot, SlotKind, Spec, TableDomain, TableSource, Terminator, Values,
-    WordItem,
+    Arity, Code, Diagnostic, Domain, ExternMeta, Grammars, Join, LedgerOp, Lookup, Mount, Param,
+    Provider, RouteKey, Rule, RuleKind, Slot, SlotKind, Spec, TableDomain, TableSource, Terminator,
+    Values, WordItem,
 };
 pub use table::{Table, TableError};

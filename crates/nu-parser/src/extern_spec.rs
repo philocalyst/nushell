@@ -28,8 +28,8 @@
 
 use nu_completion::{
     Arity, Domain, ExternMeta as SpecMeta, Granularity, Hole as SeqHole, HoleId, Join, LedgerOp,
-    Lexeme, RouteKey, Rule, RuleKind, SeqAtom, SeqFlag, SeqGrammar, SeqId, Slot, SlotKind, Spec,
-    Table, TableDomain, TableSource, Terminator, Values, WordItem,
+    Lexeme, Param, RouteKey, Rule, RuleKind, SeqAtom, SeqFlag, SeqGrammar, SeqId, Slot, SlotKind,
+    Spec, Table, TableDomain, TableSource, Terminator, Values, WordItem,
 };
 use nu_protocol::{
     BuiltinCompletion, BuiltinTable, Completion, DeclId, Delegation, Element, ElementKind,
@@ -1204,21 +1204,25 @@ impl Lowerer<'_> {
         name
     }
 
-    /// The parameters of a provider that the line binds by name.
-    fn params(&self, decl: DeclId) -> Vec<String> {
+    /// The parameters of a provider that the line binds by name: a flag by its long name or
+    /// its letter (the letter alone names a short-only flag).
+    fn params(&self, decl: DeclId) -> Vec<Param> {
         let signature = self.working_set.get_decl(decl).signature();
         let positionals = (signature.required_positional.iter())
             .chain(&signature.optional_positional)
             .chain(&signature.rest_positional)
-            .map(|p| p.name.clone());
+            .map(|p| Param::from(p.name.as_str()));
         let flags = (signature.named.iter())
             .filter(|f| f.long != "help")
             .map(|f| match (f.long.is_empty(), f.short) {
-                (true, Some(short)) => short.to_string(),
-                _ => f.long.clone(),
+                (true, Some(short)) => Param::from(short.to_string().as_str()),
+                _ => Param {
+                    name: f.long.clone(),
+                    short: f.short.map(String::from),
+                },
             });
         (positionals.chain(flags))
-            .filter(|name| !ASKED.contains(&name.as_str()))
+            .filter(|param| !ASKED.contains(&param.name.as_str()))
             .collect()
     }
 

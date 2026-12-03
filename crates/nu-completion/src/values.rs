@@ -15,7 +15,7 @@ use crate::{
         call_cwd, push_offer, sub_range,
     },
     scan::{Kind, Scan},
-    spec::{Domain, LedgerOp, RuleKind, Spec, TableDomain, TableSource},
+    spec::{Domain, LedgerOp, Param, RuleKind, Slot, Spec, TableDomain, TableSource},
 };
 use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
@@ -40,13 +40,33 @@ pub(crate) fn slot_key(name: &str) -> &str {
     name.trim_start_matches('-')
 }
 
-/// What a switch written on the line gives: `true` by its own key, or `false` by the key of the
-/// switch it negates (`--no-track` gives `track=false`).
-pub(crate) fn switch_given(spec: &Spec, slot: usize) -> (String, String) {
+/// Whether two keys name the same thing: `-` and `_` are alike (`cluster-id`, `cluster_id`).
+pub(crate) fn same_key(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && (a.bytes().zip(b.bytes()))
+            .all(|(a, b)| a == b || (a == b'-' || a == b'_') && (b == b'-' || b == b'_'))
+}
+
+/// What `value` written for `slot` gives: the value by the slot's key, and by its short
+/// option's too (`--socket(-L) x` gives `socket=x` and `L=x`), so that a provider binds it by
+/// either name.
+pub(crate) fn slot_given(slot: &Slot, value: &str) -> Vec<(String, String)> {
+    let mut out = vec![(slot_key(&slot.name).to_owned(), value.to_owned())];
+    if let Some(short) = slot.short.as_deref().map(slot_key)
+        && short != out[0].0
+    {
+        out.push((short.to_owned(), value.to_owned()));
+    }
+    out
+}
+
+/// What a switch written on the line gives: `true` by its own keys, or `false` by the keys of
+/// the switch it negates (`--no-track` gives `track=false`).
+pub(crate) fn switch_given(spec: &Spec, slot: usize) -> Vec<(String, String)> {
     let def = &spec.slots()[slot];
     match def.negated_of.and_then(|of| spec.slots().get(of)) {
-        Some(negated) => (slot_key(&negated.name).to_owned(), "false".into()),
-        None => (slot_key(&def.name).to_owned(), "true".into()),
+        Some(negated) => slot_given(negated, "false"),
+        None => slot_given(def, "true"),
     }
 }
 
@@ -124,7 +144,7 @@ fn pairs<'t>(
 
 fn values_of<'g>(given: &'g [(String, String)], key: &str) -> Vec<&'g str> {
     (given.iter())
-        .filter(|(k, _)| k == key)
+        .filter(|(k, _)| same_key(k, key))
         .map(|(_, v)| v.as_str())
         .collect()
 }
@@ -157,7 +177,7 @@ impl Call<'_, '_> {
                 Kind::Option { slot } => {
                     let def = &spec.slots()[slot];
                     if !def.takes_value() && def.glued.is_none() && !superseded.contains(&ev.atom) {
-                        out.push(switch_given(spec, slot));
+                        out.extend(switch_given(spec, slot));
                     }
                     // A glued spelling gives the holes in it (`-c:v` gives `stream`).
                     if let (Some(rule), Some(word)) = (def.glued, words[ev.atom]) {
@@ -188,10 +208,7 @@ impl Call<'_, '_> {
                         _ => words[ev.atom],
                     };
                     let Some(text) = text else { continue };
-                    out.push((
-                        slot_key(&spec.slots()[slot].name).to_owned(),
-                        text.to_owned(),
-                    ));
+                    out.extend(slot_given(&spec.slots()[slot], text));
                     if let Some(Domain::Sequence {
                         id,
                         granularity: Granularity::Chars,
@@ -809,15 +826,15 @@ impl Router<'_> {
         // call, then the routes above it.
         let declared = cx.declared();
         let reading = given.first().map_or(&[][..], Vec::as_slice);
-        let param = |name: &str| -> Option<Vec<String>> {
+        let param = |param: &Param| -> Option<Vec<String>> {
             [reading, &declared, cx.inherited.values]
                 .into_iter()
-                .map(|from| values_of(from, name))
+                .flat_map(|from| param.names().map(move |name| values_of(from, name)))
                 .find(|values| !values.is_empty())
                 .map(|values| values.into_iter().map(str::to_owned).collect())
         };
         let params: Vec<(String, Vec<String>)> = (table.params.iter())
-            .filter_map(|p| Some((p.clone(), param(p)?)))
+            .filter_map(|p| Some((p.name.clone(), param(p)?)))
             .collect();
         let (rows, source) = match &table.source {
             TableSource::Const(rows) => (Arc::clone(rows), "const".to_owned()),
