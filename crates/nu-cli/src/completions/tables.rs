@@ -74,15 +74,21 @@ where
     // own, as a script's: the line editor's keystrokes do not cancel its run, and live rows
     // serve it.
     let _request = (!cache.in_request()).then(|| cache.begin_request(RequestKind::Script));
-    let refresh = match stack.get_config(engine_state).completions.cache_size {
-        0 => Refresh::Live,
-        _ => refresh,
-    };
+    let keeps = stack.get_config(engine_state).completions.cache_size > 0;
+    let refresh = if keeps { refresh } else { Refresh::Live };
     let fresh = match refresh {
         Refresh::Live => Freshness::Live,
         _ => Freshness::Fresh,
     };
-    match cache.kept(&key) {
+    // Keeping nothing, only what this request's own run gave counts.
+    let kept = |key: &SourceKey| {
+        if keeps {
+            cache.kept(key)
+        } else {
+            cache.kept_live(key)
+        }
+    };
+    match kept(&key) {
         Kept::Fresh(rows) => {
             return Fetched {
                 rows: Some(rows),
@@ -106,7 +112,7 @@ where
         spawn(cache, ticket, refresh, prepare());
     }
     cache.wait_for(&key, host::budget(FOREGROUND));
-    match cache.kept(&key) {
+    match kept(&key) {
         Kept::Fresh(rows) => Fetched {
             rows: Some(rows),
             freshness: fresh,

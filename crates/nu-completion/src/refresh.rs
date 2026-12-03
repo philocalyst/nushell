@@ -18,7 +18,7 @@ use crate::router::Freshness;
 use nu_utils::time::Instant;
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
@@ -370,6 +370,9 @@ struct Inner<V> {
     runs: HashMap<SourceKey, Run>,
     /// The line editor's newest request.
     editor: u64,
+    /// The requests begun and not yet ended: live rows are kept only while one that wanted
+    /// them goes on.
+    active: HashSet<u64>,
     /// How many runs have finished, so that waiting can tell whether one did.
     finished: u64,
 }
@@ -433,6 +436,7 @@ impl<V> Default for TableCache<V> {
                     entries: HashMap::new(),
                     runs: HashMap::new(),
                     editor: 0,
+                    active: HashSet::new(),
                     finished: 0,
                 }),
                 finished: Condvar::new(),
@@ -464,9 +468,12 @@ impl<V: Clone> TableCache<V> {
             id: NEXT_REQUEST.fetch_add(1, Ordering::Relaxed),
             kind,
         };
+        let mut inner = self.inner();
+        inner.active.insert(current.id);
         if kind == RequestKind::Editor {
-            self.inner().editor = current.id;
+            inner.editor = current.id;
         }
+        drop(inner);
         let previous = CURRENT.replace(Some(current));
         Request {
             cache: self.clone(),
@@ -494,13 +501,25 @@ impl<V: Clone> TableCache<V> {
     /// What is kept for `key`, and how fresh it is. A run for `key` in flight is wanted by the
     /// current request.
     pub fn kept(&self, key: &SourceKey) -> Kept<V> {
+        self.lookup(key, false)
+    }
+
+    /// What the current request's own live run gave for `key`, if it gave anything: nothing
+    /// else kept counts, as when no source may be kept from one request to the next.
+    pub fn kept_live(&self, key: &SourceKey) -> Kept<V> {
+        self.lookup(key, true)
+    }
+
+    fn lookup(&self, key: &SourceKey, live_only: bool) -> Kept<V> {
         let current = self.current();
         let request = current.map_or(0, |current| current.id);
         let mut inner = self.inner();
         if let (Some(run), Some(current)) = (inner.runs.get_mut(key), current) {
             run.want(current);
         }
-        let Some(entry) = inner.entries.get_mut(key) else {
+        let Some(entry) = (inner.entries.get_mut(key))
+            .filter(|entry| !live_only || entry.refresh == Refresh::Live)
+        else {
             return Kept::Missing;
         };
         entry.used = Instant::now();
@@ -585,8 +604,19 @@ impl<V: Clone> TableCache<V> {
             }
             _ => None,
         };
+        // Live rows serve only the requests that wanted them and still go on.
+        let wanted = wanted.map(|mut wanted| {
+            if fetched
+                .as_ref()
+                .is_some_and(|(_, refresh, _)| *refresh == Refresh::Live)
+            {
+                wanted.retain(|request| inner.active.contains(request));
+            }
+            wanted
+        });
         if let (Some(wanted), Some((value, refresh, stamps))) = (wanted, fetched)
             && !ticket.cancel.load(Ordering::Relaxed)
+            && (refresh != Refresh::Live || !wanted.is_empty())
         {
             if inner.entries.len() >= CAPACITY && !inner.entries.contains_key(&ticket.key) {
                 let oldest = (inner.entries.iter())
@@ -771,12 +801,22 @@ impl<V: Clone> Request<V> {
 
 impl<V: Clone> Drop for Request<V> {
     fn drop(&mut self) {
+        let id = self.current.id;
+        let mut inner = self.cache.inner();
+        inner.active.remove(&id);
         if self.current.kind == RequestKind::Script {
-            let mut inner = self.cache.inner();
             for run in inner.runs.values_mut() {
-                run.scripts.retain(|id| *id != self.current.id);
+                run.scripts.retain(|script| *script != id);
             }
         }
+        // Live rows no request that goes on wanted serve no one any more.
+        let Inner {
+            entries, active, ..
+        } = &mut *inner;
+        entries.retain(|_, entry| {
+            entry.refresh != Refresh::Live || entry.requests.iter().any(|r| active.contains(r))
+        });
+        drop(inner);
         CURRENT.set(self.previous);
     }
 }
@@ -818,11 +858,33 @@ mod tests {
         fetch(&cache, &key("once"), 1, Refresh::Once);
         fetch(&cache, &key("live"), 2, Refresh::Live);
         assert_eq!(cache.kept(&key("live")), Kept::Fresh(2));
+        assert_eq!(cache.freshness(&key("live")), Some(Freshness::Live));
         drop(first);
         let _second = cache.begin_request(RequestKind::Script);
         assert_eq!(cache.kept(&key("once")), Kept::Fresh(1));
+        // Live rows go with the request that wanted them.
         assert_eq!(cache.kept(&key("live")), Kept::Missing);
-        assert_eq!(cache.freshness(&key("live")), Some(Freshness::Live));
+        assert_eq!(cache.freshness(&key("live")), None);
+    }
+
+    #[test]
+    fn keeping_nothing_reads_only_the_requests_own_live_rows() {
+        let cache = TableCache::default();
+        fetch(&cache, &key("source"), 1, Refresh::Once);
+        let request = cache.begin_request(RequestKind::Editor);
+        // Rows kept before are not read when nothing may be kept.
+        assert_eq!(cache.kept_live(&key("source")), Kept::Missing);
+        let ticket = cache.start(&key("source")).expect("a run");
+        cache.finish(ticket, Some((2, Refresh::Live, None)), UNTRACED);
+        assert_eq!(cache.kept_live(&key("source")), Kept::Fresh(2));
+        drop(request);
+        assert!(cache.entries().is_empty());
+        // A live run that ends after every request that wanted it keeps nothing.
+        let request = cache.begin_request(RequestKind::Editor);
+        let ticket = cache.start(&key("late")).expect("a run");
+        drop(request);
+        cache.finish(ticket, Some((3, Refresh::Live, None)), UNTRACED);
+        assert!(cache.entries().is_empty());
     }
 
     #[test]
