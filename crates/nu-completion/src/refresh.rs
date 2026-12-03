@@ -479,6 +479,11 @@ impl<V: Clone> TableCache<V> {
         Arc::as_ptr(&self.shared) as *const () as usize
     }
 
+    /// Whether a request is begun on this thread for this cache.
+    pub fn in_request(&self) -> bool {
+        self.current().is_some()
+    }
+
     /// The request begun on this thread for this cache, if any.
     fn current(&self) -> Option<Current> {
         CURRENT

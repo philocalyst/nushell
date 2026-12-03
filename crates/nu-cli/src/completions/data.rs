@@ -734,6 +734,27 @@ mod tests {
         .err()
     }
 
+    /// The status line evaluates outside any completion request: it is a request of its own,
+    /// so it sees what its run gives, also when nothing is kept (`cache_size = 0`), and a line
+    /// editor request begun meanwhile does not cancel it.
+    #[test]
+    fn a_preview_outside_a_request_is_a_request_of_its_own() {
+        let mut engine = engine();
+        let mut config = engine.get_config().as_ref().clone();
+        config.completions.cache_size = 0;
+        engine.set_config(config);
+        let stack = Stack::new();
+        let tables = &engine.completion.tables;
+        let editor = tables.begin_request(nu_completion::RequestKind::Editor);
+        std::thread::scope(|scope| {
+            let preview = scope.spawn(|| evaluate_text(&engine, &stack, "[1 2 3] | length"));
+            editor.cancel_unwanted();
+            let value = preview.join().expect("no panic");
+            assert_eq!(value.as_deref(), Some(&Value::test_int(3)));
+        });
+        assert!(failure_of(&engine, &stack, "[1 2 3] | get 7").is_some());
+    }
+
     #[test]
     fn what_only_reads_may_run() {
         let engine = engine();

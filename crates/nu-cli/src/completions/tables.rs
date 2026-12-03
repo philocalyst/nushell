@@ -13,7 +13,9 @@
 //! it runs an external command, reads what cannot be traced, or reads more files than are.
 
 use super::{EVALUATION_STACK_SIZE, host};
-use nu_completion::{FileRead, FileReads, Freshness, Kept, Refresh, SourceKey, TableCache, Ticket};
+use nu_completion::{
+    FileRead, FileReads, Freshness, Kept, Refresh, RequestKind, SourceKey, TableCache, Ticket,
+};
 use nu_protocol::{
     DeclId, Purity, RefreshPolicy, Value,
     ast::{Block, Expr, Traverse},
@@ -68,6 +70,10 @@ where
     R: FnOnce(Arc<AtomicBool>, FileReads) -> Option<SourceRows> + Send + 'static,
 {
     let cache = &engine_state.completion.tables;
+    // A lookup outside any completion request (the status line's previews) is a request of its
+    // own, as a script's: the line editor's keystrokes do not cancel its run, and live rows
+    // serve it.
+    let _request = (!cache.in_request()).then(|| cache.begin_request(RequestKind::Script));
     let refresh = match stack.get_config(engine_state).completions.cache_size {
         0 => Refresh::Live,
         _ => refresh,
