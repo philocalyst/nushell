@@ -586,11 +586,14 @@ fn spelled_prefix(spec: &Spec, s: &str) -> Option<Spelled> {
 
 fn spelled(spec: &Spec, prof: &Profile, s: &str) -> Option<Spelled> {
     let takes = |slot: usize| spec.slots()[slot].arity;
+    // `--name=value`; an unknown name may still be a prefix or a glued spelling (`--foo=<x>`).
     if prof.lexing.long_equals
         && s.starts_with("--")
         && let Some((name, _)) = s.split_once('=')
+        && let Some(slot) = spec
+            .option(name)
+            .filter(|&s| spec.slots()[s].glued.is_none())
     {
-        let slot = spec.option(name)?;
         return (takes(slot) != Arity::Switch).then(|| {
             (
                 vec![
@@ -784,6 +787,38 @@ mod tests {
                 "11:pos(source)0..3",
                 "12:Terminator0..2",
                 "13:pos(args)0..2",
+            ]
+        );
+    }
+
+    /// `--out=x` by a unique prefix and `--sysroot=<dir>` by its glued spelling are options.
+    #[test]
+    fn equals_forms_reach_prefixes_and_glued_spellings() {
+        let mut g = SeqGrammar::default();
+        let dir = g.add_hole(Hole::new(Some("dir"), Lexeme::Free));
+        let root = g.anonymous(SeqAtom::Group(vec![
+            SeqAtom::lit("--sysroot="),
+            SeqAtom::Hole(dir),
+        ]));
+        let slots = vec![
+            Slot::option("--output", None, true),
+            Slot {
+                glued: Some(root),
+                ..Slot::option("--sysroot", None, false)
+            },
+        ];
+        let meta = ExternMeta {
+            prefix_match: true,
+            ..ExternMeta::default()
+        };
+        let spec = Spec::of_extern(vec!["cc".into()], slots, meta, Arc::new(g));
+        assert_eq!(
+            events(&spec, &["cc", "--out=x", "--sysroot=/s"], 2),
+            [
+                "1:opt(--output)0..5",
+                "1:att(--output)6..7",
+                "2:opt(--sysroot)0..10",
+                "2:att(--sysroot)10..12",
             ]
         );
     }
