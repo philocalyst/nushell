@@ -233,11 +233,11 @@ fn ffmpeg_outputs_join_codecs_and_open_scoped_sections() {
 #[test]
 fn ps_readings_and_list_joins() {
     let shelf = Shelf::of(
-        r#"
+        "
         def procs [] { [] }
         extern ps [-e, -f, -u: list<string@procs.user>, -p: list<int@procs.pid>]
         extern ps [bundle: [(string@[a u x e f l w])+], ...pids: int@procs.pid]
-        "#,
+        ",
     )
     .table(
         "procs",
@@ -528,9 +528,9 @@ fn find_expressions() {
 #[test]
 fn dd_operands() {
     let shelf = Shelf::of(
-        r#"
+        "
         extern dd [...ops: record<if: path, of: path, bs: string@[512 1K 4M], status: string@[none noxfer progress]>]
-        "#,
+        ",
     );
     assert_eq!(shelf.offered("dd st⌶"), ["status="]);
     assert_eq!(
@@ -559,14 +559,14 @@ fn only_families_in_the_language_are_lowered() {
 #[test]
 fn module_main_readings() {
     let shelf = Shelf::of(
-        r#"
+        "
         module ps {
             export def procs [] { [] }
             export extern main [-e, -u: list<string@procs.user>]
             export extern main [bundle: [(string@[a u x])+]]
         }
         use ps
-        "#,
+        ",
     );
     assert_eq!(shelf.readings("ps").len(), 2);
     assert!(shelf.offered("ps au⌶").contains(&"x".to_owned()));

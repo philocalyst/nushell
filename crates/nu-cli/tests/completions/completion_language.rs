@@ -109,11 +109,11 @@ const FFMPEG: &str = r#"
     extern ffmpeg [-i*: path, -y, ...outputs: ff-output]
 "#;
 
-const PS: &str = r#"
+const PS: &str = "
     def procs [] { [[pid user name]; [1 root init] [42 alice vim] [43 alice zsh] [77 bob top]] }
     extern ps [-e, -f, -u: list<string@procs.user>, -p: list<int@procs.pid>]
     extern ps [bundle: [(string@[a u x e f l w])+], ...pids: int@procs.pid]
-"#;
+";
 
 const IPTABLES: &str = r#"
     def ipt-chains [] { [[table chain]; [filter INPUT] [filter OUTPUT] [nat PREROUTING]] }
@@ -189,9 +189,9 @@ const FIND: &str = r#"
     extern find [...start: path, ...expr: find-expr]
 "#;
 
-const DD: &str = r#"
+const DD: &str = "
     extern dd [...ops: record<if: path, of: path, bs: string@[512 1K 4M], status: string@[none noxfer progress]>]
-"#;
+";
 
 const JQ: &str = r#"
     def jq-keys [file?: path] { if $file == null { [] } else { open $file | columns | wrap key } }
@@ -355,12 +355,12 @@ fn dd_operands() {
 /// completer's do; an extern that uses nothing of the language keeps its own completer.
 #[test]
 fn bare_providers_and_classic_externs() {
-    let source = r#"
+    let source = "
         def modes [] { [{value: fast, description: quick} {value: slow, description: careful}] }
         def classic [] { [from-completer] }
         extern tool [--mode: string@modes, -v*]
         extern plain [--mode: string@classic]
-    "#;
+    ";
     assert_eq!(offered(source, "tool --mode "), ["fast", "slow"]);
     assert_eq!(offered(source, "plain --mode "), ["from-completer"]);
     assert!(why(source, "plain --mode ").contains("no declared completion spec"));
