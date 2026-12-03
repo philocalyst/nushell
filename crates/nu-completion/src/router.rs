@@ -262,6 +262,8 @@ pub enum Freshness {
     Stale,
     /// Being run again in the background.
     Refreshing,
+    /// Never kept: run for every request (`@refresh live`).
+    Live,
 }
 
 impl fmt::Display for Freshness {
@@ -270,6 +272,7 @@ impl fmt::Display for Freshness {
             Self::Fresh => "fresh",
             Self::Stale => "stale",
             Self::Refreshing => "refreshing",
+            Self::Live => "live",
         })
     }
 }

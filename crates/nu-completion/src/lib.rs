@@ -3,12 +3,13 @@
 //! argv parsing profiles, option presence rules, world-scoped relations, and reversible
 //! script/word routing.
 //!
-//! Zero external dependencies — compiles at the base of the workspace graph so `nu-protocol`,
-//! `nu-parser`, and `nu-cli` share one source of truth.
+//! It depends only on `nu-utils` (for a clock that works in WASM), so it compiles at the base of
+//! the workspace graph and `nu-protocol`, `nu-parser`, and `nu-cli` share one source of truth.
 
 pub mod earley;
 pub mod grammar;
 pub mod pack;
+pub mod refresh;
 pub mod router;
 pub mod rules;
 pub mod scan;
@@ -23,6 +24,7 @@ pub use earley::{
 };
 pub use grammar::{Alphabet, Captured, Completion as GrammarCompletion, Grammar, Input, Pool};
 pub use pack::{Change, Generated, Route};
+pub use refresh::{CacheEntry, FileReads, Kept, Refresh, SourceKey, TableCache, Ticket};
 pub use router::{
     Admission, Answer, Asked, Atom, Catalog, Deferred, Found, Freshness, Inventory, Note, Offer,
     Owner, Part, Provided, Published, Relation, RelationError, Router, Section, Unpublished,
