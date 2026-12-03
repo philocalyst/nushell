@@ -1,4 +1,5 @@
-use crate::{Span, SyntaxShape};
+use crate::{Completion, Sequence, Span, SyntaxShape};
+use std::sync::Arc;
 
 /// A named type annotation defined with `type Name = <type>`.
 ///
@@ -13,6 +14,12 @@ use crate::{Span, SyntaxShape};
 ///
 /// Only the expansion is stored where the alias is used, so the alias name never reaches a
 /// [`Signature`](crate::Signature), a [`Type`](crate::Type) or the plugin protocol.
+///
+/// An alias written in the completion language (`type ssh-target = [user: string "@" host]`,
+/// `type expr = [a] | [b]`, `type pid = int@procs.pid`) also keeps what it reads as a
+/// [`Sequence`], or the source of its completions. A sequence alias is declared before the
+/// statements of its block are parsed, so sequences may refer to each other in any order and
+/// recursively; the parts of an `extern` or `type` that name it refer to it by id.
 #[derive(Debug, Clone)]
 pub struct TypeAlias {
     pub name: String,
@@ -20,4 +27,21 @@ pub struct TypeAlias {
     pub shape: SyntaxShape,
     /// The whole `type` statement.
     pub span: Span,
+    /// What a sequence alias reads, with all its spans.
+    pub sequence: Option<Arc<Sequence>>,
+    /// The `@source` written after a single type on the right (`type pid = int@procs.pid`).
+    pub completion: Option<Completion>,
+}
+
+impl TypeAlias {
+    /// An alias for an ordinary type.
+    pub fn new(name: impl Into<String>, shape: SyntaxShape, span: Span) -> Self {
+        Self {
+            name: name.into(),
+            shape,
+            span,
+            sequence: None,
+            completion: None,
+        }
+    }
 }

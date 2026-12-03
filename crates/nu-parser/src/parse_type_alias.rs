@@ -194,11 +194,11 @@ pub fn parse_type_alias(
         (type_span, parsed.unwrap_or(SyntaxShape::Any))
     };
 
-    let type_alias_id = working_set.add_type_alias(TypeAlias {
-        name: String::from_utf8_lossy(&name).into_owned(),
+    let type_alias_id = working_set.add_type_alias(TypeAlias::new(
+        String::from_utf8_lossy(&name).into_owned(),
         shape,
-        span: call_span,
-    });
+        call_span,
+    ));
 
     // Nothing reads these arguments at run time; they are there for `ast`, highlighting and
     // `--help`, which show the statement as written.

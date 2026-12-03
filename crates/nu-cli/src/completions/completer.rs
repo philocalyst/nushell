@@ -3088,7 +3088,10 @@ impl<'engine> CompletionEngine<'engine> {
                 });
             }
             Some(Completion::List(list)) => sources.push(Source::List(list)),
-            None => {}
+            // The completion language's sources are answered by the declared spec of the
+            // extern they are written in, not per argument.
+            Some(Completion::Table(_) | Completion::Delegation(_) | Completion::Ledger(_))
+            | None => {}
         }
 
         sources.extend(

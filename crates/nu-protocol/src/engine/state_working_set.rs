@@ -712,6 +712,19 @@ impl<'a> StateWorkingSet<'a> {
         self.delta.exit_scope();
     }
 
+    /// The predeclaration of `name` made by the block being parsed, not by an enclosing one.
+    pub fn find_predecl_in_current_scope(&self, name: &[u8]) -> Option<DeclId> {
+        self.delta.scope.last()?.predecls.get(name).copied()
+    }
+
+    /// The declaration of `name` that the block being parsed has defined so far, in its active
+    /// overlay; a declaration of an enclosing block or an earlier parse does not count.
+    pub fn find_decl_in_current_scope(&self, name: &[u8]) -> Option<DeclId> {
+        let scope_frame = self.delta.scope.last()?;
+        let overlay_id = scope_frame.active_overlays.last()?;
+        scope_frame.overlays.get(overlay_id.get())?.1.get_decl(name)
+    }
+
     /// Find the [`DeclId`](crate::DeclId) corresponding to a predeclaration with `name`.
     pub fn find_predecl(&self, name: &[u8]) -> Option<DeclId> {
         let mut removed_overlays = vec![];
@@ -987,6 +1000,19 @@ impl<'a> StateWorkingSet<'a> {
         }
         self.custom_types.scanned = num_decls;
         self.custom_types.names.contains(name)
+    }
+
+    /// The type alias `type_alias_id` defined in this working set, to fill in the definition of
+    /// an alias declared ahead of its statement.
+    pub fn get_type_alias_mut(&mut self, type_alias_id: TypeAliasId) -> &mut TypeAlias {
+        let num_permanent_type_aliases = self.permanent_state.num_type_aliases();
+        if type_alias_id.get() < num_permanent_type_aliases {
+            panic!("internal error: can only mutate type aliases in working set")
+        }
+        self.delta
+            .type_aliases
+            .get_mut(type_alias_id.get() - num_permanent_type_aliases)
+            .expect("internal error: missing type alias")
     }
 
     pub fn get_type_alias(&self, type_alias_id: TypeAliasId) -> &TypeAlias {
