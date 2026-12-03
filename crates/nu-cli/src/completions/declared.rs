@@ -30,35 +30,28 @@ const WRAPPERS: &str = include_str!("wrappers.nu");
 
 static SHIPPED_SPECS: OnceLock<Arc<[Arc<Spec>]>> = OnceLock::new();
 
-/// The shipped wrappers, lowered: [`WRAPPERS`] parsed once, with the commands of the first
-/// engine state that parses it cleanly. A user's own extern of the same name replaces one.
-pub(crate) fn shipped_specs(engine_state: &EngineState) -> Arc<[Arc<Spec>]> {
-    if let Some(specs) = SHIPPED_SPECS.get() {
-        return Arc::clone(specs);
-    }
-    let mut working_set = StateWorkingSet::new(engine_state);
-    working_set.skip_module_load = true;
-    let _ = nu_parser::parse(
-        &mut working_set,
-        Some("wrappers.nu"),
-        WRAPPERS.as_bytes(),
-        false,
-    );
-    if !working_set.parse_errors.is_empty() {
-        // An engine state without the core commands cannot read them; a later one may.
-        return Arc::from([]);
-    }
-    let heads: HashSet<String> = (engine_state.num_decls()..working_set.num_decls())
-        .map(|id| working_set.get_decl(DeclId::new(id)).name().to_owned())
-        .collect();
-    let specs: Arc<[Arc<Spec>]> = (DeclaredExterns::of(&working_set).specs.into_iter())
-        .filter(|spec| {
-            spec.route()
-                .first()
-                .is_some_and(|head| heads.contains(head))
-        })
-        .collect();
-    Arc::clone(SHIPPED_SPECS.get_or_init(|| specs))
+/// The shipped wrappers, lowered: [`WRAPPERS`] parsed once, with Nushell's core language and
+/// nothing of any session, so no session's commands, sources or readings join them. A user's
+/// own extern of the same name replaces one.
+pub(crate) fn shipped_specs() -> Arc<[Arc<Spec>]> {
+    let specs = SHIPPED_SPECS.get_or_init(|| {
+        let engine_state = nu_cmd_lang::create_default_context();
+        let mut working_set = StateWorkingSet::new(&engine_state);
+        working_set.skip_module_load = true;
+        let _ = nu_parser::parse(
+            &mut working_set,
+            Some("wrappers.nu"),
+            WRAPPERS.as_bytes(),
+            false,
+        );
+        debug_assert!(
+            working_set.parse_errors.is_empty(),
+            "the shipped wrappers parse: {:?}",
+            working_set.parse_errors
+        );
+        DeclaredExterns::of(&working_set).specs.into()
+    });
+    Arc::clone(specs)
 }
 
 /// Normalize a command head (stripping `^`, directory prefix, and `.exe` extension) when matching
@@ -72,12 +65,12 @@ fn head_stem(head: &str) -> &str {
 }
 
 /// True if a shipped wrapper spec matches `program` (ignoring leading `^`, directory, extension).
-pub(crate) fn has_shipped_spec(engine_state: &EngineState, program: &str) -> bool {
+pub(crate) fn has_shipped_spec(program: &str) -> bool {
     if program.is_empty() || program.ends_with('/') || program.ends_with('\\') {
         return false;
     }
     let stem = head_stem(program);
-    shipped_specs(engine_state)
+    shipped_specs()
         .iter()
         .any(|s| s.route().first().is_some_and(|r| r == stem))
 }
@@ -146,7 +139,7 @@ impl<'a> NuCatalog<'a> {
         // command; their readings share routes, so they are not keyed by route.
         let declared = declared_externs(working_set);
         let mut user_commands = HashSet::new();
-        let mut specs: Vec<Arc<Spec>> = (shipped_specs(engine_state).iter())
+        let mut specs: Vec<Arc<Spec>> = (shipped_specs().iter())
             .filter(|spec| !(spec.route().first()).is_some_and(|head| declared.covers(head)))
             .cloned()
             .collect();
@@ -900,13 +893,9 @@ mod tests {
         }
     }
 
-    fn engine_state() -> EngineState {
-        nu_cmd_lang::create_default_context()
-    }
-
     #[test]
     fn every_shipped_wrapper_is_lowered() {
-        let specs = shipped_specs(&engine_state());
+        let specs = shipped_specs();
         let mut heads: Vec<&str> = (specs.iter())
             .filter_map(|spec| spec.route().first().map(String::as_str))
             .collect();
@@ -975,7 +964,7 @@ mod tests {
             ("exec", &["-a", "name", "git"], Some(2)),
             ("exec", &["git"], Some(0)),
         ];
-        let catalog = ShippedOnly(shipped_specs(&engine_state()));
+        let catalog = ShippedOnly(shipped_specs());
         let router = Router {
             catalog: &catalog,
             world: &World::Local,
@@ -1005,7 +994,7 @@ mod tests {
 
     #[test]
     fn sudo_edits_files_instead_of_running_a_command() {
-        let catalog = ShippedOnly(shipped_specs(&engine_state()));
+        let catalog = ShippedOnly(shipped_specs());
         let router = Router {
             catalog: &catalog,
             world: &World::Local,
@@ -1051,13 +1040,34 @@ mod tests {
     }
 
     #[test]
+    fn shipped_wrappers_take_nothing_from_a_session() {
+        let mut engine_state = nu_cmd_lang::create_default_context();
+        let mut working_set = StateWorkingSet::new(&engine_state);
+        let source = b"extern \"sudo frob\" [-x*]\nextern sudo [--frob(-F)*]";
+        let _ = nu_parser::parse(&mut working_set, None, source, false);
+        assert!(working_set.parse_errors.is_empty());
+        let delta = working_set.render();
+        engine_state.merge_delta(delta).expect("merged");
+        let working_set = StateWorkingSet::new(&engine_state);
+        let stack = Stack::new();
+        // The session's catalog may be the first to ask for the wrappers.
+        let catalog = NuCatalog::new(&engine_state, &working_set, &stack);
+        assert!(catalog.is_user_command("sudo"));
+        let specs = shipped_specs();
+        let sudo = (specs.iter()).filter(|spec| spec.route().first().is_some_and(|h| h == "sudo"));
+        for spec in sudo {
+            assert_eq!(spec.route(), ["sudo"]);
+            assert!(spec.option("--frob").is_none());
+        }
+    }
+
+    #[test]
     fn shipped_wrapper_lookup_ignores_directory_and_extension() {
-        let engine_state = engine_state();
         for name in ["sudo", "/usr/bin/sudo", "sudo.exe", "^watch"] {
-            assert!(has_shipped_spec(&engine_state, name), "{name}");
+            assert!(has_shipped_spec(name), "{name}");
         }
         for name in ["", "sudoedit", "git", "/"] {
-            assert!(!has_shipped_spec(&engine_state, name), "{name}");
+            assert!(!has_shipped_spec(name), "{name}");
         }
     }
 }

@@ -2052,7 +2052,7 @@ impl<'engine> CompletionEngine<'engine> {
         let known = context.delegation.is_some()
             || program.contains(std::path::is_separator)
             || program.is_empty()
-            || declared::has_shipped_spec(self.engine_state, program)
+            || declared::has_shipped_spec(program)
             || context.working_set.find_decl(program.as_bytes()).is_some()
             || (executable_files(context).iter()).any(|(name, _)| name == program)
             // A program on `PATH` is never a slip, whatever the cache holds.

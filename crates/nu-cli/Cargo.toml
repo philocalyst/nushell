@@ -20,7 +20,6 @@ harness = false
 
 [dev-dependencies]
 indoc = { workspace = true }
-nu-cmd-lang = { workspace = true, features = ["os"] }
 nu-command = { workspace = true, features = ["os"] }
 nu-std.workspace = true
 nu-test-support = { path = "../nu-test-support", features = ["os"] }
@@ -33,6 +32,7 @@ libc.workspace = true
 
 [dependencies]
 nu-cmd-base.workspace = true
+nu-cmd-lang = { workspace = true, features = ["os"] }
 nu-completion.workspace = true
 nu-command = { workspace = true, features = ["os"] }
 nu-engine = { workspace = true, features = ["os"] }
