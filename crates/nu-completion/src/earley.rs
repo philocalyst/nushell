@@ -1,0 +1,1737 @@
+//! Earley parsing of declared sequences: the bracketed lists of literals, holes, groups,
+//! repetitions and alternatives that `extern` bodies and `type` aliases are written in.
+//!
+//! ```text
+//! type ssh-target = [(user: string@ssh-hosts.user "@")? host: string@ssh-hosts.host (":" port: int)?]
+//! type tmux-format = [(text | "#{" tmux-expr "}")*]
+//! ```
+//!
+//! A sequence reads the characters of one word ([`Granularity::Chars`]) or whole words
+//! ([`Granularity::Words`]); the same rule may be used either way. Rules may refer to each other
+//! and to themselves, and a back-reference (`$delim`) matches the text an earlier hole matched.
+//!
+//! Parsing keeps every reading at once. The chart answers what can be written at the cursor in
+//! each of them, and which values each named hole holds on both sides of the cursor: the token
+//! under the cursor is read as a wildcard that the rest of the input must still be able to
+//! follow, so a value right of the cursor (an output file name, a data file) still binds.
+//!
+//! [`crate::grammar::Grammar`] stays the fast path for bounded, non-recursive character grammars.
+
+use crate::{
+    grammar::Input,
+    spec::{Code, Diagnostic, Domain, unescape_string},
+};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    fmt,
+    ops::Range,
+};
+
+/// The longest input read: bytes of a word, or words of a line.
+pub const MAX_INPUT: usize = 4096;
+/// The most chart items one parse may hold before it gives up.
+pub const MAX_ITEMS: usize = 200_000;
+/// The most distinct readings reported for a parse or for one candidate.
+pub const MAX_READINGS: usize = 32;
+
+/// A rule of a [`SeqGrammar`]: a named `type` or an anonymous body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SeqId(u32);
+
+/// A hole of a [`SeqGrammar`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HoleId(u32);
+
+/// A flag written inside a sequence (`[-name: glob]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FlagId(u32);
+
+macro_rules! index_id {
+    ($($id:ident),*) => {$(
+        impl $id {
+            /// The position of this id in its grammar's table.
+            pub fn index(self) -> usize {
+                self.0 as usize
+            }
+        }
+    )*};
+}
+index_id!(SeqId, HoleId, FlagId);
+
+/// What a sequence reads: the characters of one word, or whole words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Granularity {
+    /// The characters of one word (a flag value, a positional, a hole inside a word).
+    Chars,
+    /// Whole words (a rest slot, `...x: T`).
+    Words,
+}
+
+impl fmt::Display for Granularity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Chars => "characters",
+            Self::Words => "words",
+        })
+    }
+}
+
+/// How a hole reads its text. What it offers is its [`Hole::domain`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lexeme {
+    /// One or more characters ending where something that may follow begins; one word when
+    /// reading words (`string`, `path`, ...).
+    Free,
+    /// An optional `-` and digits (`int`).
+    Int,
+    /// Exactly one of these words (`string@[a u x]`).
+    OneOf(Vec<String>),
+    /// What a rule reads (`destination: ssh-target`). Reading words, the hole is one word whose
+    /// characters the rule reads.
+    Seq(SeqId),
+}
+
+/// A hole: a typed, optionally named place whose value binds providers and joins by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hole {
+    pub name: Option<String>,
+    pub lexeme: Lexeme,
+    /// Where offers for the hole come from, if anywhere.
+    pub domain: Option<Domain>,
+}
+
+impl Hole {
+    /// A hole reading `lexeme`, offering nothing.
+    pub fn new(name: Option<&str>, lexeme: Lexeme) -> Self {
+        Self {
+            name: name.map(str::to_owned),
+            lexeme,
+            domain: None,
+        }
+    }
+
+    /// This hole, offering from `domain`.
+    pub fn offering(mut self, domain: Domain) -> Self {
+        self.domain = Some(domain);
+        self
+    }
+}
+
+/// A flag inside a sequence: its spelling and the hole of its value, if it takes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeqFlag {
+    pub spelling: String,
+    pub value: Option<HoleId>,
+    pub description: Option<String>,
+}
+
+/// One element of a sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeqAtom {
+    /// `"@"`, `'#{'`. A literal that begins and ends with a letter, digit or `_` (`"select"`)
+    /// matches only at identifier boundaries.
+    Literal(String),
+    /// `name: TYPE@SOURCE` or `TYPE@SOURCE`.
+    Hole(HoleId),
+    /// `( … )` or the elements of a sequence, in order.
+    Group(Vec<SeqAtom>),
+    /// `( … )?`
+    Optional(Box<SeqAtom>),
+    /// `( … )*` (`min` 0) and `( … )+` (`min` 1).
+    Repeat { atom: Box<SeqAtom>, min: u32 },
+    /// `a | b`
+    Alt(Vec<SeqAtom>),
+    /// `$name`: the text the latest hole called `name` matched.
+    BackRef(String),
+    /// `ws`: optional whitespace. Reading words it matches nothing, words being apart already.
+    Ws,
+    /// `text`: one or more characters (words, reading words) ending where what may follow begins.
+    Text,
+    /// `quoted`: a quoted string (one word, reading words).
+    Quoted,
+    /// A `type` name: that rule, read the same way.
+    TypeRef(SeqId),
+    /// A flag spelling, then its value if it takes one (`-name: glob`).
+    Flag(FlagId),
+}
+
+impl SeqAtom {
+    /// `"text"`
+    pub fn lit(text: impl Into<String>) -> Self {
+        Self::Literal(text.into())
+    }
+
+    /// `( … )?`
+    pub fn opt(atom: Self) -> Self {
+        Self::Optional(Box::new(atom))
+    }
+
+    /// `( … )*`
+    pub fn star(atom: Self) -> Self {
+        Self::Repeat {
+            atom: Box::new(atom),
+            min: 0,
+        }
+    }
+
+    /// `( … )+`
+    pub fn plus(atom: Self) -> Self {
+        Self::Repeat {
+            atom: Box::new(atom),
+            min: 1,
+        }
+    }
+}
+
+/// A rule: its name and, once defined, its body. Declaring every name before defining any lets
+/// rules refer to each other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeqRule {
+    pub name: String,
+    pub body: Option<SeqAtom>,
+}
+
+/// The rules, holes and flags of the sequences one declaration (or module) writes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeqGrammar {
+    rules: Vec<SeqRule>,
+    holes: Vec<Hole>,
+    flags: Vec<SeqFlag>,
+}
+
+/// A parse gave up: the input or the chart grew past its bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Overflow;
+
+impl fmt::Display for Overflow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "sequence parse exceeds {MAX_INPUT} input symbols or {MAX_ITEMS} chart items"
+        )
+    }
+}
+
+impl std::error::Error for Overflow {}
+
+impl SeqGrammar {
+    /// The rule called `name`, declared now if it was not yet.
+    pub fn declare(&mut self, name: &str) -> SeqId {
+        if let Some(id) = self.find(name) {
+            return id;
+        }
+        self.rules.push(SeqRule {
+            name: name.to_owned(),
+            body: None,
+        });
+        SeqId(self.rules.len() as u32 - 1)
+    }
+
+    /// Give rule `id` its body.
+    pub fn define(&mut self, id: SeqId, body: SeqAtom) {
+        self.rules[id.index()].body = Some(body);
+    }
+
+    /// Declare and define an anonymous rule (the inline sequence of one slot).
+    pub fn anonymous(&mut self, body: SeqAtom) -> SeqId {
+        self.rules.push(SeqRule {
+            name: String::new(),
+            body: Some(body),
+        });
+        SeqId(self.rules.len() as u32 - 1)
+    }
+
+    pub fn find(&self, name: &str) -> Option<SeqId> {
+        (!name.is_empty())
+            .then(|| self.rules.iter().position(|r| r.name == name))
+            .flatten()
+            .map(|i| SeqId(i as u32))
+    }
+
+    pub fn rule(&self, id: SeqId) -> &SeqRule {
+        &self.rules[id.index()]
+    }
+
+    pub fn add_hole(&mut self, hole: Hole) -> HoleId {
+        self.holes.push(hole);
+        HoleId(self.holes.len() as u32 - 1)
+    }
+
+    pub fn hole(&self, id: HoleId) -> &Hole {
+        &self.holes[id.index()]
+    }
+
+    pub fn holes(&self) -> impl Iterator<Item = (HoleId, &Hole)> {
+        (self.holes.iter().enumerate()).map(|(i, h)| (HoleId(i as u32), h))
+    }
+
+    pub fn add_flag(&mut self, flag: SeqFlag) -> FlagId {
+        self.flags.push(flag);
+        FlagId(self.flags.len() as u32 - 1)
+    }
+
+    pub fn flag(&self, id: FlagId) -> &SeqFlag {
+        &self.flags[id.index()]
+    }
+
+    /// Check what parsing cannot: every rule used is defined, literals are not empty,
+    /// back-references name a hole, and no two free texts are adjacent (`text text` cannot tell
+    /// where one ends).
+    pub fn check(&self) -> Result<(), Diagnostic> {
+        let err = |message: String| Err(Diagnostic::new(Code::Grammar, 0..0, message));
+        for rule in &self.rules {
+            match &rule.body {
+                None => return err(format!("type `{}` is used but never defined", rule.name)),
+                Some(body) => self.check_atom(body)?,
+            }
+        }
+        for hole in &self.holes {
+            if let Lexeme::Seq(id) = hole.lexeme
+                && id.index() >= self.rules.len()
+            {
+                return err(format!("hole refers to unknown sequence {}", id.0));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_atom(&self, atom: &SeqAtom) -> Result<(), Diagnostic> {
+        let err = |message: String| Err(Diagnostic::new(Code::Grammar, 0..0, message));
+        match atom {
+            SeqAtom::Literal(text) if text.is_empty() => err("empty literal".into()),
+            SeqAtom::BackRef(name) if !self.holes.iter().any(|h| h.name.as_ref() == Some(name)) => {
+                err(format!("`${name}` refers to no hole called `{name}`"))
+            }
+            SeqAtom::TypeRef(id) if id.index() >= self.rules.len() => {
+                err(format!("unknown sequence {}", id.0))
+            }
+            SeqAtom::Group(items) => {
+                let free = |a: &SeqAtom| match a {
+                    SeqAtom::Text => true,
+                    SeqAtom::Hole(h) => self.hole(*h).lexeme == Lexeme::Free,
+                    _ => false,
+                };
+                if items.windows(2).any(|w| free(&w[0]) && free(&w[1])) {
+                    return err("two free texts in a row cannot tell where one ends".into());
+                }
+                items.iter().try_for_each(|a| self.check_atom(a))
+            }
+            SeqAtom::Alt(items) => items.iter().try_for_each(|a| self.check_atom(a)),
+            SeqAtom::Optional(inner) | SeqAtom::Repeat { atom: inner, .. } => {
+                self.check_atom(inner)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Parse `input` (characters or words, which decides the granularity) as rule `root`.
+    /// With a `cursor`, also find what may be written there.
+    pub fn parse(
+        &self,
+        root: SeqId,
+        input: Input<'_>,
+        cursor: Option<Cursor<'_>>,
+    ) -> Result<Parse, Overflow> {
+        let (mode, len) = match input {
+            Input::Chars(s) => (Granularity::Chars, s.len()),
+            Input::Words(w) => (Granularity::Words, w.len()),
+        };
+        if len > MAX_INPUT {
+            return Err(Overflow);
+        }
+        let compiled = Compiled::new(self, root, mode);
+        let mut chart = Chart::new(&compiled, input, cursor);
+        chart.run()?;
+        chart.finish()
+    }
+}
+
+/// Where the cursor is, and how typed text is matched against what may be written there.
+#[derive(Clone, Copy)]
+pub struct Cursor<'f> {
+    /// Reading characters: the byte offset of the cursor. Reading words: the word it is in.
+    pub at: usize,
+    /// Reading words: the byte offset of the cursor in word `at`. Unused reading characters.
+    pub offset: usize,
+    /// Whether what is typed may become a candidate (`fits(typed, candidate)`).
+    pub fits: &'f dyn Fn(&str, &str) -> bool,
+}
+
+impl fmt::Debug for Cursor<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (f.debug_struct("Cursor"))
+            .field("at", &self.at)
+            .field("offset", &self.offset)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a named hole matched in one reading.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Binding {
+    pub hole: HoleId,
+    /// The word it is in (always 0 reading characters).
+    pub atom: usize,
+    /// Where in that word, in bytes.
+    pub range: Range<usize>,
+}
+
+/// The values one reading binds, in input order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Reading {
+    pub bindings: Vec<Binding>,
+}
+
+impl Reading {
+    /// The bindings of holes called `name`.
+    pub fn named<'r>(
+        &'r self,
+        grammar: &'r SeqGrammar,
+        name: &'r str,
+    ) -> impl Iterator<Item = &'r Binding> + 'r {
+        (self.bindings.iter()).filter(move |b| grammar.hole(b.hole).name.as_deref() == Some(name))
+    }
+}
+
+/// What may be written at the cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Expect {
+    /// This text: a literal, or what a back-referenced hole matched.
+    Literal(String),
+    /// A value of this hole.
+    Hole(HoleId),
+    /// This flag's spelling.
+    Flag(FlagId),
+}
+
+/// One thing that may be written at the cursor, in the readings the rest of the input allows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub expect: Expect,
+    /// The word it is written in (always 0 reading characters).
+    pub atom: usize,
+    /// What it replaces in that word, in bytes: from where it starts to the end of the token at
+    /// the cursor that the rest of the input can follow.
+    pub replace: Range<usize>,
+    /// The readings it is part of, with the values the rest of the input binds.
+    pub readings: Vec<Reading>,
+    /// Reading words, a hole whose characters a rule reads: that inner parse at the cursor.
+    pub nested: Option<Box<Parse>>,
+}
+
+/// The result of parsing a sequence.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Parse {
+    /// Whether the whole input is a sentence of the sequence.
+    pub complete: bool,
+    /// Whether the input may still become one (it is a prefix of a sentence).
+    pub viable: bool,
+    /// The bindings of each complete reading.
+    pub readings: Vec<Reading>,
+    /// What may be written at the cursor.
+    pub candidates: Vec<Candidate>,
+}
+
+// --- Compilation to productions ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Term<'g> {
+    Lit(&'g str),
+    Hole(HoleId),
+    Flag(FlagId),
+    BackRef(&'g str),
+    Space,
+    Text,
+    Quoted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sym<'g> {
+    Nt(u32),
+    T(Term<'g>),
+}
+
+#[derive(Debug)]
+struct Prod<'g> {
+    lhs: u32,
+    rhs: Vec<Sym<'g>>,
+    /// A named hole whose characters a rule reads: its binding is recorded on completion.
+    capture: Option<HoleId>,
+}
+
+/// What may begin a symbol string: where a free text may end.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct First<'g> {
+    lits: BTreeSet<&'g str>,
+    digit: bool,
+    quote: bool,
+    space: bool,
+    any: bool,
+}
+
+impl<'g> First<'g> {
+    fn absorb(&mut self, other: &Self) -> bool {
+        let before = (
+            self.lits.len(),
+            self.digit,
+            self.quote,
+            self.space,
+            self.any,
+        );
+        self.lits.extend(other.lits.iter().copied());
+        self.digit |= other.digit;
+        self.quote |= other.quote;
+        self.space |= other.space;
+        self.any |= other.any;
+        before
+            != (
+                self.lits.len(),
+                self.digit,
+                self.quote,
+                self.space,
+                self.any,
+            )
+    }
+}
+
+struct Compiled<'g> {
+    grammar: &'g SeqGrammar,
+    mode: Granularity,
+    prods: Vec<Prod<'g>>,
+    by_lhs: Vec<Vec<u32>>,
+    rules: HashMap<SeqId, u32>,
+    start: u32,
+    /// For each free text in a production, what may begin after it.
+    stops: HashMap<(u32, u16), First<'g>>,
+}
+
+impl<'g> Compiled<'g> {
+    fn new(grammar: &'g SeqGrammar, root: SeqId, mode: Granularity) -> Self {
+        let mut c = Self {
+            grammar,
+            mode,
+            prods: Vec::new(),
+            by_lhs: Vec::new(),
+            rules: HashMap::new(),
+            start: 0,
+            stops: HashMap::new(),
+        };
+        c.start = c.nt();
+        let root = c.rule(root);
+        c.prod(c.start, vec![Sym::Nt(root)], None);
+        c.compute_stops();
+        c
+    }
+
+    fn nt(&mut self) -> u32 {
+        self.by_lhs.push(Vec::new());
+        self.by_lhs.len() as u32 - 1
+    }
+
+    fn prod(&mut self, lhs: u32, rhs: Vec<Sym<'g>>, capture: Option<HoleId>) {
+        self.by_lhs[lhs as usize].push(self.prods.len() as u32);
+        self.prods.push(Prod { lhs, rhs, capture });
+    }
+
+    fn rule(&mut self, id: SeqId) -> u32 {
+        if let Some(&nt) = self.rules.get(&id) {
+            return nt;
+        }
+        let nt = self.nt();
+        self.rules.insert(id, nt);
+        match &self.grammar.rule(id).body {
+            Some(SeqAtom::Alt(alts)) => {
+                for alt in alts {
+                    let rhs = self.lower(alt);
+                    self.prod(nt, rhs, None);
+                }
+            }
+            Some(body) => {
+                let rhs = self.lower(body);
+                self.prod(nt, rhs, None);
+            }
+            None => {}
+        }
+        nt
+    }
+
+    fn lower(&mut self, atom: &'g SeqAtom) -> Vec<Sym<'g>> {
+        let mut out = Vec::new();
+        self.lower_into(atom, &mut out);
+        out
+    }
+
+    fn lower_into(&mut self, atom: &'g SeqAtom, out: &mut Vec<Sym<'g>>) {
+        match atom {
+            SeqAtom::Literal(text) => out.push(Sym::T(Term::Lit(text))),
+            SeqAtom::Hole(hole) => self.lower_hole(*hole, out),
+            SeqAtom::Group(items) => items.iter().for_each(|a| self.lower_into(a, out)),
+            SeqAtom::Optional(inner) => {
+                let nt = self.nt();
+                self.prod(nt, Vec::new(), None);
+                let rhs = self.lower(inner);
+                self.prod(nt, rhs, None);
+                out.push(Sym::Nt(nt));
+            }
+            SeqAtom::Repeat { atom: inner, min } => {
+                for _ in 0..*min {
+                    self.lower_into(inner, out);
+                }
+                let nt = self.nt();
+                self.prod(nt, Vec::new(), None);
+                let mut rhs = vec![Sym::Nt(nt)];
+                self.lower_into(inner, &mut rhs);
+                self.prod(nt, rhs, None);
+                out.push(Sym::Nt(nt));
+            }
+            SeqAtom::Alt(alts) => {
+                let nt = self.nt();
+                for alt in alts {
+                    let rhs = self.lower(alt);
+                    self.prod(nt, rhs, None);
+                }
+                out.push(Sym::Nt(nt));
+            }
+            SeqAtom::BackRef(name) => out.push(Sym::T(Term::BackRef(name))),
+            SeqAtom::Ws if self.mode == Granularity::Words => {}
+            SeqAtom::Ws => {
+                let nt = self.nt();
+                self.prod(nt, Vec::new(), None);
+                self.prod(nt, vec![Sym::T(Term::Space)], None);
+                out.push(Sym::Nt(nt));
+            }
+            SeqAtom::Text => out.push(Sym::T(Term::Text)),
+            SeqAtom::Quoted => out.push(Sym::T(Term::Quoted)),
+            SeqAtom::TypeRef(id) => {
+                let nt = self.rule(*id);
+                out.push(Sym::Nt(nt));
+            }
+            SeqAtom::Flag(flag) => {
+                out.push(Sym::T(Term::Flag(*flag)));
+                if let Some(value) = self.grammar.flag(*flag).value {
+                    self.lower_hole(value, out);
+                }
+            }
+        }
+    }
+
+    fn lower_hole(&mut self, id: HoleId, out: &mut Vec<Sym<'g>>) {
+        let hole = self.grammar.hole(id);
+        match (self.mode, &hole.lexeme) {
+            (Granularity::Chars, Lexeme::Seq(rule)) => {
+                let inner = self.rule(*rule);
+                if hole.name.is_some() {
+                    let nt = self.nt();
+                    self.prod(nt, vec![Sym::Nt(inner)], Some(id));
+                    out.push(Sym::Nt(nt));
+                } else {
+                    out.push(Sym::Nt(inner));
+                }
+            }
+            _ => out.push(Sym::T(Term::Hole(id))),
+        }
+    }
+
+    fn is_free(&self, term: Term<'g>) -> bool {
+        match (self.mode, term) {
+            (_, Term::Text) => true,
+            (Granularity::Chars, Term::Hole(h)) => self.grammar.hole(h).lexeme == Lexeme::Free,
+            _ => false,
+        }
+    }
+
+    fn first_of_term(&self, term: Term<'g>) -> First<'g> {
+        let mut first = First::default();
+        match term {
+            Term::Lit(text) => {
+                first.lits.insert(text);
+            }
+            Term::Flag(flag) => {
+                first.lits.insert(&self.grammar.flag(flag).spelling);
+            }
+            Term::Hole(h) => match &self.grammar.hole(h).lexeme {
+                Lexeme::Int => first.digit = true,
+                Lexeme::OneOf(words) => first.lits.extend(words.iter().map(String::as_str)),
+                Lexeme::Free | Lexeme::Seq(_) => first.any = true,
+            },
+            Term::Quoted => first.quote = true,
+            Term::Space => first.space = true,
+            Term::BackRef(_) | Term::Text => first.any = true,
+        }
+        first
+    }
+
+    fn first_of(
+        &self,
+        syms: &[Sym<'g>],
+        firsts: &[First<'g>],
+        nullable: &[bool],
+    ) -> (First<'g>, bool) {
+        let mut out = First::default();
+        for sym in syms {
+            match *sym {
+                Sym::T(term) => {
+                    out.absorb(&self.first_of_term(term));
+                    return (out, false);
+                }
+                Sym::Nt(nt) => {
+                    out.absorb(&firsts[nt as usize]);
+                    if !nullable[nt as usize] {
+                        return (out, false);
+                    }
+                }
+            }
+        }
+        (out, true)
+    }
+
+    fn compute_stops(&mut self) {
+        let count = self.by_lhs.len();
+        let (mut firsts, mut nullable) = (vec![First::default(); count], vec![false; count]);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for prod in &self.prods {
+                let (first, null) = self.first_of(&prod.rhs, &firsts, &nullable);
+                changed |= firsts[prod.lhs as usize].absorb(&first);
+                if null && !nullable[prod.lhs as usize] {
+                    nullable[prod.lhs as usize] = true;
+                    changed = true;
+                }
+            }
+        }
+        let mut follows = vec![First::default(); count];
+        changed = true;
+        while changed {
+            changed = false;
+            for prod in &self.prods {
+                for (i, sym) in prod.rhs.iter().enumerate() {
+                    let Sym::Nt(nt) = *sym else { continue };
+                    let (mut after, null) = self.first_of(&prod.rhs[i + 1..], &firsts, &nullable);
+                    if null {
+                        after.absorb(&follows[prod.lhs as usize].clone());
+                    }
+                    changed |= follows[nt as usize].absorb(&after);
+                }
+            }
+        }
+        for (p, prod) in self.prods.iter().enumerate() {
+            for (i, sym) in prod.rhs.iter().enumerate() {
+                let Sym::T(term) = *sym else { continue };
+                if !self.is_free(term) {
+                    continue;
+                }
+                let (mut after, null) = self.first_of(&prod.rhs[i + 1..], &firsts, &nullable);
+                if null {
+                    after.absorb(&follows[prod.lhs as usize]);
+                }
+                self.stops.insert((p as u32, i as u16), after);
+            }
+        }
+    }
+}
+
+// --- The chart ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Bind {
+    hole: HoleId,
+    atom: u32,
+    start: u32,
+    end: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Item {
+    prod: u32,
+    dot: u16,
+    origin: u32,
+    /// How many bindings of `env` the item was predicted with (its parent's).
+    inherited: u16,
+    /// The cursor wildcard this derivation has consumed, if any.
+    wild: Option<u32>,
+    env: Vec<Bind>,
+}
+
+#[derive(Default)]
+struct Set {
+    items: Vec<Item>,
+    seen: HashSet<Item>,
+    waiting: HashMap<u32, Vec<usize>>,
+    /// Items completed in this set that also began here.
+    done_here: Vec<usize>,
+}
+
+struct Chart<'g, 'i> {
+    c: &'g Compiled<'g>,
+    input: Input<'i>,
+    cursor: Option<Cursor<'i>>,
+    sets: Vec<Set>,
+    items: usize,
+    wilds: Vec<(usize, Expect, usize)>,
+    wild_ids: HashMap<(usize, Expect, usize), u32>,
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Whether a keyword-like literal (`select`) sits at identifier boundaries in `s`.
+fn at_boundaries(s: &str, start: usize, end: usize, lit: &str) -> bool {
+    let word_like =
+        lit.chars().next().is_some_and(is_ident) && lit.chars().last().is_some_and(is_ident);
+    !word_like
+        || !(s[end..].chars().next().is_some_and(is_ident)
+            || s[..start].chars().next_back().is_some_and(is_ident))
+}
+
+fn int_len(s: &str) -> usize {
+    let sign = usize::from(s.starts_with('-'));
+    let digits = s[sign..].bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 { 0 } else { sign + digits }
+}
+
+fn is_int(s: &str) -> bool {
+    !s.is_empty() && int_len(s) == s.len()
+}
+
+/// Order readings most structured first: the one binding the most holes (`alice@example` as a
+/// user and a host before it as one host).
+fn rank(readings: &mut [Reading]) {
+    readings.sort_by_key(|r| std::cmp::Reverse(r.bindings.len()));
+}
+
+impl<'g, 'i> Chart<'g, 'i> {
+    fn new(c: &'g Compiled<'g>, input: Input<'i>, cursor: Option<Cursor<'i>>) -> Self {
+        let len = match input {
+            Input::Chars(s) => s.len(),
+            Input::Words(w) => w.len(),
+        };
+        let mut sets = Vec::with_capacity(len + 1);
+        sets.resize_with(len + 1, Set::default);
+        Self {
+            c,
+            input,
+            cursor,
+            sets,
+            items: 0,
+            wilds: Vec::new(),
+            wild_ids: HashMap::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.sets.len() - 1
+    }
+
+    fn add(&mut self, at: usize, item: Item) -> Result<(), Overflow> {
+        let set = &mut self.sets[at];
+        if set.seen.insert(item.clone()) {
+            set.items.push(item);
+            self.items += 1;
+            if self.items > MAX_ITEMS {
+                return Err(Overflow);
+            }
+        }
+        Ok(())
+    }
+
+    fn run(&mut self) -> Result<(), Overflow> {
+        for &p in &self.c.by_lhs[self.c.start as usize] {
+            self.add(
+                0,
+                Item {
+                    prod: p,
+                    dot: 0,
+                    origin: 0,
+                    inherited: 0,
+                    wild: None,
+                    env: Vec::new(),
+                },
+            )?;
+        }
+        for i in 0..=self.len() {
+            let mut k = 0;
+            while k < self.sets[i].items.len() {
+                let item = self.sets[i].items[k].clone();
+                let prod = &self.c.prods[item.prod as usize];
+                match prod.rhs.get(item.dot as usize).copied() {
+                    None => self.complete(i, k, &item)?,
+                    Some(Sym::Nt(nt)) => self.predict(i, k, &item, nt)?,
+                    Some(Sym::T(term)) => {
+                        self.scan(i, &item, term)?;
+                        self.inject(i, &item, term)?;
+                    }
+                }
+                k += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn advanced(item: &Item, wild: Option<u32>, env: Vec<Bind>) -> Item {
+        Item {
+            prod: item.prod,
+            dot: item.dot + 1,
+            origin: item.origin,
+            inherited: item.inherited,
+            wild,
+            env,
+        }
+    }
+
+    fn combine(&self, parent: &Item, child: &Item, at: usize) -> Option<Item> {
+        let inherited = usize::from(child.inherited);
+        if child.env.get(..inherited) != Some(&parent.env[..]) {
+            return None;
+        }
+        let wild = match (parent.wild, child.wild) {
+            (Some(_), Some(_)) => return None,
+            (a, b) => a.or(b),
+        };
+        let mut env = child.env.clone();
+        if let Some(hole) = self.c.prods[child.prod as usize].capture
+            && child.wild.is_none()
+            && (child.origin as usize) < at
+        {
+            env.push(Bind {
+                hole,
+                atom: 0,
+                start: child.origin,
+                end: at as u32,
+            });
+        }
+        Some(Self::advanced(parent, wild, env))
+    }
+
+    fn complete(&mut self, at: usize, k: usize, item: &Item) -> Result<(), Overflow> {
+        let lhs = self.c.prods[item.prod as usize].lhs;
+        let origin = item.origin as usize;
+        if origin == at {
+            self.sets[at].done_here.push(k);
+        }
+        let parents = self.sets[origin]
+            .waiting
+            .get(&lhs)
+            .cloned()
+            .unwrap_or_default();
+        for p in parents {
+            let parent = self.sets[origin].items[p].clone();
+            if let Some(next) = self.combine(&parent, item, at) {
+                self.add(at, next)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn predict(&mut self, at: usize, k: usize, item: &Item, nt: u32) -> Result<(), Overflow> {
+        self.sets[at].waiting.entry(nt).or_default().push(k);
+        for &p in &self.c.by_lhs[nt as usize] {
+            self.add(
+                at,
+                Item {
+                    prod: p,
+                    dot: 0,
+                    origin: at as u32,
+                    inherited: item.env.len() as u16,
+                    wild: None,
+                    env: item.env.clone(),
+                },
+            )?;
+        }
+        let done: Vec<usize> = (self.sets[at].done_here.iter().copied())
+            .filter(|&d| self.c.prods[self.sets[at].items[d].prod as usize].lhs == nt)
+            .collect();
+        for d in done {
+            let child = self.sets[at].items[d].clone();
+            if let Some(next) = self.combine(item, &child, at) {
+                self.add(at, next)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn bound<'e>(&self, env: &'e [Bind], name: &str) -> Option<&'e Bind> {
+        let grammar = self.c.grammar;
+        (env.iter().rev()).find(|b| grammar.hole(b.hole).name.as_deref() == Some(name))
+    }
+
+    fn text_of(&self, bind: &Bind) -> Option<&'i str> {
+        let range = bind.start as usize..bind.end as usize;
+        match self.input {
+            Input::Chars(s) => s.get(range),
+            Input::Words(words) => words.get(bind.atom as usize).copied().flatten()?.get(range),
+        }
+    }
+
+    fn may_end(&self, at: usize, stop: &First<'_>) -> bool {
+        if at == self.len() || stop.any {
+            return true;
+        }
+        match self.input {
+            Input::Chars(s) => {
+                let rest = &s[at..];
+                let typed = (self.cursor)
+                    .filter(|c| at <= c.at)
+                    .and_then(|c| s.get(at..c.at));
+                stop.lits
+                    .iter()
+                    .any(|lit| rest.starts_with(lit) || typed.is_some_and(|t| lit.starts_with(t)))
+                    || (stop.digit && rest.starts_with(|c: char| c.is_ascii_digit() || c == '-'))
+                    || (stop.quote && rest.starts_with(['"', '\'']))
+                    || (stop.space && rest.starts_with(char::is_whitespace))
+            }
+            Input::Words(words) => match words[at] {
+                None => true,
+                Some(word) => {
+                    stop.lits.contains(word) || (stop.digit && is_int(word)) || stop.quote
+                }
+            },
+        }
+    }
+
+    /// Where `term` may end when it begins at `at`, with the bindings it adds.
+    fn matches(&self, at: usize, item: &Item, term: Term<'g>) -> Vec<(usize, Vec<Bind>)> {
+        let grammar = self.c.grammar;
+        let stop = || &self.c.stops[&(item.prod, item.dot)];
+        let bind = |hole: HoleId, atom: usize, start: usize, end: usize| -> Vec<Bind> {
+            (grammar.hole(hole).name.iter())
+                .map(|_| Bind {
+                    hole,
+                    atom: atom as u32,
+                    start: start as u32,
+                    end: end as u32,
+                })
+                .collect()
+        };
+        match self.input {
+            Input::Chars(s) => {
+                let rest = &s[at..];
+                let literal = |lit: &str| -> Vec<(usize, Vec<Bind>)> {
+                    let end = at + lit.len();
+                    (rest.starts_with(lit) && at_boundaries(s, at, end, lit))
+                        .then(|| (end, Vec::new()))
+                        .into_iter()
+                        .collect()
+                };
+                // Up to the next literal that may follow: past its first character, free text
+                // holds none of them.
+                let free = || -> Vec<usize> {
+                    let mut ends = Vec::new();
+                    let boundaries = rest.char_indices().skip(1).map(|(i, _)| at + i);
+                    for end in boundaries.chain((!rest.is_empty()).then_some(s.len())) {
+                        if self.may_end(end, stop()) {
+                            ends.push(end);
+                        }
+                        if stop().lits.iter().any(|lit| s[end..].starts_with(lit)) {
+                            break;
+                        }
+                    }
+                    ends
+                };
+                match term {
+                    Term::Lit(lit) => literal(lit),
+                    Term::Flag(flag) => literal(&grammar.flag(flag).spelling),
+                    Term::BackRef(name) => {
+                        match self.bound(&item.env, name).and_then(|b| self.text_of(b)) {
+                            Some(text) if !text.is_empty() && rest.starts_with(text) => {
+                                vec![(at + text.len(), Vec::new())]
+                            }
+                            _ => Vec::new(),
+                        }
+                    }
+                    Term::Space => {
+                        let len = rest.len() - rest.trim_start().len();
+                        (len > 0)
+                            .then(|| (at + len, Vec::new()))
+                            .into_iter()
+                            .collect()
+                    }
+                    Term::Quoted => (unescape_string(rest).into_iter())
+                        .map(|(_, len)| (at + len, Vec::new()))
+                        .collect(),
+                    Term::Text => free().into_iter().map(|end| (end, Vec::new())).collect(),
+                    Term::Hole(hole) => match &grammar.hole(hole).lexeme {
+                        Lexeme::Free => (free().into_iter())
+                            .map(|end| (end, bind(hole, 0, at, end)))
+                            .collect(),
+                        Lexeme::Int => match int_len(rest) {
+                            0 => Vec::new(),
+                            len => vec![(at + len, bind(hole, 0, at, at + len))],
+                        },
+                        Lexeme::OneOf(words) => (words.iter())
+                            .filter(|w| !w.is_empty() && rest.starts_with(w.as_str()))
+                            .map(|w| (at + w.len(), bind(hole, 0, at, at + w.len())))
+                            .collect(),
+                        // Lowered to the rule it reads.
+                        Lexeme::Seq(_) => Vec::new(),
+                    },
+                }
+            }
+            Input::Words(words) => {
+                let word = words[at];
+                let whole = |hole| bind(hole, at, 0, word.map_or(0, str::len));
+                let one = |ok: bool| -> Vec<(usize, Vec<Bind>)> {
+                    ok.then(|| (at + 1, Vec::new())).into_iter().collect()
+                };
+                match term {
+                    Term::Lit(lit) => one(word.is_none_or(|w| w == lit)),
+                    Term::Flag(flag) => one(word.is_none_or(|w| w == grammar.flag(flag).spelling)),
+                    Term::BackRef(name) => {
+                        let text = self.bound(&item.env, name).and_then(|b| self.text_of(b));
+                        one(text.is_some_and(|t| word.is_none_or(|w| w == t)))
+                    }
+                    Term::Space => Vec::new(),
+                    Term::Quoted => one(true),
+                    Term::Text => {
+                        let mut ends = Vec::new();
+                        for end in at + 1..=words.len() {
+                            if self.may_end(end, stop()) {
+                                ends.push((end, Vec::new()));
+                            }
+                            if words
+                                .get(end)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|w| stop().lits.contains(w))
+                            {
+                                break;
+                            }
+                        }
+                        ends
+                    }
+                    Term::Hole(hole) => match (&grammar.hole(hole).lexeme, word) {
+                        (_, None) | (Lexeme::Free, _) => vec![(at + 1, whole(hole))],
+                        (Lexeme::Int, Some(w)) if is_int(w) => vec![(at + 1, whole(hole))],
+                        (Lexeme::OneOf(ws), Some(w)) if ws.iter().any(|x| x == w) => {
+                            vec![(at + 1, whole(hole))]
+                        }
+                        (Lexeme::Seq(rule), Some(w)) => {
+                            let Ok(inner) = grammar.parse(*rule, Input::Chars(w), None) else {
+                                return Vec::new();
+                            };
+                            (inner.readings.into_iter())
+                                .map(|reading| {
+                                    let mut binds: Vec<Bind> = (reading.bindings.into_iter())
+                                        .map(|b| Bind {
+                                            hole: b.hole,
+                                            atom: at as u32,
+                                            start: b.range.start as u32,
+                                            end: b.range.end as u32,
+                                        })
+                                        .collect();
+                                    binds.extend(whole(hole));
+                                    (at + 1, binds)
+                                })
+                                .collect()
+                        }
+                        _ => Vec::new(),
+                    },
+                }
+            }
+        }
+    }
+
+    fn scan(&mut self, at: usize, item: &Item, term: Term<'g>) -> Result<(), Overflow> {
+        if at == self.len() {
+            return Ok(());
+        }
+        for (end, binds) in self.matches(at, item, term) {
+            let mut env = item.env.clone();
+            env.extend(binds);
+            self.add(end, Self::advanced(item, item.wild, env))?;
+        }
+        Ok(())
+    }
+
+    /// What is typed from `at` to the cursor, if the cursor's token may begin at `at`.
+    fn typed(&self, at: usize) -> Option<&'i str> {
+        let cursor = self.cursor?;
+        match self.input {
+            Input::Chars(s) => s.get(at..cursor.at.max(at)).filter(|_| at <= cursor.at),
+            Input::Words(words) => (at == cursor.at).then(|| {
+                let word = words[at].unwrap_or("");
+                &word[..word.floor_char_boundary(cursor.offset)]
+            }),
+        }
+    }
+
+    /// Where the token at the cursor may end: at the cursor, or past the identifier it is in.
+    fn wild_ends(&self) -> Vec<usize> {
+        let Some(cursor) = self.cursor else {
+            return Vec::new();
+        };
+        match self.input {
+            Input::Chars(s) => {
+                let after = &s[cursor.at..];
+                let run = after.find(|c: char| !is_ident(c)).unwrap_or(after.len());
+                if run > 0 {
+                    vec![cursor.at, cursor.at + run]
+                } else {
+                    vec![cursor.at]
+                }
+            }
+            Input::Words(_) => vec![cursor.at + 1],
+        }
+    }
+
+    fn expect(&self, item: &Item, term: Term<'g>, typed: &str) -> Option<Expect> {
+        let fits = self.cursor?.fits;
+        let grammar = self.c.grammar;
+        match term {
+            Term::Lit(lit) => fits(typed, lit).then(|| Expect::Literal(lit.to_owned())),
+            Term::Flag(flag) => {
+                fits(typed, &grammar.flag(flag).spelling).then_some(Expect::Flag(flag))
+            }
+            Term::BackRef(name) => {
+                let text = self.text_of(self.bound(&item.env, name)?)?;
+                fits(typed, text).then(|| Expect::Literal(text.to_owned()))
+            }
+            Term::Hole(hole) => {
+                let admits = match &grammar.hole(hole).lexeme {
+                    Lexeme::Int => typed.is_empty() || typed == "-" || is_int(typed),
+                    Lexeme::OneOf(words) => words.iter().any(|w| fits(typed, w)),
+                    Lexeme::Free | Lexeme::Seq(_) => true,
+                };
+                admits.then_some(Expect::Hole(hole))
+            }
+            Term::Space | Term::Text | Term::Quoted => None,
+        }
+    }
+
+    /// Read the token at the cursor as a wildcard for `term`, if what is typed allows it.
+    fn inject(&mut self, at: usize, item: &Item, term: Term<'g>) -> Result<(), Overflow> {
+        if item.wild.is_some() {
+            return Ok(());
+        }
+        let Some(typed) = self.typed(at) else {
+            return Ok(());
+        };
+        let Some(expect) = self.expect(item, term, typed) else {
+            return Ok(());
+        };
+        for end in self.wild_ends() {
+            let key = (at, expect.clone(), end);
+            let id = match self.wild_ids.get(&key) {
+                Some(&id) => id,
+                None => {
+                    let id = self.wilds.len() as u32;
+                    self.wilds.push(key.clone());
+                    self.wild_ids.insert(key, id);
+                    id
+                }
+            };
+            self.add(end, Self::advanced(item, Some(id), item.env.clone()))?;
+        }
+        Ok(())
+    }
+
+    fn reading(&self, env: &[Bind]) -> Reading {
+        Reading {
+            bindings: (env.iter())
+                .map(|b| Binding {
+                    hole: b.hole,
+                    atom: b.atom as usize,
+                    range: b.start as usize..b.end as usize,
+                })
+                .collect(),
+        }
+    }
+
+    fn finish(self) -> Result<Parse, Overflow> {
+        let last = &self.sets[self.len()];
+        let mut parse = Parse {
+            viable: last.items.iter().any(|item| item.wild.is_none()),
+            ..Parse::default()
+        };
+        let mut readings = HashSet::new();
+        let mut by_wild: HashMap<u32, Vec<&Item>> = HashMap::new();
+        for item in &last.items {
+            match item.wild {
+                Some(id) => by_wild.entry(id).or_default().push(item),
+                None => {
+                    let prod = &self.c.prods[item.prod as usize];
+                    if prod.lhs == self.c.start
+                        && item.origin == 0
+                        && usize::from(item.dot) == prod.rhs.len()
+                    {
+                        parse.complete = true;
+                        if readings.len() < MAX_READINGS && readings.insert(&item.env) {
+                            parse.readings.push(self.reading(&item.env));
+                        }
+                    }
+                }
+            }
+        }
+        rank(&mut parse.readings);
+        // One candidate per thing expected where it begins, replacing up to its nearest end.
+        let mut found: Vec<(usize, Expect, usize, Vec<Reading>)> = Vec::new();
+        let mut ids: Vec<u32> = by_wild.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let (start, expect, end) = &self.wilds[id as usize];
+            let mut seen = HashSet::new();
+            let mut readings: Vec<Reading> = (by_wild[&id].iter())
+                .filter(|item| seen.insert(&item.env))
+                .take(MAX_READINGS)
+                .map(|item| self.reading(&item.env))
+                .collect();
+            rank(&mut readings);
+            match found
+                .iter_mut()
+                .find(|(s, e, _, _)| s == start && e == expect)
+            {
+                Some(entry) if *end < entry.2 => {
+                    entry.2 = *end;
+                    entry.3 = readings;
+                }
+                Some(_) => {}
+                None => found.push((*start, expect.clone(), *end, readings)),
+            }
+        }
+        for (start, expect, end, readings) in found {
+            let (atom, replace) = match (self.input, self.cursor) {
+                (Input::Words(words), Some(cursor)) => {
+                    (cursor.at, 0..words[cursor.at].map_or(0, str::len))
+                }
+                _ => (0, start..end),
+            };
+            let nested = match (&expect, self.input, self.cursor) {
+                (Expect::Hole(hole), Input::Words(words), Some(cursor)) => {
+                    match self.c.grammar.hole(*hole).lexeme {
+                        Lexeme::Seq(rule) => {
+                            let word = words[cursor.at].unwrap_or("");
+                            let inner = Cursor {
+                                at: word.floor_char_boundary(cursor.offset),
+                                ..cursor
+                            };
+                            Some(Box::new(self.c.grammar.parse(
+                                rule,
+                                Input::Chars(word),
+                                Some(inner),
+                            )?))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            parse.candidates.push(Candidate {
+                expect,
+                atom,
+                replace,
+                readings,
+                nested,
+            });
+        }
+        Ok(parse)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prefix(typed: &str, candidate: &str) -> bool {
+        candidate.starts_with(typed)
+    }
+
+    /// Parse `text` with the cursor at `⌶` (or no cursor).
+    fn chars(g: &SeqGrammar, root: SeqId, text: &str) -> Parse {
+        match text.split_once('⌶') {
+            Some((before, after)) => {
+                let line = format!("{before}{after}");
+                let cursor = Cursor {
+                    at: before.len(),
+                    offset: 0,
+                    fits: &prefix,
+                };
+                g.parse(root, Input::Chars(&line), Some(cursor))
+                    .expect("parse")
+            }
+            None => g.parse(root, Input::Chars(text), None).expect("parse"),
+        }
+    }
+
+    fn words(g: &SeqGrammar, root: SeqId, line: &[&str]) -> Parse {
+        let at = line.iter().position(|w| w.contains('⌶'));
+        let cleaned: Vec<String> = line.iter().map(|w| w.replace('⌶', "")).collect();
+        let input: Vec<Option<&str>> = cleaned.iter().map(|w| Some(w.as_str())).collect();
+        let cursor = at.map(|at| Cursor {
+            at,
+            offset: line[at].find('⌶').unwrap_or(0),
+            fits: &prefix,
+        });
+        g.parse(root, Input::Words(&input), cursor).expect("parse")
+    }
+
+    /// What is offered at the cursor, as `name@start..end` for holes and the text for literals.
+    fn offered(g: &SeqGrammar, parse: &Parse) -> Vec<String> {
+        let mut out: Vec<String> = (parse.candidates.iter())
+            .map(|c| match &c.expect {
+                Expect::Literal(text) => format!("{text:?}@{}..{}", c.replace.start, c.replace.end),
+                Expect::Flag(flag) => g.flag(*flag).spelling.clone(),
+                Expect::Hole(hole) => format!(
+                    "{}@{}..{}",
+                    g.hole(*hole).name.as_deref().unwrap_or("_"),
+                    c.replace.start,
+                    c.replace.end
+                ),
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The values a reading binds, as `name=value`.
+    fn bound(g: &SeqGrammar, reading: &Reading, text: &[&str]) -> Vec<String> {
+        (reading.bindings.iter())
+            .map(|b| {
+                let name = g.hole(b.hole).name.as_deref().unwrap_or("_");
+                format!("{name}={}", &text[b.atom][b.range.clone()])
+            })
+            .collect()
+    }
+
+    fn ssh_target() -> (SeqGrammar, SeqId) {
+        let mut g = SeqGrammar::default();
+        let user = g.add_hole(Hole::new(Some("user"), Lexeme::Free));
+        let host = g.add_hole(Hole::new(Some("host"), Lexeme::Free));
+        let port = g.add_hole(Hole::new(Some("port"), Lexeme::Int));
+        let id = g.declare("ssh-target");
+        g.define(
+            id,
+            SeqAtom::Group(vec![
+                SeqAtom::opt(SeqAtom::Group(vec![SeqAtom::Hole(user), SeqAtom::lit("@")])),
+                SeqAtom::Hole(host),
+                SeqAtom::opt(SeqAtom::Group(vec![SeqAtom::lit(":"), SeqAtom::Hole(port)])),
+            ]),
+        );
+        g.check().expect("valid");
+        (g, id)
+    }
+
+    #[test]
+    fn ssh_target_binds_and_offers_by_position() {
+        let (g, id) = ssh_target();
+        let whole = chars(&g, id, "alice@example:22");
+        assert!(whole.complete);
+        // `alice@example` is also a host by the grammar alone; the most structured reading leads.
+        assert_eq!(whole.readings.len(), 2);
+        assert_eq!(
+            bound(&g, &whole.readings[0], &["alice@example:22"]),
+            ["user=alice", "host=example", "port=22"]
+        );
+        assert_eq!(
+            bound(&g, &whole.readings[1], &["alice@example:22"]),
+            ["host=alice@example", "port=22"]
+        );
+        assert_eq!(
+            offered(&g, &chars(&g, id, "alice@ex⌶")),
+            ["\":\"@8..8", "host@0..8", "host@6..8", "user@0..8",]
+        );
+        // A user or a host, either could be typed first.
+        assert_eq!(
+            offered(&g, &chars(&g, id, "al⌶")),
+            ["\":\"@2..2", "\"@\"@2..2", "host@0..2", "user@0..2",]
+        );
+    }
+
+    /// The token at the cursor ends where the rest of the word can follow it, and the values
+    /// right of the cursor still bind.
+    #[test]
+    fn values_right_of_the_cursor_still_bind() {
+        let (g, id) = ssh_target();
+        let parse = chars(&g, id, "al⌶ice@example:22");
+        let user = (parse.candidates.iter())
+            .find(|c| matches!(c.expect, Expect::Hole(h) if g.hole(h).name.as_deref() == Some("user")))
+            .expect("user offered");
+        assert_eq!(user.replace, 0..5);
+        assert_eq!(
+            bound(&g, &user.readings[0], &["alice@example:22"]),
+            ["host=example", "port=22"]
+        );
+        // A host can't be followed by `@example`.
+        assert!(!offered(&g, &parse).iter().any(|o| o.starts_with("host")));
+    }
+
+    fn tmux() -> (SeqGrammar, SeqId) {
+        let mut g = SeqGrammar::default();
+        let var = g.add_hole(Hole::new(Some("variable"), Lexeme::Free));
+        let format = g.declare("tmux-format");
+        let expr = g.declare("tmux-expr");
+        g.define(
+            format,
+            SeqAtom::star(SeqAtom::Alt(vec![
+                SeqAtom::Text,
+                SeqAtom::Group(vec![
+                    SeqAtom::lit("#{"),
+                    SeqAtom::TypeRef(expr),
+                    SeqAtom::lit("}"),
+                ]),
+            ])),
+        );
+        g.define(
+            expr,
+            SeqAtom::Alt(vec![
+                SeqAtom::Hole(var),
+                SeqAtom::Group(vec![
+                    SeqAtom::lit("?"),
+                    SeqAtom::TypeRef(expr),
+                    SeqAtom::lit(","),
+                    SeqAtom::TypeRef(format),
+                    SeqAtom::lit(","),
+                    SeqAtom::TypeRef(format),
+                ]),
+                SeqAtom::Group(vec![
+                    SeqAtom::Alt(vec![SeqAtom::lit("=="), SeqAtom::lit("!=")]),
+                    SeqAtom::lit(":"),
+                    SeqAtom::TypeRef(expr),
+                    SeqAtom::lit(","),
+                    SeqAtom::TypeRef(expr),
+                ]),
+            ]),
+        );
+        g.check().expect("valid");
+        (g, format)
+    }
+
+    #[test]
+    fn recursive_tmux_formats_parse_and_complete_inside_nesting() {
+        let (g, id) = tmux();
+        let text = "#{?#{==:#{pane_current_command},vim},a,b} x";
+        let whole = chars(&g, id, text);
+        assert!(whole.complete);
+        assert!(
+            (whole.readings.iter())
+                .any(|r| bound(&g, r, &[text]) == ["variable=pane_current_command"])
+        );
+        let at = chars(&g, id, "#{?#{==:#{pane_cur⌶");
+        assert!(offered(&g, &at).contains(&"variable@10..18".to_owned()));
+        // Text right of the cursor that closes the nesting is followed.
+        let inside = chars(&g, id, "#{?#{==:#{pa⌶ne_current_command},vim},a,b}");
+        let var = (inside.candidates.iter())
+            .find(|c| c.expect == Expect::Hole(HoleId(0)) && c.replace.start == 10)
+            .expect("variable offered");
+        assert_eq!(var.replace, 10..30);
+        // Plain text with commas at the top level is still a format.
+        assert!(chars(&g, id, "hello, world").complete);
+    }
+
+    fn find_expr() -> (SeqGrammar, SeqId) {
+        let mut g = SeqGrammar::default();
+        let glob = g.add_hole(Hole::new(Some("name"), Lexeme::Free));
+        let kind = g.add_hole(Hole::new(
+            Some("type"),
+            Lexeme::OneOf(vec!["f".into(), "d".into(), "l".into()]),
+        ));
+        let name = g.add_flag(SeqFlag {
+            spelling: "-name".into(),
+            value: Some(glob),
+            description: None,
+        });
+        let ty = g.add_flag(SeqFlag {
+            spelling: "-type".into(),
+            value: Some(kind),
+            description: None,
+        });
+        let print = g.add_flag(SeqFlag {
+            spelling: "-print".into(),
+            value: None,
+            description: None,
+        });
+        let expr = g.declare("find-expr");
+        let term = g.declare("find-term");
+        g.define(
+            expr,
+            SeqAtom::Group(vec![
+                SeqAtom::TypeRef(term),
+                SeqAtom::star(SeqAtom::Group(vec![
+                    SeqAtom::opt(SeqAtom::Alt(vec![SeqAtom::lit("-o"), SeqAtom::lit("-a")])),
+                    SeqAtom::TypeRef(term),
+                ])),
+            ]),
+        );
+        g.define(
+            term,
+            SeqAtom::Alt(vec![
+                SeqAtom::Group(vec![SeqAtom::lit("!"), SeqAtom::TypeRef(term)]),
+                SeqAtom::Group(vec![
+                    SeqAtom::lit("("),
+                    SeqAtom::TypeRef(expr),
+                    SeqAtom::lit(")"),
+                ]),
+                SeqAtom::Flag(name),
+                SeqAtom::Flag(ty),
+                SeqAtom::Flag(print),
+            ]),
+        );
+        g.check().expect("valid");
+        (g, expr)
+    }
+
+    #[test]
+    fn find_expressions_read_whole_words_recursively() {
+        let (g, id) = find_expr();
+        let line = ["(", "-name", "*.rs", "-o", "!", "-type", "f", ")", "-print"];
+        let whole = words(&g, id, &line);
+        assert!(whole.complete);
+        assert_eq!(
+            bound(&g, &whole.readings[0], &line),
+            ["name=*.rs", "type=f"]
+        );
+        assert_eq!(
+            offered(&g, &words(&g, id, &["(", "-name", "x", "-o", "-type", "⌶"])),
+            ["type@0..0"]
+        );
+        assert_eq!(
+            offered(&g, &words(&g, id, &["(", "-name", "x", "-⌶"])),
+            ["\"-a\"@0..1", "\"-o\"@0..1", "-name", "-print", "-type"]
+        );
+        // Closing the group is offered where the expression may end.
+        assert!(
+            offered(&g, &words(&g, id, &["(", "-print", "⌶"])).contains(&"\")\"@0..0".to_owned())
+        );
+    }
+
+    #[test]
+    fn back_references_repeat_what_a_hole_matched() {
+        let mut g = SeqGrammar::default();
+        let delims = ["/", "|", ":", "#"].map(String::from).to_vec();
+        let delim = g.add_hole(Hole::new(Some("delim"), Lexeme::OneOf(delims)));
+        let id = g.declare("sed-substitute");
+        g.define(
+            id,
+            SeqAtom::Group(vec![
+                SeqAtom::lit("s"),
+                SeqAtom::Hole(delim),
+                SeqAtom::Text,
+                SeqAtom::BackRef("delim".into()),
+                SeqAtom::opt(SeqAtom::Text),
+                SeqAtom::BackRef("delim".into()),
+                SeqAtom::opt(SeqAtom::Text),
+            ]),
+        );
+        g.check().expect("valid");
+        assert!(chars(&g, id, "s|a/b|c|g").complete);
+        assert!(!chars(&g, id, "s|a/b/c").complete);
+        assert_eq!(offered(&g, &chars(&g, id, "s#a#b⌶")), ["\"#\"@5..5"]);
+        assert_eq!(offered(&g, &chars(&g, id, "s:x⌶")), ["\":\"@3..3"]);
+    }
+
+    #[test]
+    fn free_text_ends_at_the_next_literal_that_may_follow() {
+        let mut g = SeqGrammar::default();
+        let ext = g.add_hole(Hole::new(Some("ext"), Lexeme::Free));
+        let id = g.declare("output");
+        g.define(
+            id,
+            SeqAtom::Group(vec![SeqAtom::Text, SeqAtom::lit("."), SeqAtom::Hole(ext)]),
+        );
+        let text = "my.clip.webm";
+        let whole = chars(&g, id, text);
+        assert_eq!(whole.readings.len(), 1);
+        assert_eq!(bound(&g, &whole.readings[0], &[text]), ["ext=clip.webm"]);
+    }
+
+    /// `(text ".")* text "." ext`: any dot may start the extension, and each reading is kept.
+    #[test]
+    fn ambiguous_sequences_keep_every_reading() {
+        let mut g = SeqGrammar::default();
+        let ext = g.add_hole(Hole::new(Some("ext"), Lexeme::Free));
+        let id = g.declare("output");
+        let stem = SeqAtom::Group(vec![SeqAtom::Text, SeqAtom::lit(".")]);
+        g.define(
+            id,
+            SeqAtom::Group(vec![SeqAtom::star(stem.clone()), stem, SeqAtom::Hole(ext)]),
+        );
+        g.check().expect("valid");
+        let text = "my.clip.webm";
+        let whole = chars(&g, id, text);
+        let mut exts: Vec<Vec<String>> = whole
+            .readings
+            .iter()
+            .map(|r| bound(&g, r, &[text]))
+            .collect();
+        exts.sort();
+        assert_eq!(exts, [["ext=clip.webm"], ["ext=webm"]]);
+        // Either dot may start the extension; the one typed after is offered too.
+        assert_eq!(
+            offered(&g, &chars(&g, id, "my.clip.we⌶")),
+            ["\".\"@10..10", "ext@3..10", "ext@8..10"]
+        );
+    }
+
+    #[test]
+    fn keywords_match_only_at_identifier_boundaries() {
+        let mut g = SeqGrammar::default();
+        let name = g.add_hole(Hole::new(Some("name"), Lexeme::Free));
+        let id = g.declare("jq-term");
+        g.define(
+            id,
+            SeqAtom::Alt(vec![
+                SeqAtom::Group(vec![
+                    SeqAtom::lit("select"),
+                    SeqAtom::Ws,
+                    SeqAtom::lit("("),
+                    SeqAtom::Ws,
+                    SeqAtom::lit(")"),
+                ]),
+                SeqAtom::Group(vec![SeqAtom::lit("."), SeqAtom::Hole(name)]),
+            ]),
+        );
+        assert!(chars(&g, id, "select ( )").complete);
+        assert!(chars(&g, id, "select()").complete);
+        assert!(!chars(&g, id, "selector()").complete);
+        assert!(chars(&g, id, ".selector").complete);
+    }
+
+    /// Reading words, a hole whose characters a rule reads is one word, parsed inside.
+    #[test]
+    fn word_holes_read_their_characters_with_a_rule() {
+        let (mut g, target) = ssh_target();
+        let jump = g.add_hole(Hole::new(Some("jump"), Lexeme::Seq(target)));
+        let flag = g.add_flag(SeqFlag {
+            spelling: "-J".into(),
+            value: Some(jump),
+            description: None,
+        });
+        let id = g.anonymous(SeqAtom::star(SeqAtom::Flag(flag)));
+        let line = ["-J", "bob@bastion", "-J", "al⌶"];
+        let parse = words(&g, id, &line);
+        let cand = (parse.candidates.iter())
+            .find(|c| c.expect == Expect::Hole(jump))
+            .expect("jump offered");
+        let nested = cand.nested.as_ref().expect("nested parse");
+        assert!(offered(&g, nested).contains(&"user@0..2".to_owned()));
+        assert_eq!(
+            bound(&g, &cand.readings[0], &line),
+            ["user=bob", "host=bastion", "jump=bob@bastion"]
+        );
+    }
+
+    #[test]
+    fn repetitions_keep_their_minimum() {
+        let mut g = SeqGrammar::default();
+        let letters = ["a", "u", "x"].map(String::from).to_vec();
+        let letter = g.add_hole(Hole::new(None, Lexeme::OneOf(letters)));
+        let id = g.anonymous(SeqAtom::plus(SeqAtom::Hole(letter)));
+        assert!(chars(&g, id, "aux").complete);
+        assert!(!chars(&g, id, "").complete);
+        assert!(!chars(&g, id, "auz").viable);
+    }
+
+    #[test]
+    fn checks_report_what_parsing_cannot() {
+        let mut g = SeqGrammar::default();
+        let id = g.declare("used");
+        let other = g.declare("never-defined");
+        g.define(id, SeqAtom::TypeRef(other));
+        assert!(g.check().is_err());
+        let mut g = SeqGrammar::default();
+        let id = g.anonymous(SeqAtom::Group(vec![SeqAtom::Text, SeqAtom::Text]));
+        assert!(g.check().is_err());
+        g.define(id, SeqAtom::BackRef("nothing".into()));
+        assert!(g.check().is_err());
+    }
+}

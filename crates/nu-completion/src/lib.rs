@@ -1,10 +1,12 @@
 //! Nushell's declarative completion language: command specs (`export complete`, `@complete`),
-//! bounded regular grammars (`export syntax`), argv parsing profiles, option presence rules,
-//! world-scoped relations, and reversible script/word routing.
+//! bounded regular grammars (`export syntax`), recursive sequences parsed by an Earley chart,
+//! argv parsing profiles, option presence rules, world-scoped relations, and reversible
+//! script/word routing.
 //!
 //! Zero external dependencies — compiles at the base of the workspace graph so `nu-protocol`,
 //! `nu-parser`, and `nu-cli` share one source of truth.
 
+pub mod earley;
 pub mod grammar;
 pub mod pack;
 pub mod router;
@@ -13,6 +15,10 @@ pub mod scan;
 pub mod script;
 pub mod spec;
 
+pub use earley::{
+    Binding, Candidate, Cursor, Expect, FlagId, Granularity, Hole, HoleId, Lexeme, Overflow, Parse,
+    Reading, SeqAtom, SeqFlag, SeqGrammar, SeqId, SeqRule,
+};
 pub use grammar::{Alphabet, Captured, Completion as GrammarCompletion, Grammar, Input, Pool};
 pub use pack::{Change, Generated, Route};
 pub use router::{
