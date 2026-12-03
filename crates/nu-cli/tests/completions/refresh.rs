@@ -284,3 +284,50 @@ fn value_completions_go_through_the_cache() {
     assert_eq!(session.offered("open data.json | get "), ["beta"]);
     assert_eq!(session.freshness("pipeline open data.json"), ["fresh"]);
 }
+
+/// Asks `completer` on `line` the way the line editor does, polling between requests, until
+/// an answer is final; returns it, and whether a provisional one came first.
+fn settled(completer: &mut NuCompleter, line: &str) -> (Vec<String>, bool) {
+    use reedline::CompletionStatus;
+    let started = Instant::now();
+    let mut provisional = false;
+    loop {
+        let result = completer.complete(line, line.len());
+        if !result.is_provisional() {
+            let values = result.suggestions().iter().map(|s| s.value.clone());
+            return (values.collect(), provisional);
+        }
+        provisional = true;
+        while completer.poll_completion() == CompletionStatus::Pending {
+            assert!(started.elapsed() < Duration::from_secs(5), "never answered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// One completer serves a whole prompt: an answer still streaming in is provisional, and a
+/// later request on the same line asks again instead of offering what was shown as final.
+#[test]
+fn one_completer_streams_provisionally_and_asks_again() {
+    let session = Session::new(|dir| {
+        let version = dir.join("version");
+        std::fs::write(&version, "v1").expect("written");
+        format!(
+            "
+            @refresh live
+            def versions [] {{ sleep 300ms; open r#'{version}'# | lines }}
+            extern tool [version: string@versions.value]
+            ",
+            version = version.display(),
+        )
+    });
+    let mut completer = session.completer();
+    // The provider outlasts the foreground budget: the first answers come before its rows.
+    let (first, provisional) = settled(&mut completer, "tool ");
+    assert_eq!(first, ["v1"]);
+    assert!(provisional, "the streaming answer was offered as final");
+    session.write("version", "v2");
+    let (second, provisional) = settled(&mut completer, "tool ");
+    assert_eq!(second, ["v2"], "a live source was answered from the first request");
+    assert!(provisional);
+}

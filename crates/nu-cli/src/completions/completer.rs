@@ -3393,16 +3393,25 @@ pub struct NuCompleter {
     parse_cache: Option<LineParseCache>,
     /// The background worker, started on the first request it needs.
     worker: Option<Worker>,
-    /// The latest answer and the query it answers.
-    latest: Option<(CompletionQuery, Suggestions)>,
+    /// What was shown last: offered as a stale fallback while a newer answer is on its way.
+    shown: Option<Suggestions>,
+    /// The worker's newest answer to the pending query, not yet handed to the line editor.
+    ready: Option<Answered>,
+    /// An `@interactive` completer's last choices and the query they answer, so the menu's
+    /// repeated requests on that line do not run the picker again.
+    picked: Option<(CompletionQuery, Suggestions)>,
 }
+
+/// An answer the worker gave: the query, its suggestions, and whether more may follow as its
+/// sources' runs end.
+type Answered = (CompletionQuery, Suggestions, bool);
 
 /// The thread that answers requests in the background, newest first, and the query it was last
 /// given that it has not answered yet.
 struct Worker {
     requests: mpsc::Sender<(CompletionQuery, Option<Arc<UsageIndex>>)>,
     /// Each answer, and whether more for the same query may come.
-    answers: mpsc::Receiver<(CompletionQuery, Suggestions, bool)>,
+    answers: mpsc::Receiver<Answered>,
     /// The query not answered yet, or still being answered as its sources' runs end.
     pending: Option<CompletionQuery>,
 }
@@ -3430,7 +3439,9 @@ impl NuCompleter {
             learned: false,
             parse_cache: None,
             worker: None,
-            latest: None,
+            shown: None,
+            ready: None,
+            picked: None,
         }
     }
 
@@ -3547,23 +3558,21 @@ impl NuCompleter {
     }
 
     /// Takes in what the worker has answered, and says whether an answer to its pending query
-    /// came: the last, or one of those that come as its sources' runs end.
+    /// came: the last, or one of those that come as its sources' runs end. Answers to queries
+    /// a newer one superseded are dropped.
     fn drain_answers(&mut self) -> bool {
         let mut arrived = false;
-        while let Some((query, items, more)) = self
-            .worker
-            .as_ref()
-            .and_then(|worker| worker.answers.try_recv().ok())
+        while let Some(worker) = self.worker.as_mut()
+            && let Ok((query, items, more)) = worker.answers.try_recv()
         {
-            if let Some(worker) = self.worker.as_mut()
-                && worker.pending.as_ref() == Some(&query)
-            {
-                arrived = true;
-                if !more {
-                    worker.pending = None;
-                }
+            if worker.pending.as_ref() != Some(&query) {
+                continue;
             }
-            self.latest = Some((query, items));
+            arrived = true;
+            if !more {
+                worker.pending = None;
+            }
+            self.ready = Some((query, items, more));
         }
         arrived
     }
@@ -3615,11 +3624,23 @@ impl ReedlineCompleter for NuCompleter {
     fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
         self.learn_usage_in_background();
         let query = CompletionQuery::new(line, pos);
+        let origin = CompletionOrigin::new(line, pos);
         self.drain_answers();
-        if let Some((latest, items)) = &self.latest
-            && *latest == query
+        if let Some((picked, items)) = &self.picked
+            && *picked == query
         {
             return CompletionResult::fresh(items.clone());
+        }
+        // The worker's answer is handed over once: a later request on the same line asks the
+        // worker again, so rows a refresh policy made stale since are not offered as final.
+        if let Some((_, items, more)) = self.ready.take_if(|(ready, ..)| *ready == query) {
+            if more {
+                // Still streaming in: provisional, so a lone partial item is not accepted.
+                self.ready = Some((query, items.clone(), true));
+                return CompletionResult::stale_or_pending(items, origin);
+            }
+            self.shown = Some(items.clone());
+            return CompletionResult::fresh(items);
         }
 
         // Interactive completers run on the UI thread, which owns the terminal.
@@ -3627,7 +3648,8 @@ impl ReedlineCompleter for NuCompleter {
             let items = self.engine(false).answer(&query).items;
             // An empty answer is a cancelled picker; kept, it would answer the next Tab on
             // this line instead of running the picker again.
-            self.latest = (!items.is_empty()).then(|| (query, items.clone()));
+            self.picked = (!items.is_empty()).then(|| (query, items.clone()));
+            self.shown = Some(items.clone());
             return CompletionResult::fresh(items);
         }
 
@@ -3647,12 +3669,8 @@ impl ReedlineCompleter for NuCompleter {
             }
         }
         // What was shown last stays until the answer arrives.
-        let fallback = self
-            .latest
-            .as_ref()
-            .map(|(_, items)| items.clone())
-            .unwrap_or_default();
-        CompletionResult::stale_or_pending(fallback, CompletionOrigin::new(line, pos))
+        let fallback = self.shown.clone().unwrap_or_default();
+        CompletionResult::stale_or_pending(fallback, origin)
     }
 
     fn poll_completion(&mut self) -> CompletionStatus {
