@@ -1650,6 +1650,42 @@ mod tests {
         assert_eq!(style_of(&h, line, "int"), ty);
     }
 
+    /// An extern and a type written in the completion language are painted by their parts:
+    /// flags, markers, literals, alternatives, sources, and the signature's names and types.
+    #[test]
+    fn the_completion_language_is_painted_by_its_parts() {
+        let h = shell_highlighter();
+        let (flag, op, ty) = (
+            style("shape_flag"),
+            style("shape_operator"),
+            style("shape_type"),
+        );
+        let line =
+            r#"extern tool [--[no-]track(-t), "-c:<s: string@[v a]>": string, host: string@hosts]"#;
+        assert_eq!(style_of(&h, line, "track"), flag);
+        assert_eq!(style_of(&h, line, "[no-]"), op);
+        assert_eq!(style_of(&h, line, "-t"), flag);
+        assert_eq!(style_of(&h, line, "\"-c:"), flag);
+        let at = line.find("@hosts").expect("a source");
+        assert_eq!(styles_at(&h, line, 0, at..at + 1), [op]);
+        assert_eq!(style_of(&h, line, "hosts"), style("shape_keyword"));
+        // The value's type after the quoted spelling is still a type.
+        let after = line
+            .find(">\": string")
+            .map(|at| at + 4)
+            .expect("the value's type");
+        assert_eq!(styles_at(&h, line, 0, after..after + 6), [ty; 6]);
+        assert_eq!(style_of(&h, line, "host:"), style("shape_signature"));
+
+        let line = r#"type target = [(user: string "@")? host: string] | [$user]"#;
+        assert_eq!(style_of(&h, line, "\"@\""), style("shape_string"));
+        assert_eq!(style_of(&h, line, "?"), op);
+        assert_eq!(style_of(&h, line, "|"), style("shape_pipe"));
+        assert_eq!(style_of(&h, line, "$user"), style("shape_literal"));
+        let user = line.find("user: string").map(|at| at + 6).expect("a type");
+        assert_eq!(styles_at(&h, line, 0, user..user + 6), [ty; 6]);
+    }
+
     /// The brackets of the pair under the cursor, as positions in the line.
     #[rstest]
     #[case::block_at_the_end("if true { 1 } else { 2 }", 23, &[19, 23])]

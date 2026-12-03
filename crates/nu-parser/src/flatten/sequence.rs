@@ -6,7 +6,7 @@
 //! | Part | Shape |
 //! |---|---|
 //! | a literal `"@"`, a route's words, a section's flag value, a column, a fixed `(k: v)` | [`String`](FlatShape::String) |
-//! | a flag's spelling and short form, a route's flags, `--` | [`Flag`](FlatShape::Flag) |
+//! | a flag's spelling (with its quotes) and short form, a route's flags, `--` | [`Flag`](FlatShape::Flag) |
 //! | `\|` between alternatives | [`Pipe`](FlatShape::Pipe) |
 //! | `?`, `*`, `+` after a group, `[no-]`, `[=]`, a flag's `*`, the `@` of a source | [`Operator`](FlatShape::Operator) |
 //! | `$name`, the text an earlier hole matched | [`Literal`](FlatShape::Literal) |
@@ -270,6 +270,13 @@ impl<'a> Parts<'a> {
     }
 
     fn flag(&mut self, flag: &FlagSpec) {
+        // The quotes of a quoted spelling (`"-c:<stream: string>"`) are the flag's.
+        let text = self.text(flag.span);
+        if text.len() >= 2 && matches!(text[0], b'"' | b'\'') && text.last() == Some(&text[0]) {
+            let (open, close) = (flag.span.start, flag.span.end - 1);
+            self.push(Span::new(open, open + 1), FlatShape::Flag);
+            self.push(Span::new(close, close + 1), FlatShape::Flag);
+        }
         for part in &flag.spelling {
             match part {
                 SpellingPart::Text(text) => self.push(text.span, FlatShape::Flag),
