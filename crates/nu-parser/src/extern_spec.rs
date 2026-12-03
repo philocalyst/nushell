@@ -1039,9 +1039,18 @@ impl Lowerer<'_> {
                 self.argv_of(name, command)
             }
             TypeKind::Command(command) => self.argv_of(name, command),
-            // `a,b,c`: each item binds by the list's name, or its source's column.
+            // `a,b,c`: each item binds by the list's name, or its source's column. An item of a
+            // sequence type is a hole read by its rule, so that its holes join within the item
+            // (`bob@staging,alice@⌶` offers alice's hosts).
             TypeKind::List(inner) => {
-                let item = self.hole_atom(name, inner, scope);
+                let item = match self.is_sequence(inner) {
+                    true => {
+                        let rule = self.rule_of(inner, name, scope);
+                        let item = SeqHole::new(name, Lexeme::Seq(rule)).instance();
+                        SeqAtom::Hole(self.grammar.add_hole(item))
+                    }
+                    false => self.hole_atom(name, inner, scope),
+                };
                 let more = SeqAtom::Group(vec![SeqAtom::lit(","), item.clone()]);
                 SeqAtom::Group(vec![item, SeqAtom::star(more)])
             }

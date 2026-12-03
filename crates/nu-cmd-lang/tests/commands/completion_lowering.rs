@@ -881,3 +881,19 @@ fn a_bundle_queues_the_values_of_its_letters() {
     assert!(owner("tar xbf 20 a.tar ⌶").starts_with("tar/files/"));
     assert!(owner("tar xfb a.tar ⌶").starts_with("tar/-b/"));
 }
+
+/// Each item of a list of a sequence type joins with its own holes only: in
+/// `bob@staging,alice@⌶` the host is alice's.
+#[test]
+fn list_items_join_within_their_own_instance() {
+    let shelf = Shelf::of(
+        "
+        const logins = [[user host]; [bob staging] [alice prod] [alice dev]]
+        type target = [(user: string \"@\")? host: string@$logins.host]
+        extern ssh [-J: list<target>, --[no-]x]
+        ",
+    );
+    assert_eq!(shelf.offered("ssh -J alice@⌶"), ["dev", "prod"]);
+    assert_eq!(shelf.offered("ssh -J bob@staging,alice@⌶"), ["dev", "prod"]);
+    assert_eq!(shelf.offered("ssh -J alice@prod,bob@⌶"), ["staging"]);
+}

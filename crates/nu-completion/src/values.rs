@@ -168,6 +168,30 @@ fn pairs<'t>(
         .collect()
 }
 
+/// The bindings that join with what is offered for `cand`: all but those inside another item of
+/// a list than the one at the cursor (`bob@staging,alice@⌶` leaves bob's out).
+fn in_cursor_instance(
+    grammar: &SeqGrammar,
+    cand: &Candidate,
+    bindings: &[Binding],
+) -> Vec<Binding> {
+    let at = cand.replace.start;
+    let others: Vec<&Binding> = (bindings.iter())
+        .filter(|b| grammar.hole(b.hole).instance)
+        .filter(|b| b.atom != cand.atom || !(b.range.start..=b.range.end).contains(&at))
+        .collect();
+    (bindings.iter())
+        .filter(|b| {
+            !others.iter().any(|item| {
+                item.atom == b.atom
+                    && item.range.start <= b.range.start
+                    && b.range.end <= item.range.end
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 fn values_of<'g>(given: &'g [(String, String)], key: &str) -> Vec<&'g str> {
     (given.iter())
         .filter(|(k, _)| same_key(k, key))
@@ -715,7 +739,13 @@ impl Router<'_> {
         let inner: Vec<Given> = match cand.readings.is_empty() {
             true => vec![Given::new()],
             false => (cand.readings.iter())
-                .map(|r| pairs(grammar, &r.bindings, read))
+                .map(|r| {
+                    pairs(
+                        grammar,
+                        &in_cursor_instance(grammar, cand, &r.bindings),
+                        read,
+                    )
+                })
                 .collect(),
         };
         let alone = [Given::new()];

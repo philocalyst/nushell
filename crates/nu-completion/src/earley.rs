@@ -114,6 +114,8 @@ pub struct Hole {
     pub lexeme: Lexeme,
     /// Where offers for the hole come from, if anywhere.
     pub domain: Option<Domain>,
+    /// The hole is one item of a list (`a@x,b@y`): the holes inside it join within it.
+    pub instance: bool,
 }
 
 impl Hole {
@@ -123,7 +125,14 @@ impl Hole {
             name: name.map(str::to_owned),
             lexeme,
             domain: None,
+            instance: false,
         }
+    }
+
+    /// This hole, an item of a list whose holes join within it.
+    pub fn instance(mut self) -> Self {
+        self.instance = true;
+        self
     }
 
     /// This hole, offering from `domain`.
@@ -132,10 +141,10 @@ impl Hole {
         self
     }
 
-    /// Whether the chart records what the hole matched: it has a key, or holds a ledger label
-    /// (`string@(labels pads)` needs no name).
+    /// Whether the chart records what the hole matched: it has a key, holds a ledger label
+    /// (`string@(labels pads)` needs no name), or is an item of a list.
     pub fn binds(&self) -> bool {
-        self.key().is_some() || matches!(self.domain, Some(Domain::Ledger { .. }))
+        self.instance || self.key().is_some() || matches!(self.domain, Some(Domain::Ledger { .. }))
     }
 
     /// The name the hole's value joins and binds by: its own, or for an unnamed hole offering
@@ -341,6 +350,7 @@ impl SeqGrammar {
                 other => other.clone(),
             },
             domain: hole.domain.as_ref().map(|d| shift.domain(d)),
+            instance: hole.instance,
         }));
         self.flags.extend(other.flags.iter().map(|flag| SeqFlag {
             value: flag.value.map(|v| shift.hole(v)),
