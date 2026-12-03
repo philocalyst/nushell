@@ -825,11 +825,13 @@ impl Router<'_> {
                 (provided.table, name.clone())
             }
         };
+        // Without a column: the only one, the one named like the hole, else `value` (what a
+        // custom completer's records offer).
+        let present = |c: &&str| rows.column(c).is_some();
         let column = match (&table.column, key) {
             (Some(column), _) => Some(column.as_str()),
             (None, _) if rows.columns().len() == 1 => rows.columns().first().map(String::as_str),
-            (None, Some(key)) => Some(key),
-            (None, None) => None,
+            (None, key) => key.filter(present).or(Some("value")),
         };
         let Some(column) = column.filter(|c| rows.column(c).is_some()) else {
             section.verdict = Verdict::Opaque(format!("no-column:{source}"));
@@ -2176,5 +2178,139 @@ mod tests {
             ),
             "{why:?}"
         );
+    }
+
+    /// `(command --until [";"] --repeat)`: after `;` the words are another call of the same
+    /// command, routed to its subcommands again.
+    #[test]
+    fn repeated_command_lists_route_each_call() {
+        let g = Arc::new(SeqGrammar::default());
+        let until = vec![crate::spec::Terminator {
+            word: ";".into(),
+            after: None,
+        }];
+        let tmux = extern_(
+            "tmux",
+            vec![
+                flag("-L", None, true),
+                Slot::valued("commands", SlotKind::Rest),
+            ],
+            vec![(
+                1,
+                Domain::Command {
+                    until,
+                    lazy: false,
+                    repeat: true,
+                },
+            )],
+            ExternMeta::default(),
+            &g,
+        );
+        let neww = extern_(
+            "tmux new-window",
+            vec![flag("-d", None, false)],
+            Vec::new(),
+            ExternMeta {
+                aliases: vec!["neww".into()],
+                ..ExternMeta::default()
+            },
+            &g,
+        );
+        let splitw = extern_(
+            "tmux split-window",
+            vec![flag("-h", None, false)],
+            Vec::new(),
+            ExternMeta::default(),
+            &g,
+        );
+        let shelf = Shelf {
+            specs: vec![tmux, neww, splitw],
+            ..Shelf::default()
+        };
+        assert_eq!(shelf.offered("tmux neww -d ; split-window -⌶"), ["-h"]);
+        assert_eq!(
+            shelf.offered("tmux neww ; ⌶"),
+            ["new-window", "split-window"]
+        );
+        assert_eq!(shelf.offered("tmux neww -⌶ ; split-window"), ["-d"]);
+    }
+
+    /// Of several root readings, the one whose options reach furthest finds the subcommand,
+    /// and a subcommand's `@alias` is not expanded by `@expand`.
+    #[test]
+    fn root_readings_and_aliases_before_expansion() {
+        let g = Arc::new(SeqGrammar::default());
+        let plain = extern_(
+            "git",
+            vec![flag("--version", None, false)],
+            Vec::new(),
+            ExternMeta {
+                expand: Some("git-aliases".into()),
+                ..ExternMeta::default()
+            },
+            &g,
+        );
+        let global = extern_(
+            "git",
+            vec![flag("-C", None, true)],
+            Vec::new(),
+            ExternMeta {
+                expand: Some("git-aliases".into()),
+                ..ExternMeta::default()
+            },
+            &g,
+        );
+        let switch = extern_(
+            "git switch",
+            vec![Slot::valued("branch", SlotKind::Optional)],
+            vec![(0, words(&["main", "dev"]))],
+            ExternMeta {
+                aliases: vec!["sw".into()],
+                ..ExternMeta::default()
+            },
+            &g,
+        );
+        let mut shelf = Shelf {
+            specs: vec![plain, global, switch],
+            ..Shelf::default()
+        };
+        shelf.expansions.insert("sw", vec!["stash".into()]);
+        assert_eq!(shelf.offered("git -C repo switch m⌶"), ["main"]);
+        assert_eq!(shelf.offered("git sw d⌶"), ["dev"]);
+    }
+
+    /// A source without a column offers its only column, the one named like the hole, or
+    /// `value`, as a custom completer's records have.
+    #[test]
+    fn sources_without_a_column_offer_value() {
+        let g = Arc::new(SeqGrammar::default());
+        let bare = |provider: &str| {
+            Domain::Table(TableDomain {
+                column: None,
+                ..table_column(provider, "", &[], &[])
+            })
+        };
+        let tool = extern_(
+            "tool",
+            vec![
+                flag("--mode", None, true),
+                Slot::valued("branch", SlotKind::Optional),
+            ],
+            vec![(0, bare("modes")), (1, bare("refs"))],
+            ExternMeta::default(),
+            &g,
+        );
+        let shelf = Shelf {
+            specs: vec![tool],
+            ..Shelf::default()
+        }
+        .table(
+            "modes",
+            &["value", "description"],
+            &[&["fast", "quick"], &["slow", "careful"]],
+        )
+        .table("refs", &["branch", "kind"], &[&["main", "branch"]]);
+        assert_eq!(shelf.offered("tool --mode ⌶"), ["fast", "slow"]);
+        assert_eq!(shelf.offered("tool ⌶"), ["main"]);
     }
 }

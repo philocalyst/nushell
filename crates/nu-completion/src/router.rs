@@ -654,6 +654,31 @@ impl<'a> Router<'a> {
         if family.is_empty() {
             return;
         }
+        // `(command --until [";"] --repeat)`: a line of several calls of the command (`tmux neww
+        // ; splitw`); the words after the last `until` word before the hole are a call of their
+        // own.
+        let repeated = (family.iter())
+            .flat_map(|s| (0..s.slots().len()).filter_map(|i| s.domain(i)))
+            .find_map(|d| match d {
+                Domain::Command {
+                    until,
+                    repeat: true,
+                    ..
+                } => Some(until),
+                _ => None,
+            });
+        if let Some(until) = repeated
+            && let Some(end) = (base + 1..hole).rev().find(|&i| {
+                words[i].is_some_and(|w| until.iter().any(|t| t.ends(w, &words[base + 1..i])))
+            })
+        {
+            let again: Vec<Atom<'_>> = std::iter::once(atoms[base].clone())
+                .chain(atoms[end + 1..].iter().cloned())
+                .collect();
+            let hole = hole - end;
+            self.route_call(&again, 0, hole, typed_in_hole, fits, depth + 1, sections);
+            return;
+        }
 
         // A section (`"iptables -m state"`) is keyed by a flag of a reading of the same route.
         let is_section =
@@ -662,45 +687,62 @@ impl<'a> Router<'a> {
         // Skip leading global options belonging to the root spec (`git -C /repo switch ...`,
         // `tmux -L sock kill-pane ...`, `virsh -c uri start ...`) to find where subcommand
         // routing begins!
-        let root_spec = (family.iter().copied()).find(|s| s.route().len() == 1 && !is_section(s));
+        // Of several root readings (`ps` BSD and UNIX), the one whose leading options reach
+        // furthest decides where subcommands begin.
+        let mut root_spec = None;
         let mut sub_start = base + 1;
         let mut root_cwd: Option<&str> = None;
         let mut root_claims_hole = false;
         // Values the options of the routes above the call give, for providers' parameters.
         let mut ancestors: Vec<(String, String)> = Vec::new();
-        if let Some(root) = root_spec {
+        for root in (family.iter().copied()).filter(|s| s.route().len() == 1 && !is_section(s)) {
             let root_scan = Scan::of(root, &words, &spreads, base + 1, hole);
-            root_claims_hole = root_scan.pending.is_some()
+            root_claims_hole |= root_scan.pending.is_some()
                 || root_scan.events.iter().any(|ev| {
                     ev.atom == hole
                         && matches!(ev.kind, Kind::Operand { .. } | Kind::Attached { .. })
                 });
             // Advance past leading options & their operands that precede the first positional.
+            let mut reach = base + 1;
             for ev in &root_scan.events {
                 if ev.atom >= hole {
                     break;
                 }
                 match ev.kind {
                     Kind::Option { .. } | Kind::Attached { .. } | Kind::Operand { .. } => {
-                        sub_start = sub_start.max(ev.atom + 1);
+                        reach = reach.max(ev.atom + 1);
                     }
                     _ => break,
                 }
             }
+            if root_spec.is_none() || reach > sub_start {
+                root_spec = Some((root, root_scan));
+                sub_start = reach;
+            }
+        }
+        if let Some((root, root_scan)) = &root_spec {
+            let (root, root_scan) = (*root, root_scan);
             root_cwd = root
                 .slots()
                 .iter()
                 .enumerate()
                 .rev()
                 .find(|(_, sl)| sl.cwd)
-                .and_then(|(s, _)| bound_slot_value(&words, &root_scan, s, hole));
-            ancestors.extend(given_by_options(root, &words, &root_scan, sub_start));
+                .and_then(|(s, _)| bound_slot_value(&words, root_scan, s, hole));
+            ancestors.extend(given_by_options(root, &words, root_scan, sub_start));
 
-            // `@expand`: an unknown subcommand word stands for the words a provider says.
+            // `@expand`: an unknown subcommand word stands for the words a provider says; a
+            // subcommand's `@alias` is known.
+            let known = |word: &str| {
+                family.iter().any(|s| {
+                    s.route().get(1).is_some_and(|w| w == word)
+                        || (s.route().len() == 2 && s.meta().aliases.iter().any(|a| a == word))
+                })
+            };
             if let Some(provider) = &root.meta().expand
                 && sub_start < hole
                 && let Some(word) = words[sub_start]
-                && !(family.iter()).any(|s| s.route().get(1).is_some_and(|w| w == word))
+                && !known(word)
                 && let Some(expansion) = self.catalog.expand(provider, word)
                 && !expansion.is_empty()
             {
@@ -1928,7 +1970,12 @@ impl<'a> Router<'a> {
             return;
         }
         match domain {
-            Domain::Command { .. } => {
+            Domain::Command { until, .. } => {
+                // An `until` word ends a command line; the words after it are another.
+                let ended = (start..hole).rev().find(|&i| {
+                    words[i].is_some_and(|w| until.iter().any(|t| t.ends(w, &words[start..i])))
+                });
+                let start = ended.map_or(start, |end| end + 1);
                 let mut inner = Vec::new();
                 self.route_call(
                     atoms,

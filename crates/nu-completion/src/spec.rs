@@ -312,6 +312,9 @@ pub enum Domain {
         until: Vec<Terminator>,
         /// Known options of the call still bind among the command's words (`--lazy`).
         lazy: bool,
+        /// After an `until` word, the words that follow are another call of the same command
+        /// (`--repeat`: tmux's `neww ; splitw`).
+        repeat: bool,
     },
     /// Remaining words form a POSIX shell simple command in the world named by `world`.
     Script {
@@ -1262,7 +1265,11 @@ impl<'a> Parser<'a> {
                 } else {
                     Vec::new()
                 };
-                Ok(WrittenDom::Ready(Domain::Command { until, lazy: false }))
+                Ok(WrittenDom::Ready(Domain::Command {
+                    until,
+                    lazy: false,
+                    repeat: false,
+                }))
             }
             "script" => {
                 let world = if self.keyword("at") {

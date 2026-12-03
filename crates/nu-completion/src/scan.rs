@@ -897,7 +897,14 @@ mod tests {
             },
         );
         let until: Vec<Terminator> = Vec::new();
-        spec.bind(2, Domain::Command { until, lazy });
+        spec.bind(
+            2,
+            Domain::Command {
+                until,
+                lazy,
+                repeat: false,
+            },
+        );
         spec
     }
 
