@@ -219,10 +219,13 @@ fn join_type_alternatives(block: &mut LiteBlock, working_set: &StateWorkingSet) 
         {
             continue;
         }
+        // A command's `pipe` is the `|` after it.
         let mut joined = mem::take(first);
+        let mut pipe = joined.pipe.take();
         for command in rest {
-            joined.parts.extend(command.pipe);
+            joined.parts.extend(pipe.take());
             joined.parts.append(&mut command.parts);
+            pipe = command.pipe.take();
         }
         pipeline.commands = vec![joined];
     }

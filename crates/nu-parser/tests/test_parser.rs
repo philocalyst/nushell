@@ -4936,3 +4936,27 @@ fn unary_not_accepts_if_and_match_operand() {
         expr.expr
     );
 }
+
+/// `|` between a `type`'s alternatives is a part of the one statement, in its place.
+#[test]
+fn type_alternatives_are_one_command_in_source_order() {
+    let engine_state = EngineState::new();
+    let working_set = StateWorkingSet::new(&engine_state);
+    let source = b"type x = a | b c\n  | d";
+    let (tokens, _) = lex(source, 0, &[], &[], false);
+    let (block, error) = lite_parse(&tokens, &working_set);
+    assert!(error.is_none());
+    let [pipeline] = block.block.as_slice() else {
+        panic!("expected one pipeline, got {block:?}");
+    };
+    let [command] = pipeline.commands.as_slice() else {
+        panic!("expected one command, got {pipeline:?}");
+    };
+    let parts: Vec<_> = command
+        .parts
+        .iter()
+        .map(|span| String::from_utf8_lossy(&source[span.start..span.end]).into_owned())
+        .collect();
+    assert_eq!(parts, ["type", "x", "=", "a", "|", "b", "c", "|", "d"]);
+    assert!(command.pipe.is_none());
+}
