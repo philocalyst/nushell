@@ -511,17 +511,24 @@ fn starts_argv_tail(spec: &Spec, slot: usize, word: &str) -> bool {
     if spec.slots()[slot].kind != SlotKind::Rest {
         return false;
     }
-    match spec.domain(slot) {
-        // `find . -name x`: a sequence of words may begin with a dashed word of its own.
-        Some(Domain::Sequence {
-            id,
-            granularity: Granularity::Words,
-        }) => (spec
-            .sequences()
-            .parse(*id, Input::Words(&[Some(word)]), None))
-        .is_ok_and(|p| p.viable),
-        _ => false,
-    }
+    let Some(Domain::Sequence {
+        id,
+        granularity: Granularity::Words,
+    }) = spec.domain(slot)
+    else {
+        return false;
+    };
+    // `find . -name x`: a sequence of words may begin with a dashed word of its own. A command
+    // the sequence ends with never begins so: `sudo -e` is sudo's own option.
+    let grammar = spec.sequences();
+    let as_command = |reading: &crate::earley::Reading| {
+        (reading.bindings.iter()).any(|b| {
+            b.atom == 0 && matches!(grammar.hole(b.hole).domain, Some(Domain::Command { .. }))
+        })
+    };
+    grammar
+        .parse(*id, Input::Words(&[Some(word)]), None)
+        .is_ok_and(|p| p.viable && !(p.complete && p.readings.iter().all(as_command)))
 }
 
 #[cfg(test)]

@@ -793,9 +793,7 @@ pub(crate) fn suggestions_from_answer(
             Verdict::Deferred(Deferred::Paths { dirs, replace, cwd }) => {
                 deferred_paths = Some((*dirs, replace.clone(), cwd.clone()));
             }
-            Verdict::Deferred(Deferred::Fallback) | Verdict::Empty("terminal-option-active")
-                if answer.sections.len() == 1 =>
-            {
+            Verdict::Deferred(Deferred::Fallback) if answer.sections.len() == 1 => {
                 return None;
             }
             _ => {
@@ -931,7 +929,10 @@ mod tests {
             ("sudo", &["--", "gi"], Some(1)),
             ("sudo", &["--back"], None),
             ("sudo", &["-"], None),
-            ("sudo", &["-e", "file"], Some(1)),
+            ("sudo", &["-e", "file"], None),
+            ("sudo", &["-e", ""], None),
+            ("sudo", &["-K", ""], None),
+            ("sudo", &["-u", "root", "-e", "fi"], None),
             ("doas", &["-u", "root", "gi"], Some(2)),
             ("doas", &["-C", "conf", "-s", "gi"], Some(3)),
             ("doas", &["FOO=1"], Some(0)),
@@ -991,6 +992,53 @@ mod tests {
             });
             assert_eq!(got, *expected, "{name} {}", words.join(" "));
         }
+    }
+
+    #[test]
+    fn sudo_edits_files_instead_of_running_a_command() {
+        let catalog = ShippedOnly(shipped_specs(&engine_state()));
+        let router = Router {
+            catalog: &catalog,
+            world: &World::Local,
+        };
+        let fits = |typed: &str, cand: &str| cand.starts_with(typed);
+        let answer = |line: &str| {
+            let mut atoms = Vec::new();
+            let mut off = 0;
+            for word in line.split(' ') {
+                atoms.push(Atom::bare(word, off..off + word.len()));
+                off += word.len() + 1;
+            }
+            let typed = atoms.last().and_then(|a| a.text).map_or(0, str::len);
+            router.answer(&atoms, atoms.len() - 1, typed, &fits)
+        };
+        let verdicts = |line: &str| -> Vec<String> {
+            (answer(line).sections.iter())
+                .filter(|s| {
+                    !s.offers.is_empty() || !matches!(s.verdict, Verdict::Empty(_) | Verdict::Text)
+                })
+                .map(|s| format!("{:?}", s.verdict))
+                .collect()
+        };
+
+        // Editing: the words after -e are files, never a command.
+        let edit = verdicts("sudo -e ");
+        assert!(
+            edit.iter().all(|v| v.contains("Paths")) && !edit.is_empty(),
+            "{edit:?}"
+        );
+        // The credential options take nothing after them.
+        let remove = verdicts("sudo -K ");
+        assert!(
+            remove.iter().all(|v| !v.contains("CommandLine")),
+            "{remove:?}"
+        );
+        // A command still completes alone.
+        let command = verdicts("sudo gi");
+        assert!(
+            !command.is_empty() && command.iter().all(|v| v.contains("CommandLine")),
+            "{command:?}"
+        );
     }
 
     #[test]

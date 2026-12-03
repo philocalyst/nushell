@@ -26,11 +26,33 @@ extern sudo [
     --list(-l)                              # List the user's privileges
     --background(-b)                        # Run the command in the background
     --askpass(-A)                           # Use a helper program for the password
-    --edit(-e)                              # Edit files instead of running a command
-    --remove-timestamp(-K)                  # Remove the cached credentials
-    --validate(-v)                          # Update the cached credentials
-    --version(-V)                           # Print the version
     ...command: string@command              # The command to run
+]
+
+# Edit files, manage the cached credentials, or print the version, instead of running a command.
+extern sudo [
+    (
+        --edit(-e)                          # Edit files instead of running a command
+        | --remove-timestamp(-K)            # Remove the cached credentials
+        | --validate(-v)                    # Update the cached credentials
+        | --version(-V)                     # Print the version
+    )
+    --user(-u): string@users                # Run the command as this user
+    --group(-g): string@groups              # Run the command as this group
+    --host(-h)[=]: string@hosts             # Run the command on this host
+    --prompt(-p): string@none               # Custom password prompt
+    --non-interactive(-n)                   # Avoid prompting for a password
+    --askpass(-A)                           # Use a helper program for the password
+    --close-from(-C): string@none           # Close file descriptors >= num
+    --chdir(-D): directory@cwd              # Run the command in this directory
+    --role(-r): string@none                 # SELinux role
+    --type(-t): string@none                 # SELinux type
+    --command-timeout(-T): string@none      # Command timeout
+]
+
+# The files `sudo -e` edits.
+extern "sudo -e" [
+    ...files: path                          # The files to edit
 ]
 
 # Run a command as another user (OpenBSD).
