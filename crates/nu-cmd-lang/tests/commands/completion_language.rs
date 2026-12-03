@@ -895,3 +895,50 @@ fn a_spelling_hole_is_the_value_unless_it_has_a_type() {
         "a spelling hole joins: {reported:#?}"
     );
 }
+
+/// A type naming a sequence is a sequence type, and `list<…>` keeps its shape for a `def`.
+#[test]
+fn list_and_record_types_keep_their_shape_for_def() {
+    let engine_state = parse_ok(
+        r#"
+        type ssh-target = [(user: string "@")? host: string]
+        type hops = list<ssh-target>
+        type my_hosts = list<string@hosts>
+        type quoted = record<"a@b": int, "c|d": string, text: string>
+        def jump [h: hops, m: my_hosts, q: quoted] {}
+        extern ssh [-J: hops, -H: my_hosts]
+        "#,
+    );
+    let hops = alias_sequence(&engine_state, "hops");
+    let TypeKind::List(inner) = &hole(&hops.branches[0].elements[0]).ty.kind else {
+        panic!("expected list<ssh-target>");
+    };
+    assert_eq!(alias_name(&engine_state, inner), "ssh-target");
+    alias_sequence(&engine_state, "my_hosts");
+    let quoted = engine_state
+        .find_type_alias(b"quoted", &[])
+        .map(|id| engine_state.get_type_alias(id))
+        .expect("quoted");
+    assert!(
+        quoted.sequence.is_none(),
+        "`@` and `|` in quotes don't count"
+    );
+
+    let jump = signature(&engine_state, "jump");
+    let shapes: Vec<_> = jump
+        .required_positional
+        .iter()
+        .map(|p| p.shape.clone())
+        .collect();
+    assert_eq!(shapes[0], SyntaxShape::List(Box::new(SyntaxShape::String)));
+    assert_eq!(shapes[1], SyntaxShape::List(Box::new(SyntaxShape::String)));
+    assert!(matches!(shapes[2], SyntaxShape::Record(_)));
+
+    // In an extern's word they are `a,b`: one string.
+    let ssh = signature(&engine_state, "ssh");
+    assert!(
+        ssh.named
+            .iter()
+            .all(|flag| flag.arg == Some(SyntaxShape::String))
+    );
+}

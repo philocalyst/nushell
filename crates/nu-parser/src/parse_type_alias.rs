@@ -168,7 +168,10 @@ pub fn parse_type_alias(
     let (type_span, shape) = if type_spans.is_empty() {
         working_set.error(ParseError::MissingType(equals_span));
         (Span::point(equals_span.end), SyntaxShape::Any)
-    } else if is_sequence_type(working_set.get_span_contents(Span::concat(type_spans))) {
+    } else if is_sequence_type(
+        working_set,
+        working_set.get_span_contents(Span::concat(type_spans)),
+    ) {
         let type_span = Span::concat(type_spans);
         let definition = parse_type_definition(working_set, type_span);
         sequence = definition.sequence.map(Arc::new);

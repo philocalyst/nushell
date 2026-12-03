@@ -86,7 +86,10 @@ pub fn parse_def_predecl(working_set: &mut StateWorkingSet, spans: &[Span]) {
                     let statement = Span::concat(spans);
                     let name = working_set.get_span_contents(name).to_vec();
                     if !rhs.is_empty()
-                        && is_sequence_type(working_set.get_span_contents(Span::concat(rhs)))
+                        && is_sequence_type(
+                            working_set,
+                            working_set.get_span_contents(Span::concat(rhs)),
+                        )
                         && is_valid_type_alias_name(&name)
                         && !BUILTIN_TYPE_NAMES.contains(&name.as_slice())
                     {

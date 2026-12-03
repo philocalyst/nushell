@@ -1,21 +1,44 @@
 //! Entry points: extern bodies and their projection into a signature, `type` definitions
 //! and routes.
 
-use super::{Level, check::check_declaration, reader::Reader};
-use crate::parse_shape_specs::parse_shape_name;
+use super::{Level, check::check_declaration, is_name_byte, reader::Reader};
 use nu_protocol::{
     Branch, Completion, Element, ElementKind, ExternMeta, Flag, FlagSpec, FlagValue, Group, Hole,
-    ParseError, PositionalArg, Repeat, RoutePart, Sequence, Signature, Span, Spanned, SyntaxShape,
-    TypeExpr, TypeKind, engine::StateWorkingSet,
+    ParseError, PositionalArg, Repeat, RoutePart, Sequence, SequenceBuiltin, Signature, Span,
+    Spanned, SyntaxShape, TypeExpr, TypeKind, engine::StateWorkingSet,
 };
 
-/// The shape Nushell gives a word of this type: a type alias's shape, an ordinary type, and
-/// `string` for everything the completion language reads inside a word.
+/// The shape Nushell gives an extern's word of this type: an ordinary type's, and `string` for
+/// everything the completion language reads inside a word (sequences, `list<T>`, `record<…>`).
 pub(crate) fn word_shape(working_set: &StateWorkingSet, ty: &TypeExpr) -> SyntaxShape {
+    match nushell_shape(working_set, ty) {
+        // In an extern's word, `list<T>` and `record<…>` are `a,b` and `k=v`: one string.
+        SyntaxShape::List(_) | SyntaxShape::Record(_) | SyntaxShape::Table(_) => {
+            SyntaxShape::String
+        }
+        shape => shape,
+    }
+}
+
+/// The shape a value of this type has in Nushell, as a `def` parameter of an alias of it reads
+/// it: `list<T>` and `record<…>` keep their structure, and text read by a sequence is a string.
+fn nushell_shape(working_set: &StateWorkingSet, ty: &TypeExpr) -> SyntaxShape {
     match &ty.kind {
         TypeKind::Shape(shape) => shape.clone(),
         TypeKind::Alias(id) => working_set.get_type_alias(*id).shape.clone(),
-        _ => SyntaxShape::String,
+        TypeKind::List(inner) => SyntaxShape::List(Box::new(nushell_shape(working_set, inner))),
+        TypeKind::Record(fields) => SyntaxShape::Record(
+            fields
+                .iter()
+                .map(|field| {
+                    (
+                        field.key.item.clone(),
+                        nushell_shape(working_set, &field.ty),
+                    )
+                })
+                .collect(),
+        ),
+        TypeKind::Builtin(_) | TypeKind::Command(_) | TypeKind::Sequence(_) => SyntaxShape::String,
     }
 }
 
@@ -157,11 +180,55 @@ fn project_flag(
 }
 
 /// Whether the right-hand side of a `type` is written in the completion language: a sequence,
-/// alternatives, or a type with an `@source`.
-pub(crate) fn is_sequence_type(bytes: &[u8]) -> bool {
-    bytes.trim_ascii_start().starts_with(b"[")
-        || has_top_level(bytes, b'|')
-        || bytes.contains(&b'@')
+/// alternatives, a type with an `@source`, or a type naming a sequence (`list<ssh-target>`,
+/// `ws`). Quoted text doesn't count.
+pub(crate) fn is_sequence_type(working_set: &StateWorkingSet, bytes: &[u8]) -> bool {
+    let code = without_quotes(bytes);
+    let mut names = vec![];
+    let mut at = 0;
+    while at < code.len() {
+        let start = at;
+        while at < code.len() && is_name_byte(code[at]) {
+            at += 1;
+        }
+        // A record's field key (`record<text: string>`) names no type.
+        let is_key = code[at..].trim_ascii_start().starts_with(b":");
+        if at > start && !is_key {
+            names.push(&code[start..at]);
+        }
+        at += 1;
+    }
+    let names_a_sequence = names.into_iter().any(|name| {
+        SequenceBuiltin::from_name(name).is_some()
+            || working_set
+                .find_type_alias(name)
+                .is_some_and(|id| working_set.get_type_alias(id).sequence.is_some())
+    });
+    code.trim_ascii_start().starts_with(b"[")
+        || has_top_level(&code, b'|')
+        || code.contains(&b'@')
+        || names_a_sequence
+}
+
+/// `bytes` with the contents of quoted strings blanked out.
+fn without_quotes(bytes: &[u8]) -> Vec<u8> {
+    let mut quote = None;
+    bytes
+        .iter()
+        .map(|&byte| match quote {
+            Some(q) if byte == q => {
+                quote = None;
+                byte
+            }
+            Some(_) => b' ',
+            None => {
+                if matches!(byte, b'"' | b'\'' | b'`') {
+                    quote = Some(byte);
+                }
+                byte
+            }
+        })
+        .collect()
 }
 
 /// Whether `byte` occurs in `bytes` outside quotes and brackets.
@@ -185,19 +252,11 @@ fn has_top_level(bytes: &[u8], wanted: u8) -> bool {
 /// The shape a `type` written in the completion language has before its statement is parsed,
 /// so that the statements of its block can name it in any order.
 pub(crate) fn predeclared_type_shape(working_set: &mut StateWorkingSet, span: Span) -> SyntaxShape {
-    let bytes = working_set.get_span_contents(span).to_vec();
-    if bytes.trim_ascii_start().starts_with(b"[") || has_top_level(&bytes, b'|') {
-        return SyntaxShape::String;
-    }
-    match crate::parse_shape_specs::completer_position(&bytes) {
-        Some(at) => {
-            let errors = working_set.parse_errors.len();
-            let shape = parse_shape_name(working_set, bytes[..at].trim_ascii(), span);
-            working_set.parse_errors.truncate(errors);
-            shape
-        }
-        None => SyntaxShape::String,
-    }
+    // Its errors are reported where the statement is parsed.
+    let errors = working_set.parse_errors.len();
+    let shape = parse_type_definition(working_set, span).shape;
+    working_set.parse_errors.truncate(errors);
+    shape
 }
 
 /// What the right-hand side of a `type` written in the completion language defines.
@@ -211,7 +270,8 @@ pub(crate) struct TypeDefinition {
 /// separated by `|`, each a bracketed sequence or a single type with an optional `@source`.
 ///
 /// A single ordinary type with a source (`int@procs.pid`) is an alias of that type that also
-/// carries the source; anything else is a sequence, which Nushell treats as a string.
+/// carries the source; anything else is a sequence. Nushell reads a sequence as a string, but
+/// `list<…>` and `record<…>` (`list<ssh-target>`) keep their shape for `def` parameters.
 pub(crate) fn parse_type_definition(
     working_set: &mut StateWorkingSet,
     span: Span,
@@ -284,11 +344,21 @@ pub(crate) fn parse_type_definition(
         && matches!(ty.kind, TypeKind::Shape(_) | TypeKind::Alias(_))
     {
         return TypeDefinition {
-            shape: word_shape(working_set, ty),
+            shape: nushell_shape(working_set, ty),
             completion: type_completion(working_set, ty),
             sequence: None,
         };
     }
+    let shape = match sequence.branches.as_slice() {
+        [branch] => match branch.elements.as_slice() {
+            [element] => match &element.kind {
+                ElementKind::Hole(Hole { name: None, ty, .. }) => nushell_shape(working_set, ty),
+                _ => SyntaxShape::String,
+            },
+            _ => SyntaxShape::String,
+        },
+        _ => SyntaxShape::String,
+    };
     let elements: Vec<Element> = sequence
         .branches
         .iter()
@@ -296,7 +366,7 @@ pub(crate) fn parse_type_definition(
         .collect();
     check_declaration(working_set, &elements, None);
     TypeDefinition {
-        shape: SyntaxShape::String,
+        shape,
         sequence: Some(sequence),
         completion: None,
     }
