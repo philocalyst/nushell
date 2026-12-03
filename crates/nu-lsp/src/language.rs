@@ -66,6 +66,11 @@ pub(crate) fn part_at(
             }
         }
         "type" => {
+            let name = call.positional_iter().next()?;
+            if name.span.contains(at) {
+                let id = working_set.find_type_alias(working_set.get_span_contents(name.span))?;
+                return Some((Part::Type(id), name.span));
+            }
             let rhs = path[index + 1..].iter().find_map(|(_, e)| match &e.expr {
                 Expr::Keyword(keyword) if keyword.keyword.as_ref() == b"=" => Some(&keyword.expr),
                 _ => None,

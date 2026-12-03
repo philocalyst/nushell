@@ -296,6 +296,7 @@ mod hover_tests {
     /// Hovering the completion language: a type shows its sequence, a source its schema and
     /// joins, a route what reading or section it is (and which of several), a flag its spellings.
     #[rstest]
+    #[case::type_name((2, 8), "```nu\ntype ssh-target = [(user: string \"@\")? host: string]\n```\n---\nReads the characters of one word where a word is taken (a flag's value, a positional, a hole), and whole words as a rest (`...name: ssh-target`). Its parts come in the order written.")]
     #[case::type_order((6, 26), "```nu\ntype ssh-target = [(user: string \"@\")? host: string]\n```\n---\nReads the characters of one word where a word is taken (a flag's value, a positional, a hole), and whole words as a rest (`...name: ssh-target`). Its parts come in the order written.")]
     #[case::provider((5, 38), "Source `git-refs` (provider)\n\n```nu\ntable<name: string, kind: string>\n```\n\nOffers `name`, where `kind` = `branch`.")]
     #[case::own_column((7, 28), "Source `$modes` (const table)\n\n```nu\ntable<name: string, kind: string>\n```\n\nOffers its only column, or the one named like the hole.")]
