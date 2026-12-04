@@ -1333,3 +1333,22 @@ fn union_of_sources_narrows_by_enclosing_call_joins() {
         ["blk-main", "left", "right", "win-main"]
     );
 }
+
+/// Optional sequence-typed positional before a delegated command tail (`std/completions` `ssh`)
+/// stays active on an empty or partially typed cursor word instead of skipping to the tail.
+#[test]
+fn optional_sequence_positional_before_tail_completes_when_empty_or_partial() {
+    let shelf = Shelf::of(
+        r#"
+        def ssh-hosts [] { [] }
+        type ssh-target = [(user: string "@")? host: string@ssh-hosts (":" port: int)?]
+        extern myssh [
+            destination?: ssh-target
+            ...command: string@(remote destination)
+        ]
+        "#,
+    )
+    .table("ssh-hosts", &["value"], &[&["alpha"], &["beta"]]);
+    assert_eq!(shelf.offered("myssh ⌶"), ["alpha", "beta"]);
+    assert_eq!(shelf.offered("myssh bob@⌶"), ["alpha", "beta"]);
+}

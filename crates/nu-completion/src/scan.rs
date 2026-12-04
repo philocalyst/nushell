@@ -257,7 +257,7 @@ impl Scan {
                         push(k, sub);
                     }
                 }
-                _ => match typed_positional(view, catalog, &positionals, pos, said) {
+                _ => match typed_positional(view, catalog, &positionals, pos, said, typing) {
                     Some(&slot) if reads_words(view, catalog, slot) => {
                         tail = Some(slot);
                         push(Kind::Tail { slot }, whole);
@@ -410,6 +410,7 @@ fn typed_positional<'p>(
     positionals: &'p [usize],
     pos: usize,
     word: Option<&str>,
+    typing: bool,
 ) -> Option<&'p usize> {
     let rest = positionals
         .last()
@@ -418,14 +419,20 @@ fn typed_positional<'p>(
     while let (Some(&slot), Some(word)) = (positionals.get(at), word)
         && view.positionals[slot].kind == PosKind::Optional
         && (positionals.get(at + 1)).is_some_and(|&next| reads_words(view, catalog, next))
-        && !fits_type(view, catalog, slot, word)
+        && !fits_type(view, catalog, slot, word, typing)
     {
         at += 1;
     }
     positionals.get(at).or(rest)
 }
 
-fn fits_type(view: &CallView, catalog: &dyn Catalog, slot: usize, word: &str) -> bool {
+fn fits_type(
+    view: &CallView,
+    catalog: &dyn Catalog,
+    slot: usize,
+    word: &str,
+    typing: bool,
+) -> bool {
     match &view.positionals[slot].shape {
         PosShape::Literal(lit) => word == lit,
         PosShape::Words(_) => true,
@@ -439,6 +446,17 @@ fn fits_type(view: &CallView, catalog: &dyn Catalog, slot: usize, word: &str) ->
                     true,
                     Granularity::Chars,
                 );
+                if typing {
+                    let fits = |typed: &str, candidate: &str| candidate.starts_with(typed);
+                    let cursor = Cursor {
+                        at: word.len(),
+                        offset: 0,
+                        fits: &fits,
+                    };
+                    return compiled
+                        .parse(Input::Chars(word), Some(cursor))
+                        .is_ok_and(|p| p.complete || p.viable || !p.candidates.is_empty());
+                }
                 return compiled
                     .parse(Input::Chars(word), None)
                     .is_ok_and(|p| p.complete);
