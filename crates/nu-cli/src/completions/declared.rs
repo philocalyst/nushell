@@ -241,7 +241,21 @@ impl<'a> NuCatalog<'a> {
         let signature = self.working_set.get_decl(decl_id).signature();
         let mut engine = self.engine_state.clone();
         let _ = engine.merge_delta(self.working_set.delta.clone());
-        let mut stack = self.stack.clone();
+        // Providers are non-interactive data queries: disable shell hooks and interactive
+        // behavior, detach stdin/tty, and capture only the returned value (discarding stray
+        // stdout/stderr so a provider can never prompt or write to the terminal).
+        engine.is_interactive = false;
+        Arc::make_mut(&mut engine.config).hooks = nu_protocol::Hooks::default();
+        let mut stack = self
+            .stack
+            .clone()
+            .reset_out_dest()
+            .suppress_output()
+            .suppress_stdin()
+            .collect_value();
+        let mut config = (*stack.get_config(&engine)).clone();
+        config.hooks = nu_protocol::Hooks::default();
+        stack.config = Some(Arc::new(config));
         if let Some(dir) = cwd {
             stack.add_env_var(
                 "PWD".into(),
@@ -1034,5 +1048,84 @@ mod tests {
         for name in ["", "sudoedit", "git", "/"] {
             assert!(!has_shipped_spec(&working_set, name), "{name}");
         }
+    }
+
+    #[test]
+    fn provider_never_triggers_command_not_found_hook_or_prompts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sentinel = dir.path().join("hook-ran");
+        let sentinel_str = sentinel.to_string_lossy().replace('\\', "/");
+
+        let mut engine_state = crate::add_cli_context(nu_command::add_shell_command_context(
+            nu_cmd_lang::create_default_context(),
+        ));
+        engine_state.is_interactive = true;
+        let mut stack = Stack::new();
+        stack.add_env_var(
+            "PWD".into(),
+            Value::string(dir.path().to_string_lossy(), Span::unknown()),
+        );
+
+        let setup = format!(
+            r#"
+            $env.config.hooks.command_not_found = {{|cmd|
+                "triggered" | save --force "{sentinel_str}"
+                print "Bring $cmd into scope? [y/N]:"
+                null
+            }}
+            def missing-tmux-sessions []: nothing -> table<session: string> {{
+                ^definitely_missing_tmux_binary_for_test list-sessions | lines | wrap session
+            }}
+            def prompting-provider []: nothing -> table<value: string> {{
+                print "should not reach stdout"
+                let _ = input "Proceed? [y/N]: "
+                [[value]; [should-not-happen]]
+            }}
+            extern fake-tmux []
+            extern "fake-tmux attach-session" [
+                -t: string@missing-tmux-sessions.session
+                -p: string@prompting-provider.value
+            ]
+            "#
+        );
+
+        let mut working_set = StateWorkingSet::new(&engine_state);
+        let block = nu_parser::parse(&mut working_set, None, setup.as_bytes(), false);
+        assert!(
+            working_set.parse_errors.is_empty(),
+            "{:?}",
+            working_set.parse_errors
+        );
+        let delta = working_set.render();
+        engine_state.merge_delta(delta).expect("merged");
+        nu_engine::eval_block::<nu_protocol::debugger::WithoutDebug>(
+            &engine_state,
+            &mut stack,
+            &block,
+            PipelineData::empty(),
+        )
+        .expect("eval setup");
+
+        let line = "fake-tmux attach-session -t ";
+        let answer = answer_line(&engine_state, &stack, line, line.len()).expect("routed");
+        assert!(
+            !sentinel.exists(),
+            "command_not_found hook must never run during completion"
+        );
+        assert!(
+            answer.sections.iter().all(|s| s.offers.is_empty()),
+            "missing external provider should yield empty offers, got {:?}",
+            answer.sections
+        );
+
+        // A provider attempting interactive `input` must fail cleanly without hanging.
+        let prompt_line = "fake-tmux attach-session -p ";
+        let prompt_answer =
+            answer_line(&engine_state, &stack, prompt_line, prompt_line.len()).expect("routed");
+        assert!(
+            prompt_answer.sections.iter().all(|s| s.offers.is_empty()),
+            "prompting provider should yield empty offers, got {:?}",
+            prompt_answer.sections
+        );
     }
 }

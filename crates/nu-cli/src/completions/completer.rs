@@ -817,11 +817,18 @@ fn configured_options(config: &Config) -> CompletionOptions {
     }
 }
 
-fn isolated_stack(parent: Arc<Stack>, suppress_stdin: bool) -> Arc<Stack> {
-    let stack = Stack::with_parent(parent)
+fn isolated_stack(
+    engine_state: &EngineState,
+    parent: Arc<Stack>,
+    suppress_stdin: bool,
+) -> Arc<Stack> {
+    let mut stack = Stack::with_parent(parent)
         .reset_out_dest()
         .suppress_output()
         .collect_value();
+    let mut config = (*stack.get_config(engine_state)).clone();
+    config.hooks = nu_protocol::Hooks::default();
+    stack.config = Some(Arc::new(config));
     Arc::new(if suppress_stdin {
         stack.suppress_stdin()
     } else {
@@ -1392,7 +1399,7 @@ impl<'engine> CompletionEngine<'engine> {
         stack: Arc<Stack>,
         suppress_stdin: bool,
     ) -> Self {
-        let stack = isolated_stack(stack, suppress_stdin);
+        let stack = isolated_stack(engine_state, stack, suppress_stdin);
         let options = configured_options(&stack.get_config(engine_state));
         Self {
             engine_state,
