@@ -1060,11 +1060,9 @@ mod tests {
         ];
         assert_eq!(heads, wrappers);
         let working_set = StateWorkingSet::new(&engine_state);
+        let catalog = HighlightCatalog(&working_set);
         for head in wrappers {
-            assert!(
-                !family_for_head(&working_set, head).is_empty(),
-                "{head} should lower"
-            );
+            assert!(catalog.has_family(head), "{head} should lower");
         }
     }
 
