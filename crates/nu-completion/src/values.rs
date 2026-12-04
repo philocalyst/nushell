@@ -15,8 +15,8 @@ use crate::{
         Reading,
     },
     router::{
-        Asked, Atom, Catalog, Deferred, Freshness, Inherited, Note, Owner, Part, Router, Section,
-        Verdict, Witness, World, call_cwd, provider_name, provider_narrows, push_offer, sub_range,
+        Asked, Atom, Catalog, Deferred, Freshness, Inherited, Note, Part, Router, Section, Verdict,
+        Witness, World, call_cwd, provider_name, provider_narrows, push_offer, sub_range,
     },
     scan::{Kind, Scan},
     table::Table,
@@ -626,7 +626,7 @@ impl Router<'_> {
         };
         let owner_key = cx.view.option_key(opt_idx);
         let Ok(parse) = compiled.parse(Input::Chars(word), Some(cursor)) else {
-            sections.push(opaque_section(owner_key, "sequence-overflow"));
+            sections.push(Section::opaque(owner_key, Part::Value, "sequence-overflow"));
             return;
         };
         let read = |b: &Binding| word.get(b.range.clone());
@@ -669,7 +669,11 @@ impl Router<'_> {
             fits: cx.fits,
         };
         let Ok(parse) = compiled.parse(Input::Words(&tail), Some(cursor)) else {
-            sections.push(opaque_section(owner_key.to_vec(), "sequence-overflow"));
+            sections.push(Section::opaque(
+                owner_key.to_vec(),
+                Part::Value,
+                "sequence-overflow",
+            ));
             return;
         };
         let read = |b: &Binding| tail.get(b.atom).copied().flatten()?.get(b.range.clone());
@@ -707,18 +711,9 @@ impl Router<'_> {
         sections: &mut Vec<Section>,
     ) {
         // `list<ld>` or bare `ExternArgv`: command line inside a word.
-        match shape.strip_completion() {
-            SyntaxShape::List(inner)
-                if let SyntaxShape::ExternArgv(command) = inner.strip_completion() =>
-            {
-                self.answer_argv_of(cx, command, ",", range, at, sections);
-                return;
-            }
-            SyntaxShape::ExternArgv(command) => {
-                self.answer_argv_of(cx, command, ",", range, at, sections);
-                return;
-            }
-            _ => {}
+        if let Some(command) = extern_argv_command(shape) {
+            self.answer_argv_of(cx, command, ",", range, at, sections);
+            return;
         }
 
         // Sequence-shaped word slot (inline sequence, `TypeRef`, `List<T>`, `Record<...>`, `OneOf`).
@@ -746,7 +741,11 @@ impl Router<'_> {
                 fits: cx.fits,
             };
             let Ok(parse) = compiled.parse(Input::Chars(text), Some(cursor)) else {
-                sections.push(opaque_section(owner_key.to_vec(), "sequence-overflow"));
+                sections.push(Section::opaque(
+                    owner_key.to_vec(),
+                    Part::Value,
+                    "sequence-overflow",
+                ));
                 return;
             };
             let read = |b: &Binding| text.get(b.range.clone());
@@ -768,108 +767,40 @@ impl Router<'_> {
         // Scalar / `@source` slot.
         let atom = &cx.atoms[cx.hole];
         let typed = cx.typed(&range, at);
-        let mut section = Section {
-            owner: Owner {
-                key: owner_key.to_vec(),
-                part: part.clone(),
-            },
-            replace: Some(sub_range(atom, range.clone())),
-            witness: None,
-            notes: Vec::new(),
-            offers: Vec::new(),
-            verdict: Verdict::Offered,
-        };
+        let mut section = Section::new(
+            owner_key.to_vec(),
+            part.clone(),
+            Some(sub_range(atom, range.clone())),
+            Verdict::Offered,
+        );
         let (base_shape, completion) = shape_and_completion(self.catalog, shape);
-        let declared = cx.declared(self.catalog);
-        let given = [declared];
         if let Some(comp) = completion {
-            match comp {
-                Completion::Delegation(Delegation::ArgvOf { command, split }) => {
-                    let split = split.as_deref().unwrap_or(",");
-                    self.answer_argv_of(cx, &command.item, split, range, at, sections);
-                    return;
-                }
-                Completion::List(words) => {
-                    for w in list_words(&words) {
-                        if !skip.contains(w.as_str()) && (cx.fits)(typed, &w) {
-                            push_offer(&mut section, atom, &range, &w, None, part.clone());
-                        }
-                    }
-                    if section.offers.is_empty() {
-                        section.verdict = Verdict::Empty("no-match");
-                    }
-                }
-                Completion::Command(decl_id) => {
-                    self.answer_provider_table(
-                        cx,
-                        &mut section,
-                        decl_id,
-                        None,
-                        &[],
-                        bind_key,
-                        &cx.view.join_keys,
-                        &given,
-                        range,
-                        typed,
-                        skip,
-                    );
-                    for offer in &mut section.offers {
-                        offer.raw_custom = true;
-                    }
-                }
-                Completion::Table(source) => {
-                    self.answer_table_source(
-                        cx,
-                        &mut section,
-                        &source,
-                        bind_key,
-                        &cx.view.join_keys,
-                        &given,
-                        range,
-                        typed,
-                        skip,
-                    );
-                }
-                Completion::Builtin(builtin) => match builtin {
-                    BuiltinCompletion::Path { dirs, .. } => {
-                        self.defer_paths(cx, &mut section, dirs, range);
-                    }
-                    BuiltinCompletion::EnvVar => {
-                        self.answer_system(cx, &mut section, BuiltinTable::Env, range, typed, skip);
-                    }
-                    BuiltinCompletion::Process => {
-                        self.answer_system(
-                            cx,
-                            &mut section,
-                            BuiltinTable::Processes,
-                            range,
-                            typed,
-                            skip,
-                        );
-                    }
-                    _ => section.verdict = Verdict::Deferred(Deferred::Fallback),
-                },
-                Completion::Ledger(ledger) => match ledger.op {
-                    LedgerOp::Declare => section.verdict = Verdict::Text,
-                    LedgerOp::Available | LedgerOp::Consume => {
-                        for label in cx.available(self.catalog, &ledger.name.item, &[]) {
-                            if (cx.fits)(typed, &label) {
-                                push_offer(&mut section, atom, &range, &label, None, part.clone());
-                            }
-                        }
-                        if section.offers.is_empty() {
-                            section.verdict = Verdict::Empty("no-match");
-                        }
-                    }
-                },
-                Completion::Delegation(
-                    Delegation::Command { .. }
-                    | Delegation::Script { .. }
-                    | Delegation::Remote { .. },
-                ) => {
-                    section.verdict = Verdict::Opaque("word-view-in-scalar-slot".into());
-                }
+            if let Completion::Delegation(Delegation::ArgvOf { command, split }) = comp {
+                self.answer_argv_of(
+                    cx,
+                    &command.item,
+                    split.as_deref().unwrap_or(","),
+                    range,
+                    at,
+                    sections,
+                );
+                return;
             }
+            let given = [cx.declared(self.catalog)];
+            self.answer_completion_source(
+                cx,
+                &mut section,
+                &comp,
+                bind_key,
+                &cx.view.join_keys,
+                &given,
+                &[],
+                range,
+                typed,
+                skip,
+                true,
+                "word-view-in-scalar-slot",
+            );
             sections.push(section);
             return;
         }
@@ -903,6 +834,91 @@ impl Router<'_> {
             }
         }
         sections.push(section);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn answer_completion_source(
+        &self,
+        cx: &Call<'_, '_>,
+        section: &mut Section,
+        comp: &Completion,
+        bind_key: Option<&str>,
+        scope_keys: &[String],
+        given: &[Given],
+        labels: &[Label],
+        range: Range<usize>,
+        typed: &str,
+        skip: &BTreeSet<String>,
+        mark_raw_custom: bool,
+        delegation_reason: &str,
+    ) {
+        let atom = &cx.atoms[cx.hole];
+        let part = section.owner.part.clone();
+        match comp {
+            Completion::List(words) => {
+                for w in list_words(words) {
+                    if !skip.contains(w.as_str()) && (cx.fits)(typed, &w) {
+                        push_offer(section, atom, &range, &w, None, part.clone());
+                    }
+                }
+                if section.offers.is_empty() {
+                    section.verdict = Verdict::Empty("no-match");
+                }
+            }
+            Completion::Command(decl_id) => {
+                self.answer_provider_table(
+                    cx,
+                    section,
+                    *decl_id,
+                    None,
+                    &[],
+                    bind_key,
+                    scope_keys,
+                    given,
+                    range,
+                    typed,
+                    skip,
+                );
+                if mark_raw_custom {
+                    for offer in &mut section.offers {
+                        offer.raw_custom = true;
+                    }
+                }
+            }
+            Completion::Table(source) => {
+                self.answer_table_source(
+                    cx, section, source, bind_key, scope_keys, given, range, typed, skip,
+                );
+            }
+            Completion::Builtin(builtin) => match *builtin {
+                BuiltinCompletion::Path { dirs, .. } => {
+                    self.defer_paths(cx, section, dirs, range);
+                }
+                BuiltinCompletion::EnvVar => {
+                    self.answer_system(cx, section, BuiltinTable::Env, range, typed, skip);
+                }
+                BuiltinCompletion::Process => {
+                    self.answer_system(cx, section, BuiltinTable::Processes, range, typed, skip);
+                }
+                _ => section.verdict = Verdict::Deferred(Deferred::Fallback),
+            },
+            Completion::Ledger(ledger) => match ledger.op {
+                LedgerOp::Declare => section.verdict = Verdict::Text,
+                LedgerOp::Available | LedgerOp::Consume => {
+                    for label in cx.available(self.catalog, &ledger.name.item, labels) {
+                        if (cx.fits)(typed, &label) {
+                            push_offer(section, atom, &range, &label, None, part.clone());
+                        }
+                    }
+                    if section.offers.is_empty() {
+                        section.verdict = Verdict::Empty("no-match");
+                    }
+                }
+            },
+            Completion::Delegation(_) => {
+                section.verdict = Verdict::Opaque(delegation_reason.into());
+            }
+        }
     }
 
     fn defer_paths(
@@ -962,17 +978,7 @@ impl Router<'_> {
         sections: &mut Vec<Section>,
     ) {
         let (word, atom) = (cx.word(), &cx.atoms[cx.hole]);
-        let mut literals = Section {
-            owner: Owner {
-                key: owner_key.to_vec(),
-                part: Part::Value,
-            },
-            replace: None,
-            witness: None,
-            notes: Vec::new(),
-            offers: Vec::new(),
-            verdict: Verdict::Offered,
-        };
+        let mut literals = Section::new(owner_key.to_vec(), Part::Value, None, Verdict::Offered);
         let first = sections.len();
         let typed_at = |cand: &Candidate| {
             let start = base + cand.replace.start;
@@ -1199,35 +1205,19 @@ impl Router<'_> {
         let name = def.key().unwrap_or("_");
         let atom = &cx.atoms[cx.hole];
         let part = Part::Capture(name.to_owned());
-        let mut section = Section {
-            owner: Owner {
-                key: owner_key.to_vec(),
-                part: part.clone(),
-            },
-            replace: Some(sub_range(atom, range.clone())),
-            witness: None,
-            notes: Vec::new(),
-            offers: Vec::new(),
-            verdict: Verdict::Offered,
-        };
+        let mut section = Section::new(
+            owner_key.to_vec(),
+            part.clone(),
+            Some(sub_range(atom, range.clone())),
+            Verdict::Offered,
+        );
 
         // `list<ld>` / `ExternArgv` inside a sequence hole.
-        match def.shape.strip_completion() {
-            SyntaxShape::List(inner)
-                if let SyntaxShape::ExternArgv(command) = inner.strip_completion() =>
-            {
-                let whole = range.start..cx.word().len();
-                let cur = range.start + typed.len();
-                self.answer_argv_of(cx, command, ",", whole, cur, sections);
-                return;
-            }
-            SyntaxShape::ExternArgv(command) => {
-                let whole = range.start..cx.word().len();
-                let cur = range.start + typed.len();
-                self.answer_argv_of(cx, command, ",", whole, cur, sections);
-                return;
-            }
-            _ => {}
+        if let Some(command) = extern_argv_command(&def.shape) {
+            let whole = range.start..cx.word().len();
+            let cur = range.start + typed.len();
+            self.answer_argv_of(cx, command, ",", whole, cur, sections);
+            return;
         }
 
         let (base_shape, completion) = shape_and_completion(self.catalog, &def.shape);
@@ -1238,8 +1228,14 @@ impl Router<'_> {
                 Completion::Delegation(Delegation::ArgvOf { command, split }) => {
                     let whole = range.start..cx.word().len();
                     let cur = range.start + typed.len();
-                    let split = split.as_deref().unwrap_or(",");
-                    self.answer_argv_of(cx, &command.item, split, whole, cur, sections);
+                    self.answer_argv_of(
+                        cx,
+                        &command.item,
+                        split.as_deref().unwrap_or(","),
+                        whole,
+                        cur,
+                        sections,
+                    );
                     return;
                 }
                 Completion::Delegation(Delegation::Command {
@@ -1292,85 +1288,21 @@ impl Router<'_> {
                     sections.push(section);
                     return;
                 }
-                Completion::List(words) => {
-                    for w in list_words(&words) {
-                        if (cx.fits)(typed, &w) {
-                            push_offer(&mut section, atom, &range, &w, None, part.clone());
-                        }
-                    }
-                    if section.offers.is_empty() {
-                        section.verdict = Verdict::Empty("no-match");
-                    }
-                }
-                Completion::Command(decl_id) => {
-                    self.answer_provider_table(
+                comp => {
+                    self.answer_completion_source(
                         cx,
                         &mut section,
-                        decl_id,
-                        None,
-                        &[],
+                        &comp,
                         def.key(),
                         &def.scope_keys,
                         given,
+                        labels,
                         range,
                         typed,
                         &empty_skip,
+                        false,
+                        "unsupported-hole-domain",
                     );
-                }
-                Completion::Table(source) => {
-                    self.answer_table_source(
-                        cx,
-                        &mut section,
-                        &source,
-                        def.key(),
-                        &def.scope_keys,
-                        given,
-                        range,
-                        typed,
-                        &empty_skip,
-                    );
-                }
-                Completion::Builtin(builtin) => match builtin {
-                    BuiltinCompletion::Path { dirs, .. } => {
-                        self.defer_paths(cx, &mut section, dirs, range);
-                    }
-                    BuiltinCompletion::EnvVar => {
-                        self.answer_system(
-                            cx,
-                            &mut section,
-                            BuiltinTable::Env,
-                            range,
-                            typed,
-                            &empty_skip,
-                        );
-                    }
-                    BuiltinCompletion::Process => {
-                        self.answer_system(
-                            cx,
-                            &mut section,
-                            BuiltinTable::Processes,
-                            range,
-                            typed,
-                            &empty_skip,
-                        );
-                    }
-                    _ => section.verdict = Verdict::Deferred(Deferred::Fallback),
-                },
-                Completion::Ledger(ledger) => match ledger.op {
-                    LedgerOp::Declare => section.verdict = Verdict::Text,
-                    LedgerOp::Available | LedgerOp::Consume => {
-                        for label in cx.available(self.catalog, &ledger.name.item, labels) {
-                            if (cx.fits)(typed, &label) {
-                                push_offer(&mut section, atom, &range, &label, None, part.clone());
-                            }
-                        }
-                        if section.offers.is_empty() {
-                            section.verdict = Verdict::Empty("no-match");
-                        }
-                    }
-                },
-                Completion::Delegation(_) => {
-                    section.verdict = Verdict::Opaque("unsupported-hole-domain".into());
                 }
             }
             sections.push(section);
@@ -1685,16 +1617,13 @@ impl Router<'_> {
     }
 }
 
-fn opaque_section(key: Vec<String>, reason: &str) -> Section {
-    Section {
-        owner: Owner {
-            key,
-            part: Part::Value,
+fn extern_argv_command(shape: &SyntaxShape) -> Option<&str> {
+    match shape.strip_completion() {
+        SyntaxShape::List(inner) => match inner.strip_completion() {
+            SyntaxShape::ExternArgv(cmd) => Some(cmd.as_str()),
+            _ => None,
         },
-        replace: None,
-        witness: None,
-        notes: Vec::new(),
-        offers: Vec::new(),
-        verdict: Verdict::Opaque(reason.into()),
+        SyntaxShape::ExternArgv(cmd) => Some(cmd.as_str()),
+        _ => None,
     }
 }

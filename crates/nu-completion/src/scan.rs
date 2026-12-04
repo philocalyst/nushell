@@ -301,10 +301,6 @@ impl Scan {
     }
 }
 
-pub fn is_dashed(s: &str) -> bool {
-    s.len() > 1 && s.starts_with('-')
-}
-
 /// Every spelling an option of `view` may begin with: its long/leading spelling and short option.
 pub fn spellings(view: &CallView) -> impl Iterator<Item = &str> + '_ {
     view.options

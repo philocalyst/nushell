@@ -131,6 +131,21 @@ impl<'a> NuCatalog<'a> {
         Some(named.unwrap_or(cwd))
     }
 
+    fn source_key(
+        &self,
+        decl_id: DeclId,
+        params: Vec<(String, Vec<String>)>,
+        cwd: Option<PathBuf>,
+    ) -> SourceKey {
+        let name = self.working_set.get_decl(decl_id).name();
+        SourceKey {
+            source: tables::source_name(self.working_set, decl_id, name),
+            params,
+            cwd,
+            env: *(self.env).get_or_init(|| tables::env_signature(self.engine_state, self.stack)),
+        }
+    }
+
     /// The rows of the provider `decl_id` given `params`, in `cwd`: kept ones, or a run's (see
     /// [`tables::fetch`]). `bind` hands the run its parameters.
     fn fetch(
@@ -140,13 +155,7 @@ impl<'a> NuCatalog<'a> {
         cwd: Option<PathBuf>,
         bind: impl FnOnce(&mut ir::CallBuilder, &mut Stack, &Signature, Span) + Send + 'static,
     ) -> tables::Fetched {
-        let name = self.working_set.get_decl(decl_id).name();
-        let key = SourceKey {
-            source: tables::source_name(self.working_set, decl_id, name),
-            params,
-            cwd: cwd.clone(),
-            env: *(self.env).get_or_init(|| tables::env_signature(self.engine_state, self.stack)),
-        };
+        let key = self.source_key(decl_id, params, cwd.clone());
         let refresh = tables::provider_refresh(self.working_set, decl_id, cwd.as_deref());
         tables::fetch(self.engine_state, self.stack, key, refresh, || {
             self.provider_run(decl_id, cwd, bind)
@@ -371,13 +380,7 @@ impl Catalog for NuCatalog<'_> {
     ) -> bool {
         let mut key = params.to_vec();
         key.extend(self.asked_key(decl_id, params, asked));
-        let name = self.working_set.get_decl(decl_id).name();
-        let source_key = SourceKey {
-            source: tables::source_name(self.working_set, decl_id, name),
-            params: key,
-            cwd: self.cwd_for(asked),
-            env: *(self.env).get_or_init(|| tables::env_signature(self.engine_state, self.stack)),
-        };
+        let source_key = self.source_key(decl_id, key, self.cwd_for(asked));
         matches!(
             tables::table_cache(self.engine_state).peek(&source_key),
             Some(Ok(val)) if matches!(val.as_ref(), Value::Record { .. } | Value::Nothing { .. })
@@ -426,17 +429,11 @@ impl Catalog for NuCatalog<'_> {
     /// directory, else the working directory), as [`Self::provide_table`] keeps them: a peek
     /// that neither runs the provider nor counts as a use.
     fn kept_table(&self, decl_id: DeclId, cwd: Option<&str>) -> Option<Arc<Table>> {
-        let name = self.working_set.get_decl(decl_id).name();
         let asked = Asked {
             cwd,
             ..Asked::default()
         };
-        let key = SourceKey {
-            source: tables::source_name(self.working_set, decl_id, name),
-            params: Vec::new(),
-            cwd: self.cwd_for(&asked),
-            env: *(self.env).get_or_init(|| tables::env_signature(self.engine_state, self.stack)),
-        };
+        let key = self.source_key(decl_id, Vec::new(), self.cwd_for(&asked));
         match tables::table_cache(self.engine_state).peek(&key)? {
             Ok(value) => table_of_answer(&value).map(Arc::new),
             Err(_) => None,

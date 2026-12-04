@@ -291,6 +291,23 @@ impl CallView {
             .collect()
     }
 
+    fn empty(decl: &ExternDecl) -> Self {
+        Self {
+            route: Vec::new(),
+            options: Vec::new(),
+            positionals: Vec::new(),
+            rules: Vec::new(),
+            join_keys: Vec::new(),
+            no_terminator: decl.no_terminator,
+            prefix: decl.prefix,
+            bundle: decl.bundle,
+            last_wins: Vec::new(),
+            has_command_wide: false,
+            description: String::new(),
+            route_after_terminator: false,
+        }
+    }
+
     fn from_body(
         catalog: &dyn Catalog,
         route: &[String],
@@ -300,13 +317,7 @@ impl CallView {
     ) -> Self {
         let mut view = Self {
             route: route.to_vec(),
-            options: Vec::new(),
-            positionals: Vec::new(),
-            rules: Vec::new(),
             join_keys: reading.join_keys.clone(),
-            no_terminator: decl.no_terminator,
-            prefix: decl.prefix,
-            bundle: decl.bundle,
             last_wins: reading.last_wins.iter().map(|s| s.item.clone()).collect(),
             has_command_wide: reading.complete.is_some(),
             description: if reading.description.is_empty() {
@@ -314,7 +325,7 @@ impl CallView {
             } else {
                 reading.description.clone()
             },
-            route_after_terminator: false,
+            ..Self::empty(decl)
         };
 
         let mut after_terminator = false;
@@ -363,23 +374,9 @@ impl CallView {
         if !decl.global.is_any() {
             return (Vec::new(), Vec::new());
         }
-        let mut temp = Self {
-            route: Vec::new(),
-            options: Vec::new(),
-            positionals: Vec::new(),
-            rules: Vec::new(),
-            join_keys: Vec::new(),
-            no_terminator: decl.no_terminator,
-            prefix: decl.prefix,
-            bundle: decl.bundle,
-            last_wins: Vec::new(),
-            has_command_wide: false,
-            description: String::new(),
-            route_after_terminator: false,
-        };
+        let mut temp = Self::empty(decl);
         let mut after = false;
-        let mut rb = Vec::new();
-        let mut ra = Vec::new();
+        let (mut rb, mut ra) = (Vec::new(), Vec::new());
         temp.collect_elements(
             catalog,
             &reading.elements,
@@ -406,24 +403,12 @@ impl CallView {
                 kept_opts.push(cloned);
             }
         }
-        let mut kept_rules = Vec::new();
-        for rule in &reading.rules {
-            if let Some(mapped) = temp.map_extern_rule(rule) {
-                let group: Option<Vec<usize>> =
-                    mapped.group.iter().map(|&idx| old_to_new[idx]).collect();
-                let needs: Option<Vec<usize>> =
-                    mapped.needs.iter().map(|&idx| old_to_new[idx]).collect();
-                if let (Some(group), Some(needs)) = (group, needs) {
-                    kept_rules.push(RuleView {
-                        kind: mapped.kind,
-                        group,
-                        needs,
-                        label: mapped.label,
-                    });
-                }
-            }
-        }
-        (kept_opts, kept_rules)
+        let mapped: Vec<RuleView> = reading
+            .rules
+            .iter()
+            .filter_map(|r| temp.map_extern_rule(r))
+            .collect();
+        (kept_opts, remap_rules(&mapped, &old_to_new))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -641,54 +626,25 @@ impl CallView {
             out
         };
         let label = (!rule.label.is_empty()).then(|| rule.label.clone());
-        match &rule.kind {
-            ExternRuleKind::AtMostOne(names) => {
-                let group = map_names(names);
-                (group.len() > 1).then_some(RuleView {
-                    kind: RuleKind::AtMostOne,
-                    group,
-                    needs: Vec::new(),
-                    label,
-                })
-            }
-            ExternRuleKind::AtLeastOne(names) => {
-                let group = map_names(names);
-                (!group.is_empty()).then_some(RuleView {
-                    kind: RuleKind::AtLeastOne,
-                    group,
-                    needs: Vec::new(),
-                    label,
-                })
-            }
-            ExternRuleKind::ExactlyOne(names) => {
-                let group = map_names(names);
-                (group.len() > 1).then_some(RuleView {
-                    kind: RuleKind::ExactlyOne,
-                    group,
-                    needs: Vec::new(),
-                    label,
-                })
-            }
-            ExternRuleKind::Overrides(names) => {
-                let group = map_names(names);
-                (group.len() > 1).then_some(RuleView {
-                    kind: RuleKind::Overrides,
-                    group,
-                    needs: Vec::new(),
-                    label,
-                })
-            }
+        let (kind, group, needs, min_len) = match &rule.kind {
+            ExternRuleKind::AtMostOne(n) => (RuleKind::AtMostOne, map_names(n), Vec::new(), 2),
+            ExternRuleKind::AtLeastOne(n) => (RuleKind::AtLeastOne, map_names(n), Vec::new(), 1),
+            ExternRuleKind::ExactlyOne(n) => (RuleKind::ExactlyOne, map_names(n), Vec::new(), 2),
+            ExternRuleKind::Overrides(n) => (RuleKind::Overrides, map_names(n), Vec::new(), 2),
             ExternRuleKind::Requires { when, needs } => {
-                let when = map_names(when);
                 let needs = map_names(needs);
-                (!when.is_empty() && !needs.is_empty()).then_some(RuleView {
-                    kind: RuleKind::Requires,
-                    group: when,
-                    needs,
-                    label,
-                })
+                if needs.is_empty() {
+                    return None;
+                }
+                (RuleKind::Requires, map_names(when), needs, 1)
             }
-        }
+        };
+        (group.len() >= min_len).then_some(RuleView {
+            kind,
+            group,
+            needs,
+            label,
+        })
     }
 
     /// Inherit global options from ancestor routes, without shadowing any spelling this reading
@@ -722,18 +678,7 @@ impl CallView {
             self.options.push(opt.clone());
             old_to_new[i] = Some(at);
         }
-        for rule in global_rules {
-            let group: Option<Vec<usize>> = rule.group.iter().map(|&idx| old_to_new[idx]).collect();
-            let needs: Option<Vec<usize>> = rule.needs.iter().map(|&idx| old_to_new[idx]).collect();
-            if let (Some(group), Some(needs)) = (group, needs) {
-                self.rules.push(RuleView {
-                    kind: rule.kind,
-                    group,
-                    needs,
-                    label: rule.label.clone(),
-                });
-            }
-        }
+        self.rules.extend(remap_rules(global_rules, &old_to_new));
     }
 
     /// Return this reading augmented with opened flag-keyed section declarations (section options
@@ -770,20 +715,7 @@ impl CallView {
                         out.join_keys.push(key);
                     }
                 }
-                for rule in sec_view.rules {
-                    let group: Option<Vec<usize>> =
-                        rule.group.iter().map(|&idx| moved[idx]).collect();
-                    let needs: Option<Vec<usize>> =
-                        rule.needs.iter().map(|&idx| moved[idx]).collect();
-                    if let (Some(group), Some(needs)) = (group, needs) {
-                        out.rules.push(RuleView {
-                            kind: rule.kind,
-                            group,
-                            needs,
-                            label: rule.label,
-                        });
-                    }
-                }
+                out.rules.extend(remap_rules(&sec_view.rules, &moved));
             }
         }
         out
@@ -1035,12 +967,25 @@ fn elements_are_word_level(
         }
     }
     // Check adjacent free elements with no literal separator (`[program: string (arg: string)*]`).
-    for pair in elements.windows(2) {
-        if ends_with_free(catalog, &pair[0]) && starts_with_free(catalog, &pair[1]) {
-            return true;
-        }
-    }
-    false
+    elements
+        .windows(2)
+        .any(|pair| edge_is_free(catalog, &pair[0], true) && edge_is_free(catalog, &pair[1], false))
+}
+
+fn remap_rules(rules: &[RuleView], map: &[Option<usize>]) -> Vec<RuleView> {
+    rules
+        .iter()
+        .filter_map(|rule| {
+            let group: Option<Vec<usize>> = rule.group.iter().map(|&idx| map[idx]).collect();
+            let needs: Option<Vec<usize>> = rule.needs.iter().map(|&idx| map[idx]).collect();
+            Some(RuleView {
+                kind: rule.kind,
+                group: group?,
+                needs: needs?,
+                label: rule.label.clone(),
+            })
+        })
+        .collect()
 }
 
 fn is_free_element(catalog: &dyn Catalog, el: &Element) -> bool {
@@ -1055,25 +1000,16 @@ fn is_free_element(catalog: &dyn Catalog, el: &Element) -> bool {
     }
 }
 
-fn ends_with_free(catalog: &dyn Catalog, el: &Element) -> bool {
+fn edge_is_free(catalog: &dyn Catalog, el: &Element, at_end: bool) -> bool {
     match &el.kind {
         ElementKind::Hole(hole) => is_free_hole_shape(catalog, &hole.shape),
         ElementKind::Group(group) => group.body.branches.iter().any(|b| {
-            b.elements
-                .last()
-                .is_some_and(|e| ends_with_free(catalog, e))
-        }),
-        _ => false,
-    }
-}
-
-fn starts_with_free(catalog: &dyn Catalog, el: &Element) -> bool {
-    match &el.kind {
-        ElementKind::Hole(hole) => is_free_hole_shape(catalog, &hole.shape),
-        ElementKind::Group(group) => group.body.branches.iter().any(|b| {
-            b.elements
-                .first()
-                .is_some_and(|e| starts_with_free(catalog, e))
+            let edge = if at_end {
+                b.elements.last()
+            } else {
+                b.elements.first()
+            };
+            edge.is_some_and(|e| edge_is_free(catalog, e, at_end))
         }),
         _ => false,
     }

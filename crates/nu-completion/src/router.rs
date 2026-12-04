@@ -342,16 +342,34 @@ pub struct Section {
     pub verdict: Verdict,
 }
 
+impl Section {
+    pub(crate) fn new(
+        key: Vec<String>,
+        part: Part,
+        replace: Option<Range<usize>>,
+        verdict: Verdict,
+    ) -> Self {
+        Self {
+            owner: Owner { key, part },
+            replace,
+            witness: None,
+            notes: Vec::new(),
+            offers: Vec::new(),
+            verdict,
+        }
+    }
+
+    pub(crate) fn opaque(key: Vec<String>, part: Part, reason: &str) -> Self {
+        Self::new(key, part, None, Verdict::Opaque(reason.into()))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Answer {
     pub sections: Vec<Section>,
 }
 
 impl Answer {
-    pub fn is_owned(&self) -> bool {
-        !self.sections.is_empty()
-    }
-
     pub fn offers(&self) -> impl Iterator<Item = (&Owner, &Offer)> {
         self.sections
             .iter()
@@ -644,17 +662,12 @@ impl<'a> Router<'a> {
             route.selectors.iter().map(|(s, _)| s.clone()).collect();
         if !route.node_claims_hole && !route.selectors.is_empty() && !option_like(typed) {
             let replace = atoms[hole].span.clone();
-            let mut section = Section {
-                owner: Owner {
-                    key: route.route_key.clone(),
-                    part: Part::Dispatch,
-                },
-                replace: Some(replace.clone()),
-                witness: None,
-                notes: Vec::new(),
-                offers: Vec::new(),
-                verdict: Verdict::Offered,
-            };
+            let mut section = Section::new(
+                route.route_key.clone(),
+                Part::Dispatch,
+                Some(replace.clone()),
+                Verdict::Offered,
+            );
             for (sel, desc) in &route.selectors {
                 if fits(typed, sel) {
                     section.offers.push(Offer {
@@ -694,19 +707,7 @@ impl<'a> Router<'a> {
             };
             let alive = ruled_out(&call, self.catalog).is_none();
             let mut own = Vec::new();
-            self.answer_site(
-                view,
-                atoms,
-                &words,
-                scan,
-                hole,
-                typed_in_hole,
-                &selector_names,
-                inherited,
-                fits,
-                depth,
-                &mut own,
-            );
+            self.answer_site(&call, typed_in_hole, &selector_names, &mut own);
             harvest_section_values(
                 view,
                 &route.keyed,
@@ -727,177 +728,88 @@ impl<'a> Router<'a> {
         merge_readings(answers, sections);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn answer_options_and_value(&self, cx: &Call<'_, '_>, at: usize, sections: &mut Vec<Section>) {
+        self.answer_options(cx, at, sections);
+        self.answer_option_word_as_value(cx, at, sections);
+    }
+
     fn answer_site(
         &self,
-        view: &CallView,
-        atoms: &[Atom<'_>],
-        words: &[Option<&str>],
-        scan: &Scan,
-        hole: usize,
+        cx: &Call<'_, '_>,
         typed_in_hole: usize,
         selectors: &BTreeSet<String>,
-        inherited: Inherited<'_>,
-        fits: &dyn Fn(&str, &str) -> bool,
-        depth: usize,
         sections: &mut Vec<Section>,
     ) {
+        let (view, atoms, words, scan, hole) = (cx.view, cx.atoms, cx.words, cx.scan, cx.hole);
         let value = words[hole].unwrap_or("");
         let at = typed_in_hole.min(value.len());
         let whole = 0..value.len();
         let ev = scan.at(hole, at).cloned();
-        let make_cx = || Call {
-            view,
-            atoms,
-            words,
-            scan,
-            hole,
-            fits,
-            inherited,
-            depth,
-        };
         match ev.map(|e| (e.kind, e.sub)) {
             Some((Kind::Tail { slot }, _)) => {
                 if is_leader(view, value) && scan.options_allowed_at_hole {
-                    self.answer_options(
-                        view, atoms, words, scan, hole, at, inherited, fits, depth, sections,
-                    );
-                    self.answer_option_word_as_value(
-                        view, atoms, words, scan, hole, at, inherited, fits, depth, sections,
-                    );
+                    self.answer_options_and_value(cx, at, sections);
                 } else {
-                    self.answer_tail(
-                        view,
-                        atoms,
-                        words,
-                        scan,
-                        slot,
-                        hole,
-                        typed_in_hole,
-                        inherited,
-                        fits,
-                        depth,
-                        sections,
-                    );
+                    self.answer_tail(cx, slot, typed_in_hole, sections);
                 }
             }
-            Some((Kind::Body { slot }, _)) => {
-                self.answer_body(
-                    view,
-                    atoms,
-                    words,
-                    scan,
-                    slot,
-                    hole,
-                    typed_in_hole,
-                    fits,
-                    depth,
-                    sections,
-                );
-            }
+            Some((Kind::Body { slot }, _)) => self.answer_body(cx, slot, typed_in_hole, sections),
             Some((Kind::Operand { slot }, _))
                 if let Some(holes) = view.options[slot].word_holes() =>
             {
-                let cx = make_cx();
                 let run = cx.operand_run(slot, hole);
                 let key = view.option_key(slot);
-                self.answer_words(&cx, &key, holes, run, typed_in_hole, sections);
-            }
-            Some((Kind::Operand { slot }, _)) => {
-                let cx = make_cx();
-                let key = view.option_key(slot);
-                let opt = &view.options[slot];
-                let bind_key = opt.bind_key();
-                if let Some(shape) = opt.value_shape() {
-                    self.answer_shape(
-                        &cx,
-                        &key,
-                        shape,
-                        None,
-                        Some(&bind_key),
-                        whole,
-                        at,
-                        Part::Value,
-                        &BTreeSet::new(),
-                        sections,
-                    );
-                } else {
-                    sections.push(Section {
-                        owner: Owner {
-                            key,
-                            part: Part::Value,
-                        },
-                        replace: Some(sub_range(&atoms[hole], whole)),
-                        witness: None,
-                        notes: Vec::new(),
-                        offers: Vec::new(),
-                        verdict: Verdict::Deferred(Deferred::Fallback),
-                    });
-                }
+                self.answer_words(cx, &key, holes, run, typed_in_hole, sections);
             }
             Some((Kind::Attached { slot }, _)) if view.options[slot].is_glued() => {
-                let cx = make_cx();
-                self.answer_glued(&cx, slot, at, sections);
+                self.answer_glued(cx, slot, at, sections);
             }
-            Some((Kind::Attached { slot }, sub)) => {
-                let cx = make_cx();
+            Some((Kind::Operand { slot }, _)) | Some((Kind::Attached { slot }, _)) => {
+                let range = match scan.at(hole, at).map(|e| (&e.kind, &e.sub)) {
+                    Some((Kind::Attached { .. }, sub)) => sub.clone(),
+                    _ => whole,
+                };
                 let key = view.option_key(slot);
                 let opt = &view.options[slot];
                 let bind_key = opt.bind_key();
                 if let Some(shape) = opt.value_shape() {
                     self.answer_shape(
-                        &cx,
+                        cx,
                         &key,
                         shape,
                         None,
                         Some(&bind_key),
-                        sub,
+                        range,
                         at,
                         Part::Value,
                         &BTreeSet::new(),
                         sections,
                     );
                 } else {
-                    sections.push(Section {
-                        owner: Owner {
-                            key,
-                            part: Part::Value,
-                        },
-                        replace: Some(sub_range(&atoms[hole], sub)),
-                        witness: None,
-                        notes: Vec::new(),
-                        offers: Vec::new(),
-                        verdict: Verdict::Deferred(Deferred::Fallback),
-                    });
+                    sections.push(Section::new(
+                        key,
+                        Part::Value,
+                        Some(sub_range(&atoms[hole], range)),
+                        Verdict::Deferred(Deferred::Fallback),
+                    ));
                 }
             }
             Some((Kind::Positional { slot: Some(slot) }, _)) => {
                 if is_leader(view, value) && scan.options_allowed_at_hole {
-                    self.answer_options(
-                        view, atoms, words, scan, hole, at, inherited, fits, depth, sections,
-                    );
-                    self.answer_option_word_as_value(
-                        view, atoms, words, scan, hole, at, inherited, fits, depth, sections,
-                    );
+                    self.answer_options_and_value(cx, at, sections);
                 } else {
-                    let cx = make_cx();
                     let pos = &view.positionals[slot];
                     let key = view.positional_key(slot);
                     match &pos.shape {
                         PosShape::Literal(word) => {
                             let typed = value.get(..at).unwrap_or("");
-                            let mut sec = Section {
-                                owner: Owner {
-                                    key,
-                                    part: Part::Positional,
-                                },
-                                replace: Some(sub_range(&atoms[hole], whole.clone())),
-                                witness: None,
-                                notes: Vec::new(),
-                                offers: Vec::new(),
-                                verdict: Verdict::Offered,
-                            };
-                            if !selectors.contains(word) && fits(typed, word) {
+                            let mut sec = Section::new(
+                                key,
+                                Part::Positional,
+                                Some(sub_range(&atoms[hole], whole.clone())),
+                                Verdict::Offered,
+                            );
+                            if !selectors.contains(word) && (cx.fits)(typed, word) {
                                 push_offer(
                                     &mut sec,
                                     &atoms[hole],
@@ -914,7 +826,7 @@ impl<'a> Router<'a> {
                         }
                         PosShape::Single(shape) => {
                             self.answer_shape(
-                                &cx,
+                                cx,
                                 &key,
                                 shape,
                                 Some(&pos.name),
@@ -928,7 +840,7 @@ impl<'a> Router<'a> {
                         }
                         PosShape::Words(holes) => {
                             self.answer_words(
-                                &cx,
+                                cx,
                                 &key,
                                 holes,
                                 hole..words.len(),
@@ -944,66 +856,33 @@ impl<'a> Router<'a> {
                 // a command-wide `@complete` defers to fallback/files (stray_paths.rs); an extern
                 // that declared specific flags/positionals owns the call and does not fall back.
                 if (view.is_bare_empty() && selectors.is_empty()) || view.has_command_wide {
-                    sections.push(Section {
-                        owner: Owner {
-                            key: view.route.clone(),
-                            part: Part::Positional,
-                        },
-                        replace: Some(sub_range(&atoms[hole], whole)),
-                        witness: None,
-                        notes: Vec::new(),
-                        offers: Vec::new(),
-                        verdict: Verdict::Deferred(Deferred::Fallback),
-                    });
+                    sections.push(Section::new(
+                        view.route.clone(),
+                        Part::Positional,
+                        Some(sub_range(&atoms[hole], whole)),
+                        Verdict::Deferred(Deferred::Fallback),
+                    ));
                 }
             }
             Some((Kind::Option { .. } | Kind::Name, _)) => {
-                self.answer_options(
-                    view, atoms, words, scan, hole, at, inherited, fits, depth, sections,
-                );
-                self.answer_option_word_as_value(
-                    view, atoms, words, scan, hole, at, inherited, fits, depth, sections,
-                );
+                self.answer_options_and_value(cx, at, sections);
             }
             Some((Kind::Unproved, _)) if starts_option(view, value) => {
-                self.answer_options(
-                    view, atoms, words, scan, hole, at, inherited, fits, depth, sections,
-                );
-                self.answer_option_word_as_value(
-                    view, atoms, words, scan, hole, at, inherited, fits, depth, sections,
-                );
+                self.answer_options_and_value(cx, at, sections);
             }
             Some((Kind::Unproved, _)) => {
-                sections.push(Section {
-                    owner: Owner {
-                        key: view.route.clone(),
-                        part: Part::Call,
-                    },
-                    replace: None,
-                    witness: None,
-                    notes: Vec::new(),
-                    offers: Vec::new(),
-                    verdict: Verdict::Opaque("unproved-preceding-word".into()),
-                });
+                sections.push(Section::opaque(
+                    view.route.clone(),
+                    Part::Call,
+                    "unproved-preceding-word",
+                ));
             }
             _ => {}
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn answer_options(
-        &self,
-        view: &CallView,
-        atoms: &[Atom<'_>],
-        words: &[Option<&str>],
-        scan: &Scan,
-        hole: usize,
-        at: usize,
-        inherited: Inherited<'_>,
-        fits: &dyn Fn(&str, &str) -> bool,
-        depth: usize,
-        sections: &mut Vec<Section>,
-    ) {
+    fn answer_options(&self, cx: &Call<'_, '_>, at: usize, sections: &mut Vec<Section>) {
+        let (view, atoms, scan, hole, fits) = (cx.view, cx.atoms, cx.scan, cx.hole, cx.fits);
         let value = atoms[hole].text.unwrap_or("");
         let name_end = spelling_of(value).len();
         let typed = &value[..value.floor_char_boundary(at.min(name_end))];
@@ -1019,36 +898,32 @@ impl<'a> Router<'a> {
             })
             .collect();
         let standing = view.standing(&written);
-
-        let mut section = Section {
-            owner: Owner {
-                key: view.route.clone(),
-                part: Part::OptionName,
-            },
-            replace: Some(replace.clone()),
-            witness: None,
-            notes: standing
-                .missing
-                .iter()
-                .map(|(r, g)| {
-                    Note::MissingObligation(*r, g.iter().map(|s| (*s).to_owned()).collect())
+        let is_single_use = |idx: usize| {
+            view.options[idx].once
+                || view.rules.iter().any(|r| {
+                    matches!(r.kind, RuleKind::AtMostOne | RuleKind::ExactlyOne)
+                        && r.group.contains(&idx)
                 })
-                .collect(),
-            offers: Vec::new(),
-            verdict: Verdict::Offered,
         };
+
+        let mut section = Section::new(
+            view.route.clone(),
+            Part::OptionName,
+            Some(replace.clone()),
+            Verdict::Offered,
+        );
+        section.notes = standing
+            .missing
+            .iter()
+            .map(|(r, g)| Note::MissingObligation(*r, g.iter().map(|s| (*s).to_owned()).collect()))
+            .collect();
 
         let mut offered_any = false;
         let mut valued: Vec<(usize, &str)> = Vec::new();
         let mut glued_at_leader: Vec<usize> = Vec::new();
 
         for (idx, opt) in view.options.iter().enumerate() {
-            let single_use = opt.once
-                || view.rules.iter().any(|r| {
-                    matches!(r.kind, RuleKind::AtMostOne | RuleKind::ExactlyOne)
-                        && r.group.contains(&idx)
-                });
-            if single_use && written.contains(&idx) {
+            if is_single_use(idx) && written.contains(&idx) {
                 section.notes.push(Note::AlreadyGiven(opt.name.clone()));
                 continue;
             }
@@ -1135,20 +1010,8 @@ impl<'a> Router<'a> {
         }
 
         // Emit glued hole offers for options whose leading literal is already typed in full (Gap J).
-        if !glued_at_leader.is_empty() {
-            let cx = Call {
-                view,
-                atoms,
-                words,
-                scan,
-                hole,
-                fits,
-                inherited,
-                depth,
-            };
-            for idx in glued_at_leader {
-                self.answer_glued(&cx, idx, at, sections);
-            }
+        for idx in glued_at_leader {
+            self.answer_glued(cx, idx, at, sections);
         }
 
         // Extend a valid multi-letter short switch cluster (`pm -Sy⌶` -> `-Syu`, `-Syy`).
@@ -1181,12 +1044,7 @@ impl<'a> Router<'a> {
                     else {
                         continue;
                     };
-                    let single_use = opt.once
-                        || view.rules.iter().any(|r| {
-                            matches!(r.kind, RuleKind::AtMostOne | RuleKind::ExactlyOne)
-                                && r.group.contains(&idx)
-                        });
-                    if (single_use && cluster_written.contains(&idx))
+                    if (is_single_use(idx) && cluster_written.contains(&idx))
                         || view.blocked_by(&cluster_written, idx).is_some()
                     {
                         continue;
@@ -1236,20 +1094,14 @@ impl<'a> Router<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn answer_option_word_as_value(
         &self,
-        view: &CallView,
-        atoms: &[Atom<'_>],
-        words: &[Option<&str>],
-        scan: &Scan,
-        hole: usize,
+        cx: &Call<'_, '_>,
         at: usize,
-        inherited: Inherited<'_>,
-        fits: &dyn Fn(&str, &str) -> bool,
-        depth: usize,
         sections: &mut Vec<Section>,
     ) {
+        let (view, atoms, words, scan, hole, fits) =
+            (cx.view, cx.atoms, cx.words, cx.scan, cx.hole, cx.fits);
         let after_term = scan
             .events
             .iter()
@@ -1277,16 +1129,6 @@ impl<'a> Router<'a> {
 
         let pos = &view.positionals[slot];
         let hole_word = words[hole].unwrap_or("");
-        let cx = Call {
-            view,
-            atoms,
-            words,
-            scan,
-            hole,
-            fits,
-            inherited,
-            depth,
-        };
 
         // Gap 7: at bare `-` (or any `-...` word), a word-level sequence rest (e.g. `find-expr`)
         // offers its flags and `-`-prefixed literals with descriptions, without delegating a
@@ -1308,18 +1150,12 @@ impl<'a> Router<'a> {
             let Ok(parse) = compiled.parse(Input::Words(&tail), Some(cursor)) else {
                 return;
             };
-            let key = view.positional_key(slot);
-            let mut sec = Section {
-                owner: Owner {
-                    key,
-                    part: Part::OptionName,
-                },
-                replace: None,
-                witness: None,
-                notes: Vec::new(),
-                offers: Vec::new(),
-                verdict: Verdict::Offered,
-            };
+            let mut sec = Section::new(
+                view.positional_key(slot),
+                Part::OptionName,
+                None,
+                Verdict::Offered,
+            );
             for cand in &parse.candidates {
                 let range = cand.replace.clone();
                 let typed = hole_word
@@ -1380,7 +1216,7 @@ impl<'a> Router<'a> {
             match &pos.shape {
                 PosShape::Single(shape) => {
                     self.answer_shape(
-                        &cx,
+                        cx,
                         &key,
                         shape,
                         Some(&pos.name),
@@ -1395,17 +1231,12 @@ impl<'a> Router<'a> {
                 PosShape::Literal(w) => {
                     let typed = hole_word.get(..at).unwrap_or("");
                     if fits(typed, w) {
-                        let mut sec = Section {
-                            owner: Owner {
-                                key,
-                                part: Part::Positional,
-                            },
-                            replace: Some(sub_range(&atoms[hole], whole.clone())),
-                            witness: None,
-                            notes: Vec::new(),
-                            offers: Vec::new(),
-                            verdict: Verdict::Offered,
-                        };
+                        let mut sec = Section::new(
+                            key,
+                            Part::Positional,
+                            Some(sub_range(&atoms[hole], whole.clone())),
+                            Verdict::Offered,
+                        );
                         push_offer(
                             &mut sec,
                             &atoms[hole],
@@ -1422,21 +1253,16 @@ impl<'a> Router<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn answer_tail(
         &self,
-        view: &CallView,
-        atoms: &[Atom<'_>],
-        words: &[Option<&str>],
-        scan: &Scan,
+        cx: &Call<'_, '_>,
         slot: usize,
-        hole: usize,
         typed_in_hole: usize,
-        inherited: Inherited<'_>,
-        fits: &dyn Fn(&str, &str) -> bool,
-        depth: usize,
         sections: &mut Vec<Section>,
     ) {
+        let (view, atoms, words, scan, hole, fits, depth) = (
+            cx.view, cx.atoms, cx.words, cx.scan, cx.hole, cx.fits, cx.depth,
+        );
         let Some(start) = scan.tail_start() else {
             return;
         };
@@ -1444,24 +1270,7 @@ impl<'a> Router<'a> {
         let key = view.positional_key(slot);
         match &pos.shape {
             PosShape::Words(holes) => {
-                let cx = Call {
-                    view,
-                    atoms,
-                    words,
-                    scan,
-                    hole,
-                    fits,
-                    inherited,
-                    depth,
-                };
-                self.answer_words(
-                    &cx,
-                    &key,
-                    holes,
-                    start..words.len(),
-                    typed_in_hole,
-                    sections,
-                );
+                self.answer_words(cx, &key, holes, start..words.len(), typed_in_hole, sections);
             }
             PosShape::Single(shape) => match shape_and_completion(self.catalog, shape).1 {
                 Some(Completion::Delegation(Delegation::Command { until, .. })) => {
@@ -1481,20 +1290,15 @@ impl<'a> Router<'a> {
                         &mut inner,
                     );
                     if inner.is_empty() {
-                        sections.push(Section {
-                            owner: Owner {
-                                key,
-                                part: Part::Positional,
-                            },
-                            replace: Some(atoms[hole].span.clone()),
-                            witness: None,
-                            notes: Vec::new(),
-                            offers: Vec::new(),
-                            verdict: Verdict::Deferred(Deferred::CommandLine {
+                        sections.push(Section::new(
+                            key,
+                            Part::Positional,
+                            Some(atoms[hole].span.clone()),
+                            Verdict::Deferred(Deferred::CommandLine {
                                 from_atom: start,
                                 byte_start: atoms[start].span.start,
                             }),
-                        });
+                        ));
                     } else {
                         sections.extend(inner);
                     }
@@ -1510,28 +1314,35 @@ impl<'a> Router<'a> {
                             match dest.map(|d| self.catalog.world(d)) {
                                 Some(Admission::Known(w)) => w,
                                 Some(Admission::Denied) => {
-                                    sections.push(opaque(key, "world-denied"));
+                                    sections.push(Section::opaque(
+                                        key,
+                                        Part::Positional,
+                                        "world-denied",
+                                    ));
                                     return;
                                 }
                                 Some(Admission::Ambiguous(_)) => {
-                                    sections.push(opaque(key, "world-ambiguous"));
+                                    sections.push(Section::opaque(
+                                        key,
+                                        Part::Positional,
+                                        "world-ambiguous",
+                                    ));
                                     return;
                                 }
                                 _ => {
                                     if view.has_command_wide {
-                                        sections.push(Section {
-                                            owner: Owner {
-                                                key,
-                                                part: Part::Positional,
-                                            },
-                                            replace: Some(atoms[hole].span.clone()),
-                                            witness: None,
-                                            notes: Vec::new(),
-                                            offers: Vec::new(),
-                                            verdict: Verdict::Deferred(Deferred::Fallback),
-                                        });
+                                        sections.push(Section::new(
+                                            key,
+                                            Part::Positional,
+                                            Some(atoms[hole].span.clone()),
+                                            Verdict::Deferred(Deferred::Fallback),
+                                        ));
                                     } else {
-                                        sections.push(opaque(key, "world-unresolved"));
+                                        sections.push(Section::opaque(
+                                            key,
+                                            Part::Positional,
+                                            "world-unresolved",
+                                        ));
                                     }
                                     return;
                                 }
@@ -1570,20 +1381,16 @@ impl<'a> Router<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn answer_body(
         &self,
-        view: &CallView,
-        atoms: &[Atom<'_>],
-        words: &[Option<&str>],
-        scan: &Scan,
+        cx: &Call<'_, '_>,
         slot: usize,
-        hole: usize,
         typed_in_hole: usize,
-        fits: &dyn Fn(&str, &str) -> bool,
-        depth: usize,
         sections: &mut Vec<Section>,
     ) {
+        let (view, atoms, words, scan, hole, fits, depth) = (
+            cx.view, cx.atoms, cx.words, cx.scan, cx.hole, cx.fits, cx.depth,
+        );
         let Some(shape) = view.options[slot].value_shape() else {
             return;
         };
@@ -1614,20 +1421,15 @@ impl<'a> Router<'a> {
             &mut inner,
         );
         if inner.is_empty() {
-            sections.push(Section {
-                owner: Owner {
-                    key: key.clone(),
-                    part: Part::Value,
-                },
-                replace: Some(atoms[hole].span.clone()),
-                witness: None,
-                notes: Vec::new(),
-                offers: Vec::new(),
-                verdict: Verdict::Deferred(Deferred::CommandLine {
+            sections.push(Section::new(
+                key.clone(),
+                Part::Value,
+                Some(atoms[hole].span.clone()),
+                Verdict::Deferred(Deferred::CommandLine {
                     from_atom: start,
                     byte_start: atoms[start].span.start,
                 }),
-            });
+            ));
         } else {
             sections.extend(inner);
         }
@@ -1668,7 +1470,7 @@ impl<'a> Router<'a> {
                 text.push(' ');
             }
             let Some(s) = atom.text else {
-                sections.push(opaque(key, "dynamic-script"));
+                sections.push(Section::opaque(key, Part::Positional, "dynamic-script"));
                 return;
             };
             let from = text.len();
@@ -1680,7 +1482,11 @@ impl<'a> Router<'a> {
         };
         let cursor = hole_seg.start + typed_in_hole;
         let Ok(mut swords) = split_simple_command(&text) else {
-            sections.push(opaque(key, "unproved-shell-fragment"));
+            sections.push(Section::opaque(
+                key,
+                Part::Positional,
+                "unproved-shell-fragment",
+            ));
             return;
         };
         let shole = match swords
@@ -1738,20 +1544,15 @@ impl<'a> Router<'a> {
             sections,
         );
         if sections.len() == before {
-            sections.push(Section {
-                owner: Owner {
-                    key,
-                    part: Part::Positional,
-                },
-                replace: Some(atoms[hole].span.clone()),
-                witness: None,
-                notes: Vec::new(),
-                offers: Vec::new(),
-                verdict: Verdict::Deferred(Deferred::CommandLine {
+            sections.push(Section::new(
+                key,
+                Part::Positional,
+                Some(atoms[hole].span.clone()),
+                Verdict::Deferred(Deferred::CommandLine {
                     from_atom: start,
                     byte_start: atoms[start].span.start,
                 }),
-            });
+            ));
         }
     }
 }
@@ -1780,20 +1581,6 @@ fn world_key<'d>(catalog: &dyn Catalog, view: &CallView, pos_idx: usize, dest: &
         .unwrap_or(dest)
 }
 
-fn opaque(key: Vec<String>, reason: &str) -> Section {
-    Section {
-        owner: Owner {
-            key,
-            part: Part::Positional,
-        },
-        replace: None,
-        witness: None,
-        notes: Vec::new(),
-        offers: Vec::new(),
-        verdict: Verdict::Opaque(reason.into()),
-    }
-}
-
 pub(crate) fn sub_range(atom: &Atom<'_>, decoded: Range<usize>) -> Range<usize> {
     if let Some(inner) = &atom.inner {
         let start = (inner.start + decoded.start).min(inner.end);
@@ -1819,17 +1606,12 @@ pub(crate) fn push_body_terminators(
     let terms = parse_terminators(until);
     let ph = effective_placeholder(until, placeholder);
     let has_placeholder = ph.as_deref().is_some_and(|p| body_words.contains(&Some(p)));
-    let mut tsec = Section {
-        owner: Owner {
-            key,
-            part: Part::Terminator,
-        },
-        replace: Some(sub_range(atom, range.clone())),
-        witness: None,
-        notes: Vec::new(),
-        offers: Vec::new(),
-        verdict: Verdict::Offered,
-    };
+    let mut tsec = Section::new(
+        key,
+        Part::Terminator,
+        Some(sub_range(atom, range.clone())),
+        Verdict::Offered,
+    );
     let push_ph = |tsec: &mut Section| {
         if let Some(ph) = &ph
             && fits(typed, ph)
@@ -2696,17 +2478,12 @@ fn harvest_section_values(
     let section = match at_slot {
         Some(i) => &mut sections[i],
         None => {
-            sections.push(Section {
-                owner: Owner {
-                    key,
-                    part: Part::Value,
-                },
-                replace: Some(sub_range(&atoms[hole], range.clone())),
-                witness: None,
-                notes: Vec::new(),
-                offers: Vec::new(),
-                verdict: Verdict::Offered,
-            });
+            sections.push(Section::new(
+                key,
+                Part::Value,
+                Some(sub_range(&atoms[hole], range.clone())),
+                Verdict::Offered,
+            ));
             sections.last_mut().expect("just pushed")
         }
     };
@@ -3180,6 +2957,25 @@ fn describe_reading(
     }
 }
 
+fn expected_in_parse(
+    catalog: &SyntaxOnlyCatalog<'_>,
+    compiled: &Compiled,
+    input: Input<'_>,
+    at: usize,
+    offset: usize,
+) -> Vec<String> {
+    let fits = |typed: &str, cand: &str| cand.starts_with(typed);
+    let cursor = Cursor {
+        at,
+        offset,
+        fits: &fits,
+    };
+    let Ok(parse) = compiled.parse(input, Some(cursor)) else {
+        return Vec::new();
+    };
+    describe_candidates(catalog, compiled, &parse)
+}
+
 fn expected_in_shape(
     catalog: &SyntaxOnlyCatalog<'_>,
     shape: &SyntaxShape,
@@ -3188,16 +2984,8 @@ fn expected_in_shape(
     at: usize,
 ) -> Vec<String> {
     let compiled = Compiled::for_shape(catalog, shape, None, scope_keys, true, Granularity::Chars);
-    let fits = |typed: &str, cand: &str| cand.starts_with(typed);
-    let cursor = Cursor {
-        at: word.floor_char_boundary(at.min(word.len())),
-        offset: 0,
-        fits: &fits,
-    };
-    let Ok(parse) = compiled.parse(Input::Chars(word), Some(cursor)) else {
-        return Vec::new();
-    };
-    describe_candidates(catalog, &compiled, &parse)
+    let at = word.floor_char_boundary(at.min(word.len()));
+    expected_in_parse(catalog, &compiled, Input::Chars(word), at, 0)
 }
 
 fn expected_in_glued(
@@ -3208,16 +2996,8 @@ fn expected_in_glued(
     at: usize,
 ) -> Vec<String> {
     let compiled = Compiled::for_glued(catalog, &opt.flag, scope_keys, true);
-    let fits = |typed: &str, cand: &str| cand.starts_with(typed);
-    let cursor = Cursor {
-        at: word.floor_char_boundary(at.min(word.len())),
-        offset: 0,
-        fits: &fits,
-    };
-    let Ok(parse) = compiled.parse(Input::Chars(word), Some(cursor)) else {
-        return Vec::new();
-    };
-    describe_candidates(catalog, &compiled, &parse)
+    let at = word.floor_char_boundary(at.min(word.len()));
+    expected_in_parse(catalog, &compiled, Input::Chars(word), at, 0)
 }
 
 fn delegated_command_start_in_words(
@@ -3268,16 +3048,7 @@ fn expected_in_words(
     offset: usize,
 ) -> Vec<String> {
     let compiled = Compiled::for_words(catalog, holes, scope_keys, true);
-    let fits = |typed: &str, cand: &str| cand.starts_with(typed);
-    let cursor = Cursor {
-        at: cursor_word,
-        offset,
-        fits: &fits,
-    };
-    let Ok(parse) = compiled.parse(Input::Words(tail), Some(cursor)) else {
-        return Vec::new();
-    };
-    describe_candidates(catalog, &compiled, &parse)
+    expected_in_parse(catalog, &compiled, Input::Words(tail), cursor_word, offset)
 }
 
 fn describe_candidates(
