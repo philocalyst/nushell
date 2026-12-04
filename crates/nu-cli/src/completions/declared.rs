@@ -151,7 +151,6 @@ impl Catalog for HighlightCatalog<'_> {
 
 /// Syntax-only signature help for a declared extern call at `atoms[hole]`, never running
 /// providers or shell hooks (used by the status line).
-#[allow(dead_code)]
 pub(crate) fn describe_atoms(
     working_set: &StateWorkingSet,
     atoms: &[Atom<'_>],
