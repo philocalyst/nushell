@@ -1489,10 +1489,9 @@ impl<'a, 'b> Reader<'a, 'b> {
                     .any(|(name, _)| is_family_member(name));
                 let has_predeclared_family = self.working_set.delta.scope.iter().any(|frame| {
                     frame.predecls.keys().any(|k| is_family_member(k))
-                        || frame
-                            .overlays
-                            .iter()
-                            .any(|(_, overlay)| overlay.predecls.keys().any(|k| is_family_member(k)))
+                        || frame.overlays.iter().any(|(_, overlay)| {
+                            overlay.predecls.keys().any(|k| is_family_member(k))
+                        })
                 });
                 if self.working_set.find_decl(target).is_none()
                     && !has_family

@@ -2748,7 +2748,9 @@ fn describe_call(
         let at = typed_in_hole.min(value.len());
         if let Some(ev) = scan.at(hole, at) {
             match ev.kind {
-                Kind::Tail { slot } if !(is_leader(view, value) && scan.options_allowed_at_hole) => {
+                Kind::Tail { slot }
+                    if !(is_leader(view, value) && scan.options_allowed_at_hole) =>
+                {
                     if let Some(start) = scan.tail_start() {
                         let pos = &view.positionals[slot];
                         match &pos.shape {
@@ -3339,7 +3341,8 @@ fn describe_delegated_body(
         remaining: Vec::new(),
         description: view.description.clone(),
     });
-    if let Some(mut inner) = describe_call(catalog, atoms, cmd_start, hole, typed_in_hole, depth + 1)
+    if let Some(mut inner) =
+        describe_call(catalog, atoms, cmd_start, hole, typed_in_hole, depth + 1)
     {
         if let Some(body) = body_reading
             && !inner.readings.contains(&body)

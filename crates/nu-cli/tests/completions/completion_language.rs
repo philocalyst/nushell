@@ -819,7 +819,10 @@ fn argv_of_words_rest_completes_across_words() {
     assert_eq!(offered(source, "bar view -"), ["--oneline"]);
     assert_eq!(offered(source, "bar view --oneline "), ["dev", "main"]);
 
-    assert_eq!(offered(source, "bar each "), ["each", "log", "view", "wrap"]);
+    assert_eq!(
+        offered(source, "bar each "),
+        ["each", "log", "view", "wrap"]
+    );
     assert_eq!(offered(source, "bar each log "), ["dev", "main"]);
     assert_eq!(offered(source, "bar each log --"), ["--oneline"]);
     assert_eq!(offered(source, "bar each log --oneline "), ["dev", "main"]);
@@ -874,10 +877,16 @@ fn flags_after_terminator_do_not_break_positionals() {
     };
 
     for cmd in ["gb-after", "gb-before", "gb-between"] {
-        assert_eq!(owners(&format!("{cmd} ")), format!("{cmd} revision,{cmd} file"));
+        assert_eq!(
+            owners(&format!("{cmd} ")),
+            format!("{cmd} revision,{cmd} file")
+        );
         assert_eq!(owners(&format!("{cmd} main ")), format!("{cmd} file"));
         assert_eq!(owners(&format!("{cmd} -- ")), format!("{cmd} file"));
-        assert_eq!(owners(&format!("{cmd} -b ")), format!("{cmd} revision,{cmd} file"));
+        assert_eq!(
+            owners(&format!("{cmd} -b ")),
+            format!("{cmd} revision,{cmd} file")
+        );
         assert_eq!(offered(source, &format!("{cmd} -")), ["--root", "-b"]);
         let live = offered(source, &format!("{cmd} "));
         assert!(

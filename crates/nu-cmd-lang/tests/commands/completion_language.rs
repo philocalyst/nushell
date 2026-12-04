@@ -1254,7 +1254,10 @@ fn rest_parameter_is_allowed_inside_extern_group() {
     };
     let rest_hole = hole(&group.body.branches[1].elements[0]);
     assert!(rest_hole.rest);
-    assert_eq!(rest_hole.name.as_ref().map(|n| n.item.as_str()), Some("files"));
+    assert_eq!(
+        rest_hole.name.as_ref().map(|n| n.item.as_str()),
+        Some("files")
+    );
 
     assert!(has_error(
         &errors("type seq = [(...files: path)]"),

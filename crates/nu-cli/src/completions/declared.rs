@@ -1431,18 +1431,27 @@ mod tests {
             "{:?}",
             working_set.parse_errors
         );
-        engine_state.merge_delta(working_set.render()).expect("merge");
+        engine_state
+            .merge_delta(working_set.render())
+            .expect("merge");
 
         let describe_line = |line: &str| -> CallHelp {
             let mut ws = StateWorkingSet::new(&engine_state);
             let base = ws.next_span_start();
             let block = nu_parser::parse(&mut ws, None, line.as_bytes(), false);
-            let site = cursor::analyze(&ws, &block, Span::new(base, base + line.len()), base + line.len());
+            let site = cursor::analyze(
+                &ws,
+                &block,
+                Span::new(base, base + line.len()),
+                base + line.len(),
+            );
             let (atoms, hole, typed) = match site.wants {
                 Wants::External { head, args } => {
                     cursor::external_atoms(&ws, head, args, base + line.len(), base)
                 }
-                Wants::Arg { call, .. } | Wants::Flag { call, .. } | Wants::FlagValue { call, .. } => {
+                Wants::Arg { call, .. }
+                | Wants::Flag { call, .. }
+                | Wants::FlagValue { call, .. } => {
                     cursor::native_atoms(&ws, call, base + line.len(), base)
                 }
                 other => panic!("unexpected site for `{line}`: {other:?}"),
