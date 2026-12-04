@@ -979,3 +979,21 @@ fn global_options_follow_subcommands() {
             .contains(&"--version".to_owned())
     );
 }
+
+/// Readings are alternatives whatever their order: a parent's options route to its
+/// subcommands whichever reading of the parent declares them.
+#[test]
+fn readings_route_alike_in_any_order() {
+    let info = r#"extern "cargo nextest" [(--help | --version)]"#;
+    let main = r#"extern "cargo nextest" [--color: string@[auto never], ...rest: string@none]"#;
+    for (first, second) in [(info, main), (main, info)] {
+        let shelf = Shelf::of(&format!(
+            "extern cargo [--verbose]\n{first}\n{second}\nextern \"cargo nextest run\" [--release]"
+        ));
+        assert_eq!(shelf.offered("cargo nextest --color never r⌶"), ["run"]);
+        assert_eq!(
+            shelf.offered("cargo nextest --color never run --r⌶"),
+            ["--release"]
+        );
+    }
+}

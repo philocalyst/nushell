@@ -1734,19 +1734,7 @@ pub(crate) fn route<'c, 'w>(
             || root_scan.events.iter().any(|ev| {
                 ev.atom == hole && matches!(ev.kind, Kind::Operand { .. } | Kind::Attached { .. })
             });
-        // Advance past leading options & their operands that precede the first positional.
-        let mut reach = base + 1;
-        for ev in &root_scan.events {
-            if ev.atom >= hole {
-                break;
-            }
-            match ev.kind {
-                Kind::Option { .. } | Kind::Attached { .. } | Kind::Operand { .. } => {
-                    reach = reach.max(ev.atom + 1);
-                }
-                _ => break,
-            }
-        }
+        let reach = options_reach(&root_scan, base + 1, hole);
         if root_spec.is_none() || reach > sub_start {
             root_spec = Some((root, root_scan));
             sub_start = reach;
@@ -1776,7 +1764,6 @@ pub(crate) fn route<'c, 'w>(
     // Values the options of the routes above the call give, for providers' parameters.
     let mut ancestors: Vec<(String, String)> = Vec::new();
     let mut leading = Vec::new();
-    let root = root_spec.as_ref().map(|(root, _)| *root);
     if let Some((root, root_scan)) = root_spec {
         root_cwd = (root.slots().iter().enumerate().rev())
             .find(|(_, sl)| sl.cwd)
@@ -1807,28 +1794,26 @@ pub(crate) fn route<'c, 'w>(
         leading.push((root, root_scan, base + 1..sub_start));
     }
 
-    // Past the options a call of `route` gives before its next word, from `from`: a
-    // subcommand may follow its parent's options (`git config -f x.cfg get`).
-    let parent_of = |route: &[String]| -> Option<&'c Spec> {
-        (family.iter().copied()).find(|s| s.route() == route && !is_section(s))
+    // The readings of the route `route`, its sections aside.
+    let readings_of = |route: &[String]| -> Vec<&'c Spec> {
+        (family.iter().copied())
+            .filter(|s| s.route() == route && !is_section(s))
+            .collect()
+    };
+    // The reading of `route` whose options, from `from`, reach furthest before its next word,
+    // with its scan and where they end: a subcommand may follow its parent's options (`git
+    // config -f x.cfg get`), whichever reading of the parent declares them.
+    let parent_of = |route: &[String], from: usize| -> Option<(&'c Spec, Scan, usize)> {
+        (readings_of(route).into_iter())
+            .map(|parent| {
+                let scan = Scan::of(parent, words, spreads, from, hole);
+                let reach = options_reach(&scan, from, hole);
+                (parent, scan, reach)
+            })
+            .reduce(|best, next| if next.2 > best.2 { next } else { best })
     };
     let past_options = |route: &[String], from: usize| -> usize {
-        let Some(parent) = parent_of(route) else {
-            return from;
-        };
-        let mut next = from;
-        for ev in &Scan::of(parent, words, spreads, from, hole).events {
-            if ev.atom >= hole {
-                break;
-            }
-            match ev.kind {
-                Kind::Option { .. } | Kind::Attached { .. } | Kind::Operand { .. } => {
-                    next = next.max(ev.atom + 1);
-                }
-                _ => break,
-            }
-        }
-        next
+        parent_of(route, from).map_or(from, |(_, _, reach)| reach)
     };
     // Whether `word` names word `k` of `spec`'s route: as spelled, by an alias of the
     // reading it ends (`@alias [neww]`), or by a prefix no sibling shares where the parent
@@ -1840,7 +1825,9 @@ pub(crate) fn route<'c, 'w>(
         {
             return true;
         }
-        let prefixes = parent_of(&route[..k]).is_some_and(|p| p.meta().prefix_match);
+        let prefixes = readings_of(&route[..k])
+            .iter()
+            .any(|p| p.meta().prefix_match);
         if !prefixes || word.is_empty() || !route[k].starts_with(word) {
             return false;
         }
@@ -1923,9 +1910,9 @@ pub(crate) fn route<'c, 'w>(
         let mut at = sub_start;
         for k in 1..words_of_route.len() - 1 {
             route.route_words.push(at);
-            let next = past_options(&words_of_route[..=k], at + 1);
-            if let Some(parent) = parent_of(&words_of_route[..=k]) {
-                let scan = Scan::of(parent, words, spreads, at + 1, hole);
+            let mut next = at + 1;
+            if let Some((parent, scan, reach)) = parent_of(&words_of_route[..=k], at + 1) {
+                next = reach;
                 ancestors.extend(given_by_options(parent, words, &scan, next));
                 leading.push((parent, scan, at + 1..next));
             }
@@ -1939,10 +1926,7 @@ pub(crate) fn route<'c, 'w>(
         .collect();
     // The routes above this one whose options may follow its words (`@global`).
     let parents: Vec<&Spec> = (1..words_of_route.len())
-        .filter_map(|k| match k {
-            1 => root,
-            _ => parent_of(&words_of_route[..k]),
-        })
+        .flat_map(|k| readings_of(&words_of_route[..k]))
         .collect();
     route.readings = (readings.iter())
         .map(|reading| {
@@ -1959,6 +1943,19 @@ pub(crate) fn route<'c, 'w>(
     route.family = family;
     route.ancestors = ancestors;
     Routed::Call(route)
+}
+
+/// Where the options a scan from `from` reads before its first other word end, before `hole`.
+fn options_reach(scan: &Scan, from: usize, hole: usize) -> usize {
+    (scan.events.iter())
+        .take_while(|ev| {
+            ev.atom < hole
+                && matches!(
+                    ev.kind,
+                    Kind::Option { .. } | Kind::Attached { .. } | Kind::Operand { .. }
+                )
+        })
+        .fold(from, |reach, ev| reach.max(ev.atom + 1))
 }
 
 /// `reading` with the flag-keyed sections the line opens, and those sections. A section stays
