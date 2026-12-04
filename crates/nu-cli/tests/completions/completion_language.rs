@@ -761,3 +761,24 @@ fn command_delegation_first_word_offers_commands_and_known_externs() {
     "#;
     assert_eq!(offered(single_lit, "single-lit foo "), ["'{}'"]);
 }
+
+/// A word that could fill an optional positional could as well fill any positional after it, up
+/// to the first that must be written: `git annotate ` offers revisions and files alike.
+#[test]
+fn an_optional_positional_does_not_hide_the_ones_after_it() {
+    let source = "
+        extern annot [(revision: string@[main dev])? file: path]
+        extern ann2 [(rev: string@[main dev])? kind: string@[blob tree]]
+    ";
+    let parts = |line: &str| {
+        run(
+            source,
+            &format!("completion inspect '{line}' | get sections.owner | str join ','"),
+        )
+    };
+    assert_eq!(parts("annot "), "annot revision,annot file");
+    assert_eq!(parts("ann2 "), "ann2 rev,ann2 kind");
+    assert_eq!(offered(source, "ann2 "), ["blob", "dev", "main", "tree"]);
+    // Once the optional one is written, only what comes after it is left.
+    assert_eq!(parts("annot main "), "annot file");
+}

@@ -816,55 +816,70 @@ impl<'a> Router<'a> {
                 if is_leader(view, value) && scan.options_allowed_at_hole {
                     self.answer_options_and_value(cx, at, sections);
                 } else {
-                    let pos = &view.positionals[slot];
-                    let key = view.positional_key(slot);
-                    match &pos.shape {
-                        PosShape::Literal(word) => {
-                            let typed = value.get(..at).unwrap_or("");
-                            let mut sec = Section::new(
-                                key,
-                                Part::Positional,
-                                Some(sub_range(&atoms[hole], whole.clone())),
-                                Verdict::Offered,
-                            );
-                            if !selectors.contains(word) && (cx.fits)(typed, word) {
-                                push_offer(
-                                    &mut sec,
-                                    &atoms[hole],
-                                    &whole,
-                                    word,
-                                    pos.description.clone(),
+                    // A word that could be an optional positional could as well be any one after
+                    // it, up to and including the first that must be written:
+                    // `(revision)? file` offers revisions and files alike. A rest after it is
+                    // only reached once the optional ones are filled, as Nushell reads them.
+                    let mut slots = vec![slot];
+                    while let Some(&last) = slots.last()
+                        && view.positionals[last].kind == PosKind::Optional
+                        && let Some(next) = view.positionals.get(last + 1)
+                        && next.kind != PosKind::Rest
+                        && next.post_terminator == view.positionals[slot].post_terminator
+                    {
+                        slots.push(last + 1);
+                    }
+                    for slot in slots {
+                        let pos = &view.positionals[slot];
+                        let key = view.positional_key(slot);
+                        match &pos.shape {
+                            PosShape::Literal(word) => {
+                                let typed = value.get(..at).unwrap_or("");
+                                let mut sec = Section::new(
+                                    key,
                                     Part::Positional,
+                                    Some(sub_range(&atoms[hole], whole.clone())),
+                                    Verdict::Offered,
+                                );
+                                if !selectors.contains(word) && (cx.fits)(typed, word) {
+                                    push_offer(
+                                        &mut sec,
+                                        &atoms[hole],
+                                        &whole,
+                                        word,
+                                        pos.description.clone(),
+                                        Part::Positional,
+                                    );
+                                }
+                                if sec.offers.is_empty() {
+                                    sec.verdict = Verdict::Empty("no-match");
+                                }
+                                sections.push(sec);
+                            }
+                            PosShape::Single(shape) => {
+                                self.answer_shape(
+                                    cx,
+                                    &key,
+                                    shape,
+                                    Some(&pos.name),
+                                    Some(pos.bind_key()),
+                                    whole.clone(),
+                                    at,
+                                    Part::Positional,
+                                    selectors,
+                                    sections,
                                 );
                             }
-                            if sec.offers.is_empty() {
-                                sec.verdict = Verdict::Empty("no-match");
+                            PosShape::Words(holes) => {
+                                self.answer_words(
+                                    cx,
+                                    &key,
+                                    holes,
+                                    hole..words.len(),
+                                    typed_in_hole,
+                                    sections,
+                                );
                             }
-                            sections.push(sec);
-                        }
-                        PosShape::Single(shape) => {
-                            self.answer_shape(
-                                cx,
-                                &key,
-                                shape,
-                                Some(&pos.name),
-                                Some(pos.bind_key()),
-                                whole,
-                                at,
-                                Part::Positional,
-                                selectors,
-                                sections,
-                            );
-                        }
-                        PosShape::Words(holes) => {
-                            self.answer_words(
-                                cx,
-                                &key,
-                                holes,
-                                hole..words.len(),
-                                typed_in_hole,
-                                sections,
-                            );
                         }
                     }
                 }
