@@ -1915,7 +1915,7 @@ fn route_label(decl: &ExternDecl) -> String {
                     label.push_str(&v.item);
                 }
             }
-            RoutePart::Hole(h) => {
+            RoutePart::Hole { hole: h, .. } => {
                 let name = h.name.as_ref().map_or("_", |n| n.item.as_str());
                 label.push('<');
                 label.push_str(name);

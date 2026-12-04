@@ -1,4 +1,6 @@
-use crate::{CollectionColumns, Completion, Sequence, SequenceBuiltin, Spanned, Type, TypeAliasId};
+use crate::{
+    AttachedCompletion, CollectionColumns, Completion, Sequence, SequenceBuiltin, Type, TypeAliasId,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
 
@@ -141,7 +143,7 @@ pub enum SyntaxShape {
     ExternArgv(String),
 
     /// A shape annotated with a completion `@source` (`string@hosts`, `int@procs.pid`).
-    WithCompletion(Box<SyntaxShape>, Box<Spanned<Completion>>),
+    WithCompletion(Box<SyntaxShape>, Box<AttachedCompletion>),
 }
 
 impl SyntaxShape {
@@ -212,7 +214,7 @@ impl SyntaxShape {
     }
 
     /// The `@source` attached directly to this shape, if any.
-    pub fn completion(&self) -> Option<&Spanned<Completion>> {
+    pub fn completion(&self) -> Option<&AttachedCompletion> {
         match self {
             Self::WithCompletion(_, completion) => Some(completion),
             _ => None,

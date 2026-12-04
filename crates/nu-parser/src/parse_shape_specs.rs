@@ -18,10 +18,10 @@ use crate::{
     parser::parse_value,
 };
 use nu_protocol::{
-    Branch, BuiltinTable, CollectionColumns, Completion, Delegation, Element, ElementKind,
-    FixedColumn, Group, Hole, IntoSpanned, Ledger, LedgerOp, ParseError, Repeat, Sequence,
-    SequenceBuiltin, ShellError, Span, Spanned, SyntaxShape, TableRef, TableSource, Type,
-    TypeAliasId, Value, engine::StateWorkingSet, eval_const::eval_constant,
+    AttachedCompletion, Branch, BuiltinTable, CollectionColumns, Completion, Delegation, Element,
+    ElementKind, FixedColumn, Group, Hole, IntoSpanned, Ledger, LedgerOp, ParseError, Repeat,
+    Sequence, SequenceBuiltin, ShellError, SourceToken, Span, Spanned, SyntaxShape, TableRef,
+    TableSource, Type, TypeAliasId, Value, engine::StateWorkingSet, eval_const::eval_constant,
 };
 use nu_utils::NuCow;
 
@@ -621,12 +621,16 @@ pub(crate) struct Reader<'a, 'b> {
     pub(crate) pos: usize,
 }
 
+type SourceTokens = Vec<(Span, SourceToken)>;
+
 /// A word of a delegation source such as `(command --until [";" "+"] --repeat)`.
 struct SourceWord {
     text: String,
     span: Span,
-    /// The items of a `[ … ]` word.
-    list: Option<Vec<String>>,
+    /// Whether the word was written unquoted and starts with `-` (a form flag like `--until`).
+    is_flag: bool,
+    /// The items and token spans of a `[ … ]` word.
+    list: Option<(Vec<String>, SourceTokens)>,
 }
 
 impl<'a, 'b> Reader<'a, 'b> {
@@ -826,9 +830,11 @@ impl<'a, 'b> Reader<'a, 'b> {
     }
 
     /// The words of the `[ … ]` at the current position, each bare word as written and each
-    /// quoted one unquoted, and past it.
-    pub(crate) fn read_word_list(&mut self) -> Vec<String> {
-        let (inner_end, end) = self.bracket_bounds(self.pos, "]");
+    /// quoted one unquoted, together with the spans of its brackets and words for highlighting.
+    pub(crate) fn read_word_list_spanned(&mut self) -> (Vec<String>, Vec<(Span, SourceToken)>) {
+        let open = self.pos;
+        let (inner_end, end) = self.bracket_bounds(open, "]");
+        let mut tokens = vec![(self.span(open, open + 1), SourceToken::List)];
         self.pos += 1;
         let mut items = vec![];
         loop {
@@ -836,22 +842,35 @@ impl<'a, 'b> Reader<'a, 'b> {
             if self.pos >= inner_end {
                 break;
             }
+            let start = self.pos;
             match self.peek() {
                 Some(b'"' | b'\'' | b'`') => match self.read_quoted() {
-                    Some((text, _, _)) => items.push(text),
+                    Some((text, _, _)) => {
+                        tokens.push((self.span(start, self.pos), SourceToken::String));
+                        items.push(text);
+                    }
                     None => break,
                 },
                 _ => {
-                    let start = self.pos;
                     while self.pos < inner_end && !self.peek().is_some_and(is_separator) {
                         self.pos += 1;
                     }
+                    tokens.push((self.span(start, self.pos), SourceToken::String));
                     items.push(self.text(start, self.pos));
                 }
             }
         }
+        if inner_end < end {
+            tokens.push((self.span(inner_end, end), SourceToken::List));
+        }
         self.pos = end;
-        items
+        (items, tokens)
+    }
+
+    /// The words of the `[ … ]` at the current position, each bare word as written and each
+    /// quoted one unquoted, and past it.
+    pub(crate) fn read_word_list(&mut self) -> Vec<String> {
+        self.read_word_list_spanned().0
     }
 
     /// Parse a type shape and any trailing `@source`.
@@ -882,11 +901,12 @@ impl<'a, 'b> Reader<'a, 'b> {
         let shape = if self.peek() == Some(b'@') {
             let at = self.pos;
             match self.parse_source() {
-                Some(completion) => SyntaxShape::WithCompletion(
+                Some((completion, tokens)) => SyntaxShape::WithCompletion(
                     Box::new(shape),
-                    Box::new(Spanned {
+                    Box::new(AttachedCompletion {
                         item: completion,
                         span: self.span(at, self.pos),
+                        tokens,
                     }),
                 ),
                 None => shape,
@@ -1117,8 +1137,8 @@ impl<'a, 'b> Reader<'a, 'b> {
 
     // --- `@source` parsing ---
 
-    /// What follows `@`.
-    pub(crate) fn parse_source(&mut self) -> Option<Completion> {
+    /// What follows `@`, together with any token spans recorded for syntax highlighting.
+    pub(crate) fn parse_source(&mut self) -> Option<(Completion, Vec<(Span, SourceToken)>)> {
         let at = self.pos;
         self.pos += 1;
         match self.peek() {
@@ -1128,24 +1148,25 @@ impl<'a, 'b> Reader<'a, 'b> {
                 if let Some(end) = self.closing(self.pos)
                     && !(self.src[self.pos..end].iter()).any(|b| matches!(b, b'{' | b'(' | b'$'))
                 {
-                    return Some(Completion::List(NuCow::Owned(self.read_word_list())));
+                    let (words, tokens) = self.read_word_list_spanned();
+                    return Some((Completion::List(NuCow::Owned(words)), tokens));
                 }
                 let end = self.closing_or_report(self.pos, "]");
                 let bytes = self.src[self.pos..end].to_vec();
                 let span = self.span(self.pos, end);
                 self.pos = end;
-                parse_completer(self.working_set, &bytes, span)
+                parse_completer(self.working_set, &bytes, span).map(|c| (c, vec![]))
             }
             Some(b'"' | b'\'' | b'`') => {
                 let start = self.pos;
                 self.read_quoted()?;
                 let bytes = self.src[start..self.pos].to_vec();
                 let span = self.span(start, self.pos);
-                parse_completer(self.working_set, &bytes, span)
+                parse_completer(self.working_set, &bytes, span).map(|c| (c, vec![]))
             }
             Some(b'$') => self.parse_const_source(),
             Some(b'(') => self.parse_delegation(),
-            Some(byte) if is_name_byte(byte) => self.parse_named_source(),
+            Some(byte) if is_name_byte(byte) => self.parse_named_source().map(|c| (c, vec![])),
             _ => {
                 let span = self.span(at, self.pos);
                 self.working_set
@@ -1274,6 +1295,7 @@ impl<'a, 'b> Reader<'a, 'b> {
         let source = TableSource {
             table,
             table_span: name_span,
+            var_id: None,
             column,
             fixed,
         };
@@ -1282,18 +1304,21 @@ impl<'a, 'b> Reader<'a, 'b> {
     }
 
     /// `@$name`, `@$name.column`, `@$name.column(k: v)`: a `const` table.
-    fn parse_const_source(&mut self) -> Option<Completion> {
+    fn parse_const_source(&mut self) -> Option<(Completion, Vec<(Span, SourceToken)>)> {
         let start = self.pos;
         self.pos += 1;
         let (_, name_end) = self.read_name();
         let name = self.src[start..name_end].to_vec();
         let name_span = self.span(start, name_end);
         let (column, fixed) = self.parse_projection();
-        let value = self
-            .working_set
-            .find_variable(&name)
-            .and_then(|var_id| self.working_set.get_variable(var_id).const_val.clone());
-        let Some(value) = value else {
+        let binding = self.working_set.find_variable(&name).and_then(|var_id| {
+            self.working_set
+                .get_variable(var_id)
+                .const_val
+                .clone()
+                .map(|val| (var_id, val))
+        });
+        let Some((var_id, value)) = binding else {
             self.invalid(
                 "Not a constant",
                 "a table source must be known when the declaration is parsed",
@@ -1310,7 +1335,10 @@ impl<'a, 'b> Reader<'a, 'b> {
         {
             let words = vals.iter().map(|val| val.coerce_string()).collect();
             return match words {
-                Ok(words) => Some(Completion::List(NuCow::Owned(words))),
+                Ok(words) => Some((
+                    Completion::List(NuCow::Owned(words)),
+                    vec![(name_span, SourceToken::Variable(var_id))],
+                )),
                 Err(err) => {
                     self.working_set
                         .error(err.wrap(self.working_set, name_span));
@@ -1321,11 +1349,12 @@ impl<'a, 'b> Reader<'a, 'b> {
         let source = TableSource {
             table: TableRef::Const(Box::new(value)),
             table_span: name_span,
+            var_id: Some(var_id),
             column,
             fixed,
         };
         check_columns(self.working_set, &source);
-        Some(Completion::Table(Box::new(source)))
+        Some((Completion::Table(Box::new(source)), vec![]))
     }
 
     /// The words between the parentheses at the current position, whose contents end at
@@ -1339,27 +1368,29 @@ impl<'a, 'b> Reader<'a, 'b> {
                 break;
             }
             let start = self.pos;
-            let (text, list) = match self.peek() {
+            let (text, is_flag, list) = match self.peek() {
                 Some(b'"' | b'\'' | b'`') => match self.read_quoted() {
-                    Some((text, _, _)) => (text, None),
+                    Some((text, _, _)) => (text, false, None),
                     None => break,
                 },
                 Some(b'[') => {
-                    let items = self.read_word_list();
-                    (self.text(start, self.pos), Some(items))
+                    let (items, tokens) = self.read_word_list_spanned();
+                    (self.text(start, self.pos), false, Some((items, tokens)))
                 }
                 _ => {
+                    let starts_dash = self.peek() == Some(b'-');
                     while self.pos < inner_end
                         && !self.peek().is_some_and(|b| b.is_ascii_whitespace())
                     {
                         self.pos += 1;
                     }
-                    (self.text(start, self.pos), None)
+                    (self.text(start, self.pos), starts_dash, None)
                 }
             };
             words.push(SourceWord {
                 text,
                 span: self.span(start, self.pos),
+                is_flag,
                 list,
             });
         }
@@ -1368,7 +1399,7 @@ impl<'a, 'b> Reader<'a, 'b> {
     }
 
     /// `(command …)`, `(argv-of …)`, `(script …)`, `(remote …)`, `(labels …)`.
-    fn parse_delegation(&mut self) -> Option<Completion> {
+    fn parse_delegation(&mut self) -> Option<(Completion, Vec<(Span, SourceToken)>)> {
         let open = self.pos;
         let (inner_end, end) = self.bracket_bounds(open, ")");
         let words = self.read_source_words(inner_end, end);
@@ -1376,6 +1407,16 @@ impl<'a, 'b> Reader<'a, 'b> {
             self.invalid("An empty source", "", open, end, "");
             return None;
         };
+        let mut tokens = vec![(head.span, SourceToken::Keyword)];
+        for word in args {
+            if let Some((_, list_tokens)) = &word.list {
+                tokens.extend_from_slice(list_tokens);
+            } else if word.is_flag {
+                tokens.push((word.span, SourceToken::Flag));
+            } else {
+                tokens.push((word.span, SourceToken::String));
+            }
+        }
         let spanned = |word: &SourceWord| Spanned {
             item: word.text.clone(),
             span: word.span,
@@ -1398,7 +1439,11 @@ impl<'a, 'b> Reader<'a, 'b> {
                     match word.text.as_str() {
                         "--until" => match args.next() {
                             Some(word) => {
-                                until = word.list.clone().unwrap_or_else(|| vec![word.text.clone()])
+                                until = word
+                                    .list
+                                    .as_ref()
+                                    .map(|(items, _)| items.clone())
+                                    .unwrap_or_else(|| vec![word.text.clone()])
                             }
                             None => unexpected(self, word),
                         },
@@ -1502,7 +1547,7 @@ impl<'a, 'b> Reader<'a, 'b> {
                 return None;
             }
         };
-        Some(completion)
+        Some((completion, tokens))
     }
 }
 
@@ -1551,6 +1596,7 @@ pub(crate) fn parse_type_alias_rhs(
     let mut reader = Reader::new(working_set, span);
     let start = reader.pos;
     let mut branches = vec![];
+    let mut pipes = vec![];
     let mut single_unbracketed: Option<SyntaxShape> = None;
 
     loop {
@@ -1613,6 +1659,7 @@ pub(crate) fn parse_type_alias_rhs(
         match reader.peek() {
             Some(b'|') => {
                 single_unbracketed = None;
+                pipes.push(reader.span(reader.pos, reader.pos + 1));
                 reader.pos += 1;
             }
             None => break,
@@ -1633,6 +1680,7 @@ pub(crate) fn parse_type_alias_rhs(
 
     let sequence = Sequence {
         branches,
+        pipes,
         span: seq_span,
     };
     let elements: Vec<Element> = sequence

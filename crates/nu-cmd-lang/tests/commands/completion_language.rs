@@ -578,7 +578,7 @@ fn routes_have_sections_holes_and_types() {
     assert!(state.is_section());
 
     let checkout = extern_decl(&engine_state, "git checkout <branch: string@git-refs.name>");
-    let RoutePart::Hole(branch) = &checkout.route[2] else {
+    let RoutePart::Hole { hole: branch, .. } = &checkout.route[2] else {
         panic!("expected a hole");
     };
     assert_eq!(branch.join_key(), Some("branch"));
@@ -610,7 +610,7 @@ fn a_route_hole_may_fix_columns() {
         &engine_state,
         "git checkout <branch: string@git-refs.name(kind: branch)>",
     );
-    let RoutePart::Hole(branch) = &checkout.route[2] else {
+    let RoutePart::Hole { hole: branch, .. } = &checkout.route[2] else {
         panic!("expected a hole");
     };
     let Some(Completion::Table(source)) = branch.shape.completion().map(|c| &c.item) else {
@@ -620,7 +620,7 @@ fn a_route_hole_may_fix_columns() {
     assert_eq!(source.fixed[0].value.item, "branch");
     assert!(matches!(
         extern_decl(&engine_state, "git switch <mode: string@[fast slow]>").route[2],
-        RoutePart::Hole(_)
+        RoutePart::Hole { .. }
     ));
 
     // A def's name still may not run into its parameters.
@@ -714,7 +714,7 @@ fn quoted_route_name_with_brackets_is_not_treated_as_params_in_name() {
         "#,
     );
     let import = extern_decl(&engine_state, "z import <s: string@[a b]>");
-    assert!(matches!(import.route.get(2), Some(RoutePart::Hole(_))));
+    assert!(matches!(import.route.get(2), Some(RoutePart::Hole { .. })));
 }
 
 #[test]

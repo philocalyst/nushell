@@ -189,6 +189,7 @@ fn shape_at(
                     Completion::Command(decl_id) => Box::new(TableSource {
                         table: TableRef::Provider(*decl_id),
                         table_span: Span::new(completion.span.start + 1, completion.span.end),
+                        var_id: None,
                         column: None,
                         fixed: Vec::new(),
                     }),
@@ -240,7 +241,7 @@ fn route_at(
             RoutePart::Type(id) if id.span.contains(at) => {
                 return Some((Part::Type(id.item), id.span));
             }
-            RoutePart::Hole(hole) => {
+            RoutePart::Hole { hole, .. } => {
                 if let Some(found) = hole_at(hole, at, &[]) {
                     return Some(found);
                 }

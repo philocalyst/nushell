@@ -2607,6 +2607,7 @@ mod tests {
                 elements,
                 span: Span::unknown(),
             }],
+            pipes: vec![],
             span: Span::unknown(),
         }))
     }
@@ -2620,6 +2621,7 @@ mod tests {
                     span: Span::unknown(),
                 })
                 .collect(),
+            pipes: vec![],
             span: Span::unknown(),
         }))
     }
@@ -2634,6 +2636,7 @@ mod tests {
                         span: Span::unknown(),
                     })
                     .collect(),
+                pipes: vec![],
                 span: Span::unknown(),
             },
             repeat,
@@ -2644,9 +2647,11 @@ mod tests {
     fn words_shape(ws: &[&str]) -> SyntaxShape {
         SyntaxShape::WithCompletion(
             Box::new(SyntaxShape::String),
-            Box::new(sp(Completion::List(NuCow::Owned(
-                ws.iter().map(|w| (*w).to_owned()).collect(),
-            )))),
+            Box::new(nu_protocol::AttachedCompletion {
+                item: Completion::List(NuCow::Owned(ws.iter().map(|w| (*w).to_owned()).collect())),
+                span: Span::unknown(),
+                tokens: vec![],
+            }),
         )
     }
 
@@ -2852,12 +2857,17 @@ mod tests {
         );
         let proto = SyntaxShape::WithCompletion(
             Box::new(SyntaxShape::String),
-            Box::new(sp(Completion::Table(Box::new(nu_protocol::TableSource {
-                table: TableRef::Const(Box::new(val)),
-                table_span: Span::unknown(),
-                column: None,
-                fixed: vec![],
-            })))),
+            Box::new(nu_protocol::AttachedCompletion {
+                item: Completion::Table(Box::new(nu_protocol::TableSource {
+                    table: TableRef::Const(Box::new(val)),
+                    table_span: Span::unknown(),
+                    var_id: None,
+                    column: None,
+                    fixed: vec![],
+                })),
+                span: Span::unknown(),
+                tokens: vec![],
+            }),
         );
         let shape = seq(vec![
             hole(Some("proto"), proto),

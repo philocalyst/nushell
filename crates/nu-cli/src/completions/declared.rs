@@ -7,15 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, atomic::AtomicBool};
 
 use nu_completion::{
-    Admission, Answer, Asked, Atom, CallHelp, Catalog, FileReads, Highlights, Provided,
-    RequestKind, Router, SourceKey, Table, World,
+    Admission, Answer, Asked, Atom, CallHelp, Catalog, FileReads, Provided, RequestKind, Router,
+    SourceKey, Table, World,
 };
 use nu_engine::eval_ir_call;
 use nu_parser::cursor::{self, Wants};
 use nu_protocol::{
     BuiltinTable, DeclId, ExternDecl, PipelineData, Signals, Signature, Span, SyntaxShape,
     TypeAliasId, Value,
-    ast::{Block, Expr, Expression, Traverse},
     engine::{EngineState, Stack, StateWorkingSet},
     ir,
 };
@@ -169,49 +168,6 @@ pub(crate) fn describe_atoms(
         world: &World::Local,
     }
     .describe_at(atoms, hole, typed_in_hole)
-}
-
-/// The pieces of the calls in `block` whose commands are declared in the completion language
-/// (or shipped wrappers), and the brackets their sequences pair, by span counted from `base`.
-/// Syntax only: no provider runs, and a call that takes longer than
-/// [`nu_completion::highlight::BUDGET`] is left out.
-pub fn highlight_declared_calls(
-    working_set: &StateWorkingSet,
-    block: &Block,
-    base: usize,
-) -> Highlights {
-    let catalog = HighlightCatalog(working_set);
-    let of_call = |expression: &Expression| -> Vec<Highlights> {
-        let atoms = match &expression.expr {
-            Expr::ExternalCall(head, args) => cursor::external_words(working_set, head, args, base),
-            Expr::Call(call) if working_set.get_decl(call.decl_id).is_known_external() => {
-                cursor::native_words(working_set, call, base)
-            }
-            _ => return Vec::new(),
-        };
-        let declared = (atoms.first().and_then(|head| head.text)).is_some_and(|head| {
-            let bare = head.trim_start_matches('^');
-            working_set.has_extern_family(bare.as_bytes())
-                || working_set.has_extern_family(head_stem(bare).as_bytes())
-        });
-        if !declared {
-            return Vec::new();
-        }
-        let deadline = nu_utils::time::Instant::now() + nu_completion::highlight::BUDGET;
-        nu_completion::highlight(&catalog, &atoms, deadline)
-            .into_iter()
-            .collect()
-    };
-    let mut found = Vec::new();
-    block.flat_map(working_set, &of_call, &mut found);
-    let mut all = Highlights::default();
-    for highlights in found {
-        all.spans.extend(highlights.spans);
-        all.brackets.extend(highlights.brackets);
-    }
-    all.spans.sort_by_key(|h| h.span.start);
-    all.brackets.sort_unstable();
-    all
 }
 
 impl<'a> NuCatalog<'a> {

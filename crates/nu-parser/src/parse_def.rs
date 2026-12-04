@@ -21,8 +21,8 @@ use crate::{
 use itertools::Itertools;
 use nu_protocol::{
     Category, CommandWideCompleter, CustomExample, DeclId, ExternDecl, ExternReading, ExternRule,
-    ExternRuleKind, FromValue, GlobalFlags, ParseError, PositionalArg, RefreshPolicy,
-    Signature, Span, Spanned, SyntaxShape, Type, Value,
+    ExternRuleKind, FromValue, GlobalFlags, ParseError, PositionalArg, RefreshPolicy, Signature,
+    Span, Spanned, SyntaxShape, Type, Value,
     ast::{Argument, AttributeBlock, Call, Expr, Expression, Pipeline},
     category_from_string,
     engine::Command,

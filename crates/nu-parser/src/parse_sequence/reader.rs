@@ -12,12 +12,15 @@ impl Reader<'_, '_> {
     pub(super) fn parse_sequence(&mut self, close: Option<u8>, level: Level) -> Sequence {
         let start = self.pos;
         let mut branches = vec![self.parse_branch(close, level)];
+        let mut pipes = vec![];
         while self.peek() == Some(b'|') {
+            pipes.push(self.span(self.pos, self.pos + 1));
             self.pos += 1;
             branches.push(self.parse_branch(close, level));
         }
         Sequence {
             branches,
+            pipes,
             span: self.span(start, self.pos),
         }
     }
@@ -368,6 +371,7 @@ impl Reader<'_, '_> {
             quoted.map_or(spelling_start, |(start, _)| start - 1),
             quoted.map_or(spelling_end, |(_, end)| end + 1),
         );
+        flag.quoted = quoted.is_some();
         // `"-c:<stream: string>"*`: markers after a quoted spelling.
         if quoted.is_some() && self.peek() == Some(b'*') {
             flag.repeatable = Some(self.span(self.pos, self.pos + 1));
@@ -444,6 +448,7 @@ impl Reader<'_, '_> {
         let mut flag = FlagSpec {
             spelling: vec![],
             span: self.span(start, end),
+            quoted: false,
             short: None,
             negatable: None,
             optional_attached: None,

@@ -320,7 +320,7 @@ impl CallView {
         let mut after_terminator = false;
         for part in &decl.route {
             match part {
-                RoutePart::Hole(hole) => {
+                RoutePart::Hole { hole, .. } => {
                     view.push_positional(catalog, hole, "", false, false);
                 }
                 RoutePart::Terminator(_) => {
@@ -540,6 +540,7 @@ impl CallView {
                     span: flag.span,
                 })],
                 span: flag.span,
+                quoted: false,
                 short: None,
                 negatable: None,
                 optional_attached: None,

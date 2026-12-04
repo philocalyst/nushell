@@ -6,7 +6,10 @@
 //! and family-level attributes. [`Signature`] holds no completion-language fields; `KnownExternal`
 //! projects a [`Signature`] lazily for `help` and `scope commands`.
 
-use crate::{CommandWideCompleter, DeclId, Span, Spanned, SyntaxShape, Type, TypeAliasId, Value};
+use crate::{
+    CommandWideCompleter, Completion, DeclId, Span, Spanned, SyntaxShape, Type, TypeAliasId, Value,
+    VarId,
+};
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf, time::Duration};
 
@@ -17,6 +20,9 @@ use std::{fmt, path::PathBuf, time::Duration};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sequence {
     pub branches: Vec<Branch>,
+    /// Spans of the `|` separators written between consecutive `branches`.
+    #[serde(default)]
+    pub pipes: Vec<Span>,
     pub span: Span,
 }
 
@@ -172,6 +178,9 @@ pub struct FlagSpec {
     pub spelling: Vec<SpellingPart>,
     /// The span of the whole spelling, including any markers.
     pub span: Span,
+    /// Whether the spelling was written inside quotes (`"-c:<stream: string>"`).
+    #[serde(default)]
+    pub quoted: bool,
     /// The short alternative written `(-s)` after a long spelling.
     pub short: Option<Spanned<char>>,
     /// `--[no-]name`: the span of `[no-]`. The flag and its negation override each other.
@@ -663,7 +672,7 @@ pub fn collect_join_keys(elements: &[Element], route: &[RoutePart]) -> Vec<Strin
         });
     }
     for part in route {
-        if let RoutePart::Hole(hole) = part {
+        if let RoutePart::Hole { hole, .. } = part {
             add_hole_keys(hole, &mut keys);
         }
     }
@@ -752,8 +761,8 @@ pub enum RoutePart {
         flag: Spanned<String>,
         value: Option<Spanned<String>>,
     },
-    /// `<name: TYPE>`: a hole in the name.
-    Hole(Hole),
+    /// `<name: TYPE>`: a hole in the name, with `span` covering the angle brackets.
+    Hole { hole: Hole, span: Span },
     /// `--`: the reading after the program's own `--` (`"git checkout --"`).
     Terminator(Span),
 }
@@ -840,10 +849,39 @@ pub struct TableSource {
     pub table: TableRef,
     /// The span of the source's name (`git-refs`, `$tbl`, `hosts`).
     pub table_span: Span,
+    /// Variable ID of the `$const` binding when `table` is [`TableRef::Const`], if known.
+    #[serde(default)]
+    pub var_id: Option<VarId>,
     /// The column offered; without one, the single column, or the column named like the hole.
     pub column: Option<Spanned<String>>,
     /// `(k: v, …)`: columns fixed to a value.
     pub fixed: Vec<FixedColumn>,
+}
+
+/// A token recorded while parsing a `@source` attachment (`@[a b]`, `@(command --until [";"])`,
+/// `@$const`) so syntax flattening reads spans directly from the AST without re-lexing bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SourceToken {
+    /// A form keyword (`command`, `argv-of`, `script`, `remote`, `labels`).
+    Keyword,
+    /// A form flag (`--until`, `--repeat`, `--declare`, `--split`, `--placeholder`).
+    Flag,
+    /// A word inside `@[…]` or an argument inside `@(…)`.
+    String,
+    /// A `[` or `]` bracket of a word list.
+    List,
+    /// A `$const` variable reference.
+    Variable(VarId),
+}
+
+/// A [`Completion`] attached to a [`SyntaxShape`] via `@source`, together with its full span
+/// (starting at `@`) and any inner token spans recorded at parse time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttachedCompletion {
+    pub item: Completion,
+    pub span: Span,
+    #[serde(default)]
+    pub tokens: Vec<(Span, SourceToken)>,
 }
 
 /// Where a [`TableSource`]'s rows come from.

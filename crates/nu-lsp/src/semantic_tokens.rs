@@ -2,9 +2,7 @@ use std::sync::Arc;
 
 use lsp_textdocument::FullTextDocument;
 use lsp_types::{SemanticToken, SemanticTokenType, SemanticTokens, SemanticTokensParams};
-use nu_cli::highlight_declared_calls;
-use nu_completion::{Role, highlight::Value};
-use nu_parser::{FlatShape, flatten_expression};
+use nu_parser::{FlatShape, flatten_block_with_externs, flatten_expression};
 use nu_protocol::{
     Span,
     ast::{Block, Call, Expr, Expression, Traverse},
@@ -42,7 +40,7 @@ fn token_type(token_type: SemanticTokenType) -> u32 {
 ///    operators, sources and back-references
 ///
 /// The pieces of the arguments of calls whose externs are written in the completion language
-/// come from [`declared_tokens`].
+/// come from [`nu_parser::flatten_block_with_externs`].
 fn extract_semantic_tokens_from_expression(
     expr: &Expression,
     working_set: &StateWorkingSet,
@@ -110,6 +108,24 @@ fn language_call(working_set: &StateWorkingSet, call: &Call) -> Option<Option<Sp
     }
 }
 
+/// Map a flattened completion-language shape to its LSP semantic token type.
+fn shape_token_type(shape: &FlatShape) -> Option<SemanticTokenType> {
+    Some(match shape {
+        FlatShape::Flag => SemanticTokenType::PARAMETER,
+        FlatShape::String | FlatShape::Filepath | FlatShape::Directory | FlatShape::Bool => {
+            SemanticTokenType::STRING
+        }
+        FlatShape::Operator | FlatShape::Pipe => SemanticTokenType::OPERATOR,
+        FlatShape::InternalCall(_) | FlatShape::External(_) | FlatShape::Subcommand => {
+            SemanticTokenType::FUNCTION
+        }
+        FlatShape::Keyword => SemanticTokenType::KEYWORD,
+        FlatShape::Variable(_) | FlatShape::Literal => SemanticTokenType::VARIABLE,
+        FlatShape::Int => SemanticTokenType::NUMBER,
+        _ => return None,
+    })
+}
+
 /// The tokens of the parts of the completion language `expr` flattens to, those whose spans
 /// `keep` accepts.
 fn language_tokens(
@@ -120,40 +136,10 @@ fn language_tokens(
     (flatten_expression(working_set, expr).into_iter())
         .filter(|(span, _)| keep(*span))
         .filter_map(|(span, shape)| {
-            let kind = match shape {
-                FlatShape::Flag => SemanticTokenType::PARAMETER,
-                FlatShape::String => SemanticTokenType::STRING,
-                FlatShape::Operator | FlatShape::Pipe => SemanticTokenType::OPERATOR,
-                FlatShape::InternalCall(_) => SemanticTokenType::FUNCTION,
-                FlatShape::Keyword => SemanticTokenType::KEYWORD,
-                FlatShape::Variable(_) | FlatShape::Literal => SemanticTokenType::VARIABLE,
-                _ => return None,
-            };
+            let kind = shape_token_type(&shape)?;
             // A token stays on one line; the parts that span lines are names' gaps.
             let multiline = working_set.get_span_contents(span).contains(&b'\n');
             (!multiline).then(|| (span, token_type(kind)))
-        })
-        .collect()
-}
-
-/// The tokens inside the arguments of calls of declared externs (`ssh bob@host:22`, find's
-/// `( ! -name x )`): commands they run, flags, literals, operators and typed values.
-fn declared_tokens(working_set: &StateWorkingSet, block: &Block) -> Vec<(Span, u32)> {
-    let highlights = highlight_declared_calls(working_set, block, 0);
-    (highlights.spans.into_iter())
-        .map(|piece| {
-            let kind = match piece.role {
-                Role::Command | Role::Subcommand => SemanticTokenType::FUNCTION,
-                Role::Flag => SemanticTokenType::PARAMETER,
-                Role::Keyword => SemanticTokenType::KEYWORD,
-                Role::Operator => SemanticTokenType::OPERATOR,
-                Role::Value(Value::Int) => SemanticTokenType::NUMBER,
-                Role::Value(_) => SemanticTokenType::STRING,
-            };
-            (
-                Span::new(piece.span.start, piece.span.end),
-                token_type(kind),
-            )
         })
         .collect()
 }
@@ -180,7 +166,17 @@ impl LanguageServer {
         let mut results = Vec::new();
         let closure = |e| extract_semantic_tokens_from_expression(e, working_set);
         block.flat_map(working_set, &closure, &mut results);
-        results.extend(declared_tokens(working_set, block));
+        let flattened = flatten_block_with_externs(working_set, block);
+        results.extend(
+            flattened
+                .extern_shapes
+                .into_iter()
+                .filter_map(|(span, shape)| {
+                    let kind = shape_token_type(&shape)?;
+                    let multiline = working_set.get_span_contents(span).contains(&b'\n');
+                    (!multiline).then(|| (span, token_type(kind)))
+                }),
+        );
         // In order, and one token for a piece of text: the first found.
         results.sort_by_key(|(span, _)| span.start);
         let mut seen_to = 0;

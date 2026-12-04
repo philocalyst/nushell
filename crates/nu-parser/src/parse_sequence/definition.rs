@@ -227,7 +227,10 @@ pub(crate) fn parse_route(working_set: &mut StateWorkingSet, span: Span) -> Vec<
                 Some(Element {
                     kind: ElementKind::Hole(hole),
                     ..
-                }) if hole.name.is_some() => route.push(RoutePart::Hole(hole)),
+                }) if hole.name.is_some() => route.push(RoutePart::Hole {
+                    hole,
+                    span: reader.span(start, end),
+                }),
                 _ => {
                     let span = reader.span(start, end);
                     reader.working_set.error(ParseError::InvalidSequence(

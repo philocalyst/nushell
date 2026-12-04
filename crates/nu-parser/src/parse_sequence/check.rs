@@ -277,7 +277,7 @@ pub(crate) fn check_declaration(
                 .map(str::to_string),
         );
         for part in route {
-            if let RoutePart::Hole(hole) = part
+            if let RoutePart::Hole { hole, .. } = part
                 && let Some(key) = hole.join_key()
             {
                 bound.push(key.to_string());
@@ -432,7 +432,7 @@ pub(crate) fn check_route_flags(working_set: &mut StateWorkingSet, route: &[Rout
                     )),
                 }
             }
-            RoutePart::Hole(_) | RoutePart::Terminator(_) => {}
+            RoutePart::Hole { .. } | RoutePart::Terminator(_) => {}
         }
     }
     for (id, flag) in deferred {
@@ -457,17 +457,49 @@ fn is_legacy_completer_signature(sig: &nu_protocol::Signature) -> bool {
         && matches!(first.name.as_str(), "context" | "spans" | "line")
 }
 
+/// Normalize a command head (stripping `^`, directory prefix, and `.exe` extension) so specs like
+/// `/usr/bin/sudo`, `sudo.exe`, or `^find` resolve to their declared family.
+pub(crate) fn head_stem(head: &str) -> &str {
+    let bare = head.trim_start_matches('^');
+    std::path::Path::new(bare)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(bare)
+}
+
 /// Syntax-only [`nu_completion::Catalog`] over a [`StateWorkingSet`], shared by strict extern
 /// call validation and syntax highlighting (never runs providers or looks up worlds).
 pub(crate) struct ParserCatalog<'a>(pub &'a StateWorkingSet<'a>);
 
+impl ParserCatalog<'_> {
+    /// Whether any visible extern family (or shipped fallback) matches `head` or its stem.
+    pub(crate) fn has_family(&self, head: &str) -> bool {
+        let bare = head.trim_start_matches('^');
+        self.0.has_extern_family(bare.as_bytes())
+            || self.0.has_extern_family(head_stem(bare).as_bytes())
+    }
+}
+
 impl nu_completion::Catalog for ParserCatalog<'_> {
     fn family(&self, head: &str) -> Vec<std::sync::Arc<nu_protocol::ExternDecl>> {
-        self.0
-            .extern_family(head.as_bytes())
-            .into_iter()
-            .filter_map(|(_, id)| self.0.get_decl(id).as_extern_arc())
-            .collect()
+        let lookup = |name: &str| -> Vec<std::sync::Arc<nu_protocol::ExternDecl>> {
+            self.0
+                .extern_family(name.as_bytes())
+                .into_iter()
+                .filter_map(|(_, id)| self.0.get_decl(id).as_extern_arc())
+                .collect()
+        };
+        let bare = head.trim_start_matches('^');
+        let exact = lookup(bare);
+        if !exact.is_empty() {
+            return exact;
+        }
+        let stem = head_stem(bare);
+        if stem != bare {
+            lookup(stem)
+        } else {
+            Vec::new()
+        }
     }
 
     fn resolve_type(&self, id: TypeAliasId) -> Option<(String, SyntaxShape)> {

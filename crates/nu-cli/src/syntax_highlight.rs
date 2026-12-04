@@ -16,13 +16,13 @@
 //!   typing `$en` or `1 +` does not flash red on the way to `$env` or `1 + 2`;
 //! * the styles of a configuration and the externals resolved on `PATH` are kept between paints.
 
-use crate::completions::highlight_declared_calls;
 use log::trace;
 use nu_ansi_term::Style;
 use nu_color_config::{get_matching_brackets_style, get_shape_color};
-use nu_completion::{Highlights, Role, highlight::Value};
 use nu_engine::env;
-use nu_parser::{FlatShape, TokenContents, flatten_block, lex, lex_with_delimiter_pairs, parse};
+use nu_parser::{
+    FlatShape, TokenContents, flatten_block_with_externs, lex, lex_with_delimiter_pairs, parse,
+};
 use nu_path::AbsolutePathBuf;
 use nu_protocol::{
     AutoPair, AutoPairsConfig, Config, ParseError, Span,
@@ -204,6 +204,7 @@ impl Slot {
             FlatShape::Signature => Self::Signature,
             FlatShape::String => Self::String,
             FlatShape::StringInterpolation => Self::StringInterpolation,
+            FlatShape::Subcommand => Self::External,
             FlatShape::Table => Self::Table,
             FlatShape::Variable(_) => Self::Variable,
             FlatShape::VarDecl(_) => Self::VarDecl,
@@ -375,7 +376,7 @@ impl Layout {
         line: &str,
         shapes: &[(Span, FlatShape)],
         refinements: &Refinements,
-        declared: &Highlights,
+        declared_brackets: &[(usize, usize)],
         offset: usize,
     ) -> Self {
         // Both ends of a span are moved to a character boundary, so that cutting never panics.
@@ -432,8 +433,6 @@ impl Layout {
             });
         }
 
-        let cut = refine_declared(line, cut, declared, offset);
-
         // Signatures are cut finer, and the brackets of everything that is code are collected.
         let mut segments = Vec::with_capacity(cut.len());
         let mut brackets = Vec::new();
@@ -458,9 +457,13 @@ impl Layout {
             }
         }
         let mut pairs = pair_up(&brackets);
-        let declared_pairs = (declared.brackets.iter())
-            .filter(|(open, close)| line.is_char_boundary(*open) && line.is_char_boundary(*close))
-            .flat_map(|&(open, close)| [(open, close), (close, open)]);
+        let declared_pairs = declared_brackets
+            .iter()
+            .filter_map(|&(open, close)| {
+                Some((open.checked_sub(offset)?, close.checked_sub(offset)?))
+            })
+            .filter(|&(open, close)| line.is_char_boundary(open) && line.is_char_boundary(close))
+            .flat_map(|(open, close)| [(open, close), (close, open)]);
         pairs.extend(declared_pairs);
         pairs.sort_unstable();
         pairs.dedup_by_key(|(at, _)| *at);
@@ -483,95 +486,6 @@ impl Layout {
             let other = self.pairs[found].1;
             Some([at.min(other), at.max(other)])
         })
-    }
-}
-
-/// Cuts the words of `cut` that a call's declared extern reads finer, by the pieces
-/// `declared` says they hold (an option's spelling, the literals and holes of a sequence, a
-/// command another runs). Only plain words are cut: their quotes, and anything the parser
-/// already tells apart, keep their shape.
-fn refine_declared(
-    line: &str,
-    cut: Vec<Segment>,
-    declared: &Highlights,
-    offset: usize,
-) -> Vec<Segment> {
-    if declared.spans.is_empty() {
-        return cut;
-    }
-    let plain = |kind: Kind| {
-        matches!(
-            kind,
-            Kind::Slot(
-                Slot::ExternalArg
-                    | Slot::String
-                    | Slot::RawString
-                    | Slot::Filepath
-                    | Slot::Directory
-                    | Slot::GlobPattern
-                    | Slot::Flag
-                    | Slot::Int
-                    | Slot::Float
-                    | Slot::Bool
-            )
-        )
-    };
-    let mut out = Vec::with_capacity(cut.len() + declared.spans.len() * 2);
-    let mut pieces = declared.spans.iter().peekable();
-    for segment in cut {
-        if !plain(segment.kind) {
-            out.push(segment);
-            continue;
-        }
-        let mut at = segment.start;
-        while let Some(piece) = pieces.next_if(|piece| piece.span.start < segment.end) {
-            let span = &piece.span;
-            let inside = span.start >= at && span.end <= segment.end;
-            if !inside || !line.is_char_boundary(span.start) || !line.is_char_boundary(span.end) {
-                continue;
-            }
-            if span.start > at {
-                out.push(Segment {
-                    start: at,
-                    end: span.start,
-                    kind: segment.kind,
-                });
-            }
-            let kind = match piece.role {
-                // A command another runs is painted as the line's own commands are.
-                Role::Command => Kind::External(Span::new(span.start + offset, span.end + offset)),
-                role => Kind::Slot(slot_of(role)),
-            };
-            out.push(Segment {
-                start: span.start,
-                end: span.end,
-                kind,
-            });
-            at = span.end;
-        }
-        if at < segment.end {
-            out.push(Segment {
-                start: at,
-                end: segment.end,
-                kind: segment.kind,
-            });
-        }
-    }
-    out
-}
-
-/// The slot a piece of a declared call is painted as.
-fn slot_of(role: Role) -> Slot {
-    match role {
-        Role::Command | Role::Subcommand => Slot::External,
-        Role::Flag => Slot::Flag,
-        Role::Keyword => Slot::Keyword,
-        Role::Operator => Slot::Operator,
-        Role::Value(Value::String) => Slot::String,
-        Role::Value(Value::Int) => Slot::Int,
-        Role::Value(Value::Bool) => Slot::Bool,
-        Role::Value(Value::Path) => Slot::Filepath,
-        Role::Value(Value::Directory) => Slot::Directory,
     }
 }
 
@@ -881,17 +795,22 @@ fn parse_highlight_line(engine_state: &EngineState, line: &str) -> ParsedHighlig
     // Color `use` without parse-time-loading modules (the `d` hitch on `use std`).
     working_set.skip_module_load = true;
     let block = parse(&mut working_set, None, line.as_bytes(), false);
-    let shapes = flatten_block(&working_set, &block);
+    let flattened = flatten_block_with_externs(&working_set, &block);
     let global_span_offset = engine_state.next_span_start();
     let refinements = Refinements::of(&working_set, &block);
-    let declared = highlight_declared_calls(&working_set, &block, global_span_offset);
-    let layout = Layout::new(line, &shapes, &refinements, &declared, global_span_offset);
+    let layout = Layout::new(
+        line,
+        &flattened.shapes,
+        &refinements,
+        &flattened.brackets,
+        global_span_offset,
+    );
     ParsedHighlight {
         block,
         errors: working_set.parse_errors.into(),
         skipped_module_load: working_set.skipped_module_load,
         delta: Arc::new(working_set.delta),
-        shapes: Arc::new(shapes),
+        shapes: Arc::new(flattened.shapes),
         layout: Arc::new(layout),
         global_span_offset,
     }
@@ -1631,6 +1550,7 @@ mod tests {
             FlatShape::Signature,
             FlatShape::String,
             FlatShape::StringInterpolation,
+            FlatShape::Subcommand,
             FlatShape::Table,
             FlatShape::Variable(VarId::new(0)),
             FlatShape::VarDecl(VarId::new(0)),
