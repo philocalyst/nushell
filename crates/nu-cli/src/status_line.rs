@@ -286,11 +286,15 @@ impl NuStatusLine {
         if line.trim().is_empty() {
             return (vec![], 0);
         }
-        let word = before_cursor
-            .rsplit(char::is_whitespace)
-            .next()
-            .unwrap_or_default();
-        let mut anchor = pos - word.len();
+        // Under the token being typed: after the space or bracket before it, or on a `|` or `;`
+        // just typed, which the status is then about.
+        let boundary = (before_cursor.char_indices().rev())
+            .find(|&(_, c)| c.is_whitespace() || "|;{([".contains(c));
+        let mut anchor = match boundary {
+            Some((at, '|' | ';')) if at + 1 == pos => at,
+            Some((at, c)) => at + c.len_utf8(),
+            None => 0,
+        };
         let parsed = self.parse_cache.parsed(&self.engine_state, line);
         let offset = parsed.global_span_offset;
         let cursor = offset + pos;
@@ -308,13 +312,7 @@ impl NuStatusLine {
         // The last character typed before the cursor.
         if let Some(search) = typed.checked_sub(1).map(|i| offset + i) {
             if self.config.signature {
-                let (sig, sig_anchor) = self.signature(line, &parsed, &working_set, search, cursor);
-                if !sig.is_empty() {
-                    segments.extend(sig);
-                    if let Some(at) = sig_anchor {
-                        anchor = at;
-                    }
-                }
+                segments.extend(self.signature(line, &parsed, &working_set, search, cursor));
             }
             // What the line gives, once there is nothing more to say about what is being written:
             // a vague type under every word is only more to read past.
@@ -349,44 +347,31 @@ impl NuStatusLine {
         let prompt = crate::NushellPrompt::shared(self.engine_state.prompt_state.clone());
         let row_start = line[..anchor].rfind('\n').map_or(0, |at| at + 1);
         let margin = if row_start == 0 {
+            use reedline::{PromptEditMode, PromptHelixMode, PromptViMode};
             let mode = match self.engine_state.get_config().edit_mode {
-                nu_protocol::EditBindings::Vi => {
-                    reedline::PromptEditMode::Vi(reedline::PromptViMode::Insert)
-                }
-                nu_protocol::EditBindings::Helix => {
-                    reedline::PromptEditMode::Helix(reedline::PromptHelixMode::Insert)
-                }
-                nu_protocol::EditBindings::Emacs => reedline::PromptEditMode::Emacs,
+                nu_protocol::EditBindings::Vi => PromptEditMode::Vi(PromptViMode::Insert),
+                nu_protocol::EditBindings::Helix => PromptEditMode::Helix(PromptHelixMode::Insert),
+                nu_protocol::EditBindings::Emacs => PromptEditMode::Emacs,
             };
-            let combined = format!(
+            format!(
                 "{}{}",
                 prompt.render_prompt_left(),
                 prompt.render_prompt_indicator(mode)
-            );
-            combined
-                .rsplit(['\n', '\r'])
-                .next()
-                .unwrap_or_default()
-                .to_owned()
+            )
         } else {
-            prompt
-                .render_prompt_multiline_indicator()
-                .rsplit(['\n', '\r'])
-                .next()
-                .unwrap_or_default()
-                .to_owned()
+            prompt.render_prompt_multiline_indicator().into_owned()
         };
-        let col = shown_text(&margin).width() + shown_text(&line[row_start..anchor]).width();
-        let cols = usize::from(self.columns);
-        if cols > 0 && col >= cols {
-            col % cols
-        } else {
-            col
-        }
+        // Only the prompt's last row is beside the buffer.
+        let margin = margin.rsplit(['\n', '\r']).next().unwrap_or_default();
+        let column = shown_text(margin).width() + shown_text(&line[row_start..anchor]).width();
+        // A row longer than the screen goes on below, where its column starts over.
+        column
+            .checked_rem(usize::from(self.columns))
+            .unwrap_or(column)
     }
 
     /// The signature of the call around `search`, with the parameter at
-    /// `cursor` in the active style, and an optional line-byte anchor override.
+    /// `cursor` in the active style.
     fn signature(
         &self,
         line: &str,
@@ -394,12 +379,12 @@ impl NuStatusLine {
         working_set: &StateWorkingSet,
         search: usize,
         cursor: usize,
-    ) -> (Vec<(Style, String)>, Option<usize>) {
+    ) -> Vec<(Style, String)> {
         let block = &parsed.block;
         let offset = parsed.global_span_offset;
         // A command declared in the completion language reads as its readings do.
-        if let Some((help, anchor)) = extern_help(line, parsed, working_set, cursor) {
-            return (self.extern_signature(&help, working_set, false), anchor);
+        if let Some(help) = extern_help(line, parsed, working_set, cursor) {
+            return self.extern_signature(&help, working_set, false);
         }
         let active = find_active_call(block, working_set, search, true);
         // A program that runs is the command being typed where it is the innermost one, and it
@@ -418,22 +403,17 @@ impl NuStatusLine {
                 )
         });
         if external.is_some() {
-            return (vec![], None);
+            return vec![];
         }
         // After a `|` what comes next is still to be chosen, and what it will be given says what
         // it can be.
         let before_cursor = &line[..cursor - offset];
         let typed = before_cursor.trim_end();
         if typed.ends_with('|') && !typed.ends_with("||") {
-            let anchor = if before_cursor.ends_with(char::is_whitespace) {
-                None
-            } else {
-                Some(search.saturating_sub(offset))
-            };
-            return (self.handed_on(block, working_set, search), anchor);
+            return self.handed_on(block, working_set, search);
         }
         let Some(active) = active else {
-            return (vec![], None);
+            return vec![];
         };
         let decl = working_set.get_decl(active.call.decl_id);
         // An extern never falls back to its lazily projected `Signature`: show its readings on
@@ -447,13 +427,10 @@ impl NuStatusLine {
                 if let Some(help) = describe_atoms(working_set, &atoms, hole, 0)
                     .filter(|help| !help.readings.is_empty())
                 {
-                    return (
-                        self.extern_signature(&help, working_set, true),
-                        Some(active.call.head.start.saturating_sub(offset)),
-                    );
+                    return self.extern_signature(&help, working_set, true);
                 }
             }
-            return (vec![], None);
+            return vec![];
         }
         let signature = decl.signature();
         let label = SignatureLabel::new(&signature);
@@ -476,7 +453,6 @@ impl NuStatusLine {
             });
         let in_flag = active.in_flag(working_set, cursor) || typing_flag;
         let in_head = active.in_head && cursor <= active.call.head.end;
-        let head_anchor = in_head.then(|| active.call.head.start.saturating_sub(offset));
 
         // A flag says what its value takes; the name of it is right above, and one that is still
         // being typed is the completions' to name.
@@ -484,10 +460,10 @@ impl NuStatusLine {
             let Some((_, Some(ty), description)) =
                 flag_at(active.call, working_set, &signature, cursor)
             else {
-                return (vec![], None);
+                return vec![];
             };
             let segments = type_parts(&ty, self.styles.types, self.styles.active);
-            return (self.described(segments, description), None);
+            return self.described(segments, description);
         }
 
         // In a condition, what it lets through so far.
@@ -495,14 +471,14 @@ impl NuStatusLine {
             && (active.positional_at(cursor))
                 .is_some_and(|arg| matches!(arg.expr, Expr::RowCondition(_)))
         {
-            return (self.rows_that_pass(block, working_set, cursor), None);
+            return self.rows_that_pass(block, working_set, cursor);
         }
 
         let index = active.positionals_before(cursor);
         if !in_head {
             match active.positional_at(cursor).map(|arg| &arg.expr) {
                 // A keyword that is written says no more than the line does.
-                Some(Expr::Keyword(_)) => return (vec![], None),
+                Some(Expr::Keyword(_)) => return vec![],
                 // In a closure, what it is given, which its body is written from; once it is
                 // closed, what comes of the call is said instead.
                 Some(Expr::Closure(_) | Expr::Block(_))
@@ -511,19 +487,19 @@ impl NuStatusLine {
                         !closed || cursor < arg.span.end
                     }) =>
                 {
-                    return (self.given_to_closure(active.call, block, working_set), None);
+                    return self.given_to_closure(active.call, block, working_set);
                 }
-                Some(Expr::Closure(_) | Expr::Block(_)) => return (vec![], None),
+                Some(Expr::Closure(_) | Expr::Block(_)) => return vec![],
                 _ => {}
             }
             // Past the first of a list of them, the next is for the same as the last.
             let fixed = signature.required_positional.len() + signature.optional_positional.len();
             if index > fixed {
-                return (vec![], None);
+                return vec![];
             }
         }
         let Some(first) = label.positional_part(if in_head { 0 } else { index }) else {
-            return (vec![], None);
+            return vec![];
         };
         // What the parameter being typed takes and is for, which a preview need not list.
         let parameter = (!in_head)
@@ -571,7 +547,7 @@ impl NuStatusLine {
             budget,
             self.styles.text,
         ));
-        (segments, head_anchor)
+        segments
     }
 
     /// The signature of an `extern` call from what its readings expect at the cursor: the slot
@@ -621,6 +597,12 @@ impl NuStatusLine {
             segments.push((self.styles.active, close.to_owned()));
             segments
         };
+        // While the name is being typed nothing of what follows is active yet.
+        let active = if in_head {
+            self.styles.text
+        } else {
+            self.styles.active
+        };
         let plain_parts = |parts: &[Segments]| -> String {
             parts
                 .iter()
@@ -662,23 +644,12 @@ impl NuStatusLine {
                     expected,
                     description,
                 } => {
-                    let style = if in_head {
-                        self.styles.text
-                    } else {
-                        self.styles.active
-                    };
-                    let mut segments = vec![(style, format!("{slot_name}: "))];
-                    segments.extend(type_parts(&expected.join(" | "), self.styles.types, style));
+                    let mut segments = vec![(active, format!("{slot_name}: "))];
+                    segments.extend(type_parts(&expected.join(" | "), self.styles.types, active));
                     (vec![segments], description.clone())
                 }
                 ActiveSlot::Subcommand { choices } if !choices.is_empty() => {
-                    let choices = choices.join(" | ");
-                    let style = if in_head {
-                        self.styles.text
-                    } else {
-                        self.styles.active
-                    };
-                    (vec![vec![(style, choices)]], None)
+                    (vec![vec![(active, choices.join(" | "))]], None)
                 }
                 // Nothing is left to write in order, so what is left are its options.
                 ActiveSlot::None | ActiveSlot::OptionName if reading.remaining.is_empty() => {
@@ -1095,7 +1066,7 @@ fn extern_help(
     parsed: &ParsedHighlight,
     working_set: &StateWorkingSet,
     cursor: usize,
-) -> Option<(CallHelp, Option<usize>)> {
+) -> Option<CallHelp> {
     let base = parsed.global_span_offset;
     let file = Span::new(base, base + line.len());
     let (atoms, hole, typed) = match cursor::analyze(working_set, &parsed.block, file, cursor).wants
@@ -1109,13 +1080,7 @@ fn extern_help(
         }
         _ => return None,
     };
-    let anchor = atoms
-        .get(hole)
-        .filter(|atom| !atom.span.is_empty())
-        .map(|atom| atom.span.start.saturating_sub(base));
-    let help = describe_atoms(working_set, &atoms, hole, typed)
-        .filter(|help| !help.readings.is_empty())?;
-    Some((help, anchor))
+    describe_atoms(working_set, &atoms, hole, typed).filter(|help| !help.readings.is_empty())
 }
 
 /// The pipeline element at `cursor` in `block`, when something is piped into it, with the text of
