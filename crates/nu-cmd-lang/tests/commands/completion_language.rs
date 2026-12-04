@@ -902,8 +902,8 @@ fn def_rejects_the_completion_language() {
 }
 
 #[test]
-fn extern_strict_rejects_spellings_it_cannot_check() {
-    assert!(!errors("extern --strict tool [-exec]").is_empty());
+fn extern_strict_accepts_completion_language_spellings() {
+    assert!(errors("extern --strict tool [-exec: string@(command --until [';']), --[no-]color, -I<dir>: directory, /MIR, +x]").is_empty());
     assert!(errors("extern --strict tool [--verbose(-v), -n: int]").is_empty());
 }
 
@@ -1226,11 +1226,16 @@ fn bare_providers_and_providers_in_types_are_bound() {
         def panes [socket: string] { [] }
         type target = [session: string@panes.session]
     ";
-    assert!(unbound(&format!(
+    // Legacy `[context: string]` custom completers are allowed on any extern.
+    assert!(!unbound(&format!(
         "{providers} extern tool [--mode: string@comp, -v*]"
     )));
     assert!(!unbound(&format!(
         "{providers} extern plain [--mode: string@comp]"
+    )));
+    // Non-legacy provider parameters must be bound on any extern.
+    assert!(unbound(&format!(
+        "{providers} extern tool [--mode: string@panes, -v*]"
     )));
     assert!(unbound(&format!("{providers} extern tmux [-t: target]")));
     assert!(!unbound(&format!(

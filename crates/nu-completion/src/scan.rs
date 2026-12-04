@@ -532,7 +532,7 @@ fn spelled(view: &CallView, catalog: &dyn Catalog, s: &str) -> Option<Spelled> {
     {
         return Some(found);
     }
-    if s.starts_with("--") {
+    if !s.starts_with('-') || s.starts_with("--") {
         return None;
     }
     spelled_cluster(view, s, 1)

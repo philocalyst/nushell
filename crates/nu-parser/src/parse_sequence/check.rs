@@ -284,19 +284,20 @@ pub(crate) fn check_declaration(
             }
         }
         // The providers of the declaration, of the types it reaches (whose holes bind them
-        // too), and its bare `@name`s when it is written in the completion language (else they
-        // are custom completers, handed the line).
-        let mut providers: Vec<(DeclId, Span)> = (declaration.sources.iter())
+        // too), and its bare `@name`s (skipping legacy `[context: string, pos?: int]` custom
+        // completers which receive the raw line context).
+        let mut providers: Vec<(DeclId, Span, bool)> = (declaration.sources.iter())
             .filter_map(|(source, span)| match source.table {
-                TableRef::Provider(decl_id) => Some((decl_id, *span)),
+                TableRef::Provider(decl_id) => Some((decl_id, *span, false)),
                 _ => None,
             })
             .collect();
-        let in_language = route.iter().any(|part| !matches!(part, RoutePart::Word(_)))
-            || (elements.iter()).any(|element| element_uses_language(working_set, element));
-        if in_language {
-            providers.extend(declaration.providers.iter().copied());
-        }
+        providers.extend(
+            declaration
+                .providers
+                .iter()
+                .map(|&(decl_id, span)| (decl_id, span, true)),
+        );
         let mut reached: Vec<TypeAliasId> = declaration.aliases.clone();
         let mut seen = std::collections::HashSet::new();
         while let Some(id) = reached.pop() {
@@ -314,7 +315,7 @@ pub(crate) fn check_declaration(
             );
             providers.extend((inner.sources.iter()).filter_map(
                 |(source, span)| match source.table {
-                    TableRef::Provider(decl_id) => Some((decl_id, *span)),
+                    TableRef::Provider(decl_id) => Some((decl_id, *span, false)),
                     _ => None,
                 },
             ));
@@ -322,13 +323,16 @@ pub(crate) fn check_declaration(
                 inner
                     .providers
                     .iter()
-                    .map(|(decl_id, span)| (*decl_id, *span)),
+                    .map(|(decl_id, span)| (*decl_id, *span, true)),
             );
             reached.extend(inner.aliases.iter().copied());
         }
-        for (decl_id, span) in providers {
+        for (decl_id, span, is_bare) in providers {
             let decl = working_set.get_decl(decl_id);
             let signature = decl.signature();
+            if is_bare && is_legacy_completer_signature(&signature) {
+                continue;
+            }
             // Each parameter the provider requires, with the names it may be bound by; an
             // optional one (`file?`, a flag, a rest) may stay unbound.
             let parameters = (signature.required_positional.iter())
@@ -439,85 +443,43 @@ pub(crate) fn check_route_flags(working_set: &mut StateWorkingSet, route: &[Rout
     }
 }
 
-/// Whether an `extern` uses completion-language features beyond a classic signature.
-pub fn uses_completion_language(
-    working_set: &StateWorkingSet,
-    decl: &nu_protocol::ExternDecl,
-) -> bool {
-    decl.readings.len() > 1
-        || (decl.route.iter()).any(|part| !matches!(part, RoutePart::Word(_)))
-        || !decl.aliases.is_empty()
-        || decl.prefix
-        || decl.no_terminator
-        || decl.global.is_any()
-        || decl.expand.is_some()
-        || decl.bundle
-        || decl.readings.iter().any(|reading| {
-            !reading.rules.is_empty()
-                || !reading.last_wins.is_empty()
-                || reading
-                    .elements
-                    .iter()
-                    .any(|element| element_uses_language(working_set, element))
-        })
-}
-
-pub(crate) fn element_uses_language(working_set: &StateWorkingSet, element: &Element) -> bool {
-    match &element.kind {
-        ElementKind::Hole(hole) => shape_uses_language(working_set, &hole.shape),
-        ElementKind::Flag(flag) => {
-            let text = flag.leading_text();
-            let classic = match text.strip_prefix("--") {
-                Some(long) => !long.is_empty(),
-                None => text.starts_with('-') && text.chars().count() == 2,
-            };
-            !classic
-                || flag.is_glued()
-                || flag.negatable.is_some()
-                || flag.optional_attached.is_some()
-                || flag.repeatable.is_some()
-                || match &flag.value {
-                    FlagValue::Switch => false,
-                    FlagValue::Value(ty) => shape_uses_language(working_set, &ty.item),
-                    FlagValue::Glued { .. } | FlagValue::Variadic(_) | FlagValue::Words(_) => true,
-                }
-        }
-        ElementKind::Literal(_)
-        | ElementKind::Group(_)
-        | ElementKind::BackRef(_)
-        | ElementKind::Terminator => true,
+/// True when `sig` is a legacy custom completer (`[context: string, position?: int]`) rather
+/// than a completion-language provider whose parameters bind to the extern's own slots.
+fn is_legacy_completer_signature(sig: &nu_protocol::Signature) -> bool {
+    if sig.named.iter().any(|f| f.long != "help") {
+        return false;
     }
+    let Some(first) = sig.required_positional.first() else {
+        return false;
+    };
+    matches!(first.shape, SyntaxShape::String | SyntaxShape::Any)
+        && sig.required_positional.len() <= 2
+        && matches!(first.name.as_str(), "context" | "spans" | "line")
 }
 
-fn shape_uses_language(working_set: &StateWorkingSet, shape: &SyntaxShape) -> bool {
-    let mut seen = Vec::new();
-    shape_uses_language_inner(working_set, shape, &mut seen)
-}
+/// Syntax-only [`nu_completion::Catalog`] over a [`StateWorkingSet`], shared by strict extern
+/// call validation and syntax highlighting (never runs providers or looks up worlds).
+pub(crate) struct ParserCatalog<'a>(pub &'a StateWorkingSet<'a>);
 
-fn shape_uses_language_inner(
-    working_set: &StateWorkingSet,
-    shape: &SyntaxShape,
-    seen: &mut Vec<TypeAliasId>,
-) -> bool {
-    match shape {
-        SyntaxShape::WithCompletion(inner, completion) => {
-            matches!(
-                completion.item,
-                Completion::Table(_) | Completion::Delegation(_) | Completion::Ledger(_)
-            ) || shape_uses_language_inner(working_set, inner, seen)
-        }
-        SyntaxShape::TypeRef(id) => {
-            if seen.contains(id) {
-                return true;
-            }
-            seen.push(*id);
-            shape_uses_language_inner(working_set, &working_set.get_type_alias(*id).shape, seen)
-        }
-        SyntaxShape::Sequence(_) | SyntaxShape::SequenceBuiltin(_) | SyntaxShape::ExternArgv(_) => {
-            true
-        }
-        SyntaxShape::List(inner) => !matches!(inner.as_ref(), SyntaxShape::Any),
-        SyntaxShape::Record(fields) => !fields.is_empty(),
-        _ => false,
+impl nu_completion::Catalog for ParserCatalog<'_> {
+    fn family(&self, head: &str) -> Vec<std::sync::Arc<nu_protocol::ExternDecl>> {
+        self.0
+            .extern_family(head.as_bytes())
+            .into_iter()
+            .filter_map(|(_, id)| self.0.get_decl(id).as_extern_arc())
+            .collect()
+    }
+
+    fn resolve_type(&self, id: TypeAliasId) -> Option<(String, SyntaxShape)> {
+        let alias = self.0.get_type_alias(id);
+        Some((alias.name.clone(), alias.shape.clone()))
+    }
+
+    fn type_sections(&self, id: TypeAliasId) -> Vec<std::sync::Arc<nu_protocol::ExternDecl>> {
+        self.0
+            .type_sections(id)
+            .into_iter()
+            .filter_map(|decl_id| self.0.get_decl(decl_id).as_extern_arc())
+            .collect()
     }
 }

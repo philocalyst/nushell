@@ -4,7 +4,7 @@ use lsp_textdocument::FullTextDocument;
 use lsp_types::{SemanticToken, SemanticTokenType, SemanticTokens, SemanticTokensParams};
 use nu_cli::highlight_declared_calls;
 use nu_completion::{Role, highlight::Value};
-use nu_parser::{FlatShape, flatten_expression, uses_completion_language};
+use nu_parser::{FlatShape, flatten_expression};
 use nu_protocol::{
     Span,
     ast::{Block, Call, Expr, Expression, Traverse},
@@ -87,10 +87,7 @@ fn language_call(working_set: &StateWorkingSet, call: &Call) -> Option<Option<Sp
     match name.strip_prefix("export ").unwrap_or(name) {
         "extern" => call
             .positional_iter()
-            .any(|e| match &e.expr {
-                Expr::ExternSignature(decl) => uses_completion_language(working_set, decl),
-                _ => false,
-            })
+            .any(|e| matches!(&e.expr, Expr::ExternSignature(_)))
             .then(|| {
                 call.positional_iter()
                     .find(|e| matches!(e.expr, Expr::Block(_) | Expr::Closure(_)))
@@ -281,8 +278,9 @@ mod tests {
         );
     }
 
-    /// The attributes of a language extern are tokenized (`@expand` and the provider it names are
-    /// functions); a classic extern and a plain type alias are left to the editor's grammar.
+    /// Attributes and all `extern` declarations are tokenized uniformly (`@expand` and the
+    /// provider it names are functions, route names strings, flags parameters); a plain type
+    /// alias stays out of completion-language highlighting.
     #[test]
     fn semantic_token_language_attributes() {
         let (client_connection, _recv) = initialize_language_server(None, None);
@@ -302,7 +300,10 @@ mod tests {
                 1, 1, 6, 0, 0,
                 0, 7, 4, 0, 0,
                 1, 7, 3, 2, 0,
-                0, 5, 3, 1, 0
+                0, 5, 3, 1, 0,
+                1, 7, 5, 2, 0,
+                0, 7, 6, 1, 0,
+                0, 7, 2, 1, 0
             ]})
         );
     }

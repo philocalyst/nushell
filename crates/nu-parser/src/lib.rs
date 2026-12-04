@@ -39,7 +39,6 @@ pub use lex::{
 pub use lite_parser::{LiteBlock, LiteCommand, lite_parse};
 pub use nu_protocol::parser_path::*;
 pub use parse_keywords::*;
-pub use parse_sequence::uses_completion_language;
 pub use parse_shape_specs::{BUILTIN_TYPE_NAMES, table_columns, table_named};
 
 pub use parser::{

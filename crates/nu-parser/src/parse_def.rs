@@ -21,7 +21,7 @@ use crate::{
 use itertools::Itertools;
 use nu_protocol::{
     Category, CommandWideCompleter, CustomExample, DeclId, ExternDecl, ExternReading, ExternRule,
-    ExternRuleKind, FlagValue, FromValue, GlobalFlags, ParseError, PositionalArg, RefreshPolicy,
+    ExternRuleKind, FromValue, GlobalFlags, ParseError, PositionalArg, RefreshPolicy,
     Signature, Span, Spanned, SyntaxShape, Type, Value,
     ast::{Argument, AttributeBlock, Call, Expr, Expression, Pipeline},
     category_from_string,
@@ -931,9 +931,6 @@ fn parse_extern_inner(
                 check_route_flags(working_set, &decl.route);
                 if let Some(reading) = decl.readings.first() {
                     check_declaration(working_set, &reading.elements, Some(&decl.route));
-                    if strict {
-                        check_strict(working_set, reading);
-                    }
                 }
 
                 let mut attr_sig = Signature::new(external_name);
@@ -1388,26 +1385,6 @@ fn canonical_declared_flags(
                 })
         })
         .collect()
-}
-
-/// `extern --strict` rejects flags its signature doesn't declare, and only classic spellings
-/// are declared there, so a strict extern can't use the others.
-fn check_strict(working_set: &mut StateWorkingSet, reading: &ExternReading) {
-    for flag in reading.flags() {
-        let classic = flag.leading_text().starts_with("--")
-            || flag.leading_text().chars().count() == 2 && flag.leading_text().starts_with('-');
-        let simple = !flag.is_glued()
-            && flag.optional_attached.is_none()
-            && matches!(flag.value, FlagValue::Switch | FlagValue::Value(_));
-        if !(classic && simple) {
-            working_set.error(ParseError::LabeledErrorWithHelp {
-                error: "`extern --strict` can't check this flag".into(),
-                label: "a spelling Nushell's call parser doesn't read".into(),
-                help: "drop `--strict`, or spell the flag `--long(-s): T`".into(),
-                span: flag.span,
-            });
-        }
-    }
 }
 
 /// The policy an `@refresh` attribute gives: the record `attr refresh` returns, with `when`

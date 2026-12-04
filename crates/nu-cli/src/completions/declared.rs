@@ -1015,7 +1015,12 @@ pub(crate) fn suggestions_from_answer(
                         continue;
                     }
                     let (value, display_override, span, match_text) = if offer.raw_custom {
-                        (offer.value.clone(), None, token_span, offer.value.clone())
+                        let span = if offer.replace.start <= token_span.start + 1 {
+                            token_span
+                        } else {
+                            reedline::Span::new(offer.replace.start, offer.replace.end)
+                        };
+                        (offer.value.clone(), None, span, offer.value.clone())
                     } else {
                         let span = reedline::Span::new(offer.replace.start, offer.replace.end);
                         let match_text = if span == token_span && offer.value != offer.insert {

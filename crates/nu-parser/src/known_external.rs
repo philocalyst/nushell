@@ -3,7 +3,7 @@ use nu_engine::{ClosureEvalOnce, command_prelude::*};
 use nu_protocol::{
     Category, CustomExample, ExternDecl, OutDest, SyntaxShape,
     engine::{self, CallImpl, Closure, CommandType, Redirection},
-    ir::{self, DataSlice},
+    ir,
     shell_error::eval_block_with_input::EvalBlockWithInputError,
 };
 
@@ -266,62 +266,18 @@ fn ir_call_to_extern_call(
         extern_call.add_positional(stack, call.head, Value::string(*name, call.head));
     }
 
-    // Add the arguments, reformatting named arguments into string positionals
+    // Known externals parse every argument verbatim as Unknown/Spread (like `^cmd`), so
+    // `ir::Call` only carries positional/spread arguments to forward untouched.
     for index in 0..call.args_len {
         match &call.arguments(stack)[index] {
-            engine::Argument::Flag {
-                data,
-                name,
-                short,
-                span,
-            } => {
-                let name_arg = engine::Argument::Positional {
-                    span: *span,
-                    val: Value::string(known_external_option_name(data, *name, *short), *span),
-                };
-                extern_call.add_argument(stack, name_arg);
-            }
-            engine::Argument::Named {
-                data,
-                name,
-                short,
-                span,
-                val,
-                ..
-            } => {
-                let name_arg = engine::Argument::Positional {
-                    span: *span,
-                    val: Value::string(known_external_option_name(data, *name, *short), *span),
-                };
-                let val_arg = engine::Argument::Positional {
-                    span: *span,
-                    val: val.clone(),
-                };
-                extern_call.add_argument(stack, name_arg);
-                extern_call.add_argument(stack, val_arg);
-            }
             a @ (engine::Argument::Positional { .. }
             | engine::Argument::Spread { .. }
             | engine::Argument::ParserInfo { .. }) => {
-                let argument = a.clone();
-                extern_call.add_argument(stack, argument);
+                extern_call.add_argument(stack, a.clone());
             }
+            engine::Argument::Flag { .. } | engine::Argument::Named { .. } => {}
         }
     }
 
     Ok(extern_call.finish())
-}
-
-fn known_external_option_name(data: &[u8], name: DataSlice, short: DataSlice) -> String {
-    if !data[name].is_empty() {
-        format!(
-            "--{}",
-            std::str::from_utf8(&data[name]).expect("invalid utf-8 in flag name")
-        )
-    } else {
-        format!(
-            "-{}",
-            std::str::from_utf8(&data[short]).expect("invalid utf-8 in flag short name")
-        )
-    }
 }
