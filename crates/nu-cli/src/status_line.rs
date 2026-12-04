@@ -8,7 +8,7 @@
 use crate::{
     completions::{
         catch_completion_panic, condition,
-        declared::{HighlightCatalog, describe_atoms},
+        declared::{HighlightCatalog, answer_line, describe_atoms},
         evaluate_text, failure_of,
         host::BgQueue,
         rank::damerau_levenshtein,
@@ -19,7 +19,7 @@ use crate::{
 };
 use nu_ansi_term::{Color, Style};
 use nu_color_config::StyleComputer;
-use nu_completion::{ActiveSlot, Atom, CallHelp, Catalog, SlotSummary, call_view};
+use nu_completion::{ActiveSlot, Atom, CallHelp, Catalog, Part, SlotSummary, Verdict, call_view};
 use nu_parser::{
     FlatShape, TokenContents,
     cursor::{self, Wants, find_flag, pending_flag_value},
@@ -82,6 +82,8 @@ pub(crate) struct NuStatusLine {
     trials: OffThePaint<String>,
     /// How many rows a pipeline gives, for what a condition lets through.
     counts: OffThePaint<usize>,
+    /// How the slot a line ends at stands: how many values it has to choose from, or none.
+    choices: OffThePaint<String>,
     /// What the last condition to run let through, for the pipeline before it: `(input, passed,
     /// of)`. It stays, dimmed, while the condition is being written and does not run.
     passed: Mutex<Option<(String, usize, usize)>>,
@@ -166,6 +168,22 @@ fn count_of(engine_state: &EngineState, stack: &Stack, text: &str) -> Option<usi
         Value::List { vals, .. } => vals.len(),
         _ => 1,
     })
+}
+
+/// How the slot `text` ends at stands, once its sources have answered: how many values it has to
+/// choose from, or that it has none. Nothing for a slot that takes what is written, or options.
+fn choices_at(engine_state: &EngineState, stack: &Stack, text: &str) -> Option<String> {
+    let answer = answer_line(engine_state, stack, text, text.len())?;
+    let values: Vec<_> = (answer.sections.iter())
+        .filter(|section| matches!(section.owner.part, Part::Positional | Part::Value))
+        .collect();
+    let offered: usize = values.iter().map(|section| section.offers.len()).sum();
+    if offered > 0 {
+        return Some(format!("· {offered} to choose from"));
+    }
+    (!values.is_empty()
+        && (values.iter()).all(|section| matches!(section.verdict, Verdict::Empty(_))))
+    .then(|| "· none to choose from".to_owned())
 }
 
 /// Why the pipeline `text` fails.
@@ -259,6 +277,7 @@ impl NuStatusLine {
             rows: OffThePaint::default(),
             trials: OffThePaint::default(),
             counts: OffThePaint::default(),
+            choices: OffThePaint::default(),
             passed: Mutex::default(),
             programs: Programs::default(),
             noted: false,
@@ -270,6 +289,7 @@ impl NuStatusLine {
     pub(crate) fn with_repaint(mut self, repaint: RepaintSignal) -> Self {
         self.rows.repaint = Some(repaint.clone());
         self.counts.repaint = Some(repaint.clone());
+        self.choices.repaint = Some(repaint.clone());
         self.trials.repaint = Some(repaint);
         self
     }
@@ -384,7 +404,11 @@ impl NuStatusLine {
         let offset = parsed.global_span_offset;
         // A command declared in the completion language reads as its readings do.
         if let Some(help) = extern_help(line, parsed, working_set, cursor) {
-            return self.extern_signature(&help, working_set, false);
+            // The line up to the word being typed, so its sources run once for the slot and not
+            // again for each letter of it.
+            let slot = line[..cursor - offset].trim_end_matches(|c: char| !c.is_whitespace());
+            let choices = (self.choices).get(&self.engine_state, &self.stack, slot, choices_at);
+            return self.extern_signature(&help, working_set, false, choices);
         }
         let active = find_active_call(block, working_set, search, true);
         // A program that runs is the command being typed where it is the innermost one, and it
@@ -427,7 +451,7 @@ impl NuStatusLine {
                 if let Some(help) = describe_atoms(working_set, &atoms, hole, 0)
                     .filter(|help| !help.readings.is_empty())
                 {
-                    return self.extern_signature(&help, working_set, true);
+                    return self.extern_signature(&help, working_set, true, None);
                 }
             }
             return vec![];
@@ -558,6 +582,7 @@ impl NuStatusLine {
         help: &CallHelp,
         working_set: &StateWorkingSet,
         in_head: bool,
+        choices: Option<String>,
     ) -> Vec<(Style, String)> {
         let catalog = HighlightCatalog(working_set);
         let route_name = help.route.join(" ");
@@ -629,10 +654,13 @@ impl NuStatusLine {
             // How the slot stands, said after its shape: how many there are to choose from.
             let mut state = None;
             let (mut parts, description) = match &reading.active {
-                ActiveSlot::Positional(active) => (
-                    vec![typed(slot(active), &active.shape)],
-                    active.description.clone(),
-                ),
+                ActiveSlot::Positional(active) => {
+                    state = choices.clone();
+                    (
+                        vec![typed(slot(active), &active.shape)],
+                        active.description.clone(),
+                    )
+                }
                 ActiveSlot::FlagValue {
                     spelling,
                     shape,
@@ -647,6 +675,7 @@ impl NuStatusLine {
                         format!("{spelling} <{named}>")
                     };
                     let (flag, value) = value.split_at(spelling.len());
+                    state = choices.clone();
                     let mut segments = vec![(self.styles.text, flag.to_owned())];
                     segments.extend(typed(value.to_owned(), shape));
                     (vec![segments], description.clone())
@@ -2670,6 +2699,9 @@ mod tests {
         extern single [
             item: string  # The item
         ]
+        # Check out a branch
+        extern pick [branch: string@[main dev]  # The branch
+        ]
         # Take one or two
         extern pair [one: string]
         extern pair [one: string two: string]
@@ -2744,6 +2776,21 @@ mod tests {
             !said.contains("external-argument"),
             "never fall back to lazily projected Signature: {said}"
         );
+    }
+
+    #[test]
+    fn a_slot_says_how_many_it_has_to_choose_from() {
+        let mut status_line = status_line_with(ANNOTATE_AND_ATTACH, only("signature"));
+        // The first paint asks its sources; one after they answer says how many they gave.
+        let said = (0..400)
+            .map(|_| {
+                std::thread::sleep(Duration::from_millis(5));
+                shown(&mut status_line, "pick m")
+            })
+            .find(|said| said.contains("to choose"))
+            .unwrap_or_default();
+        // A short closed list is the slot's type, and reads as one.
+        assert_eq!(said, "<branch: main|dev> · 2 to choose from   The branch");
     }
 
     #[test]
