@@ -1405,6 +1405,7 @@ impl<'a> Router<'a> {
         };
         let range = body_range(scan, slot, hole, atoms.len());
         let key = view.option_key(slot);
+        let before = sections.len();
         self.answer_delegated_command(
             key.clone(),
             Part::Value,
@@ -1418,6 +1419,20 @@ impl<'a> Router<'a> {
         );
         if hole > range.start {
             let value = words[hole].unwrap_or("");
+            // Until the placeholder is written, it is what an argument of a command nothing is
+            // declared for is: `find . -exec rm ` completes to `{}`, not to the files a
+            // fallback would list, which are not what `find` hands it.
+            if value.is_empty()
+                && placeholder_due(&until, placeholder.as_deref(), &words[range.start..hole])
+            {
+                let answered = sections.split_off(before);
+                sections.extend(answered.into_iter().filter(|section| {
+                    !matches!(
+                        section.verdict,
+                        Verdict::Deferred(Deferred::CommandLine { .. })
+                    )
+                }));
+            }
             push_body_terminators(
                 key,
                 &until,
@@ -1650,6 +1665,19 @@ pub(crate) fn sub_range(atom: &Atom<'_>, decoded: Range<usize>) -> Range<usize> 
     }
 }
 
+/// Whether a body's placeholder is still to be written: `body_words` (its command and what
+/// follows) hold no placeholder, nor any word that could be one but can't be read, as an
+/// unquoted `{}` (a record to Nushell) or `$f` can't.
+pub(crate) fn placeholder_due(
+    until: &[String],
+    placeholder: Option<&str>,
+    body_words: &[Option<&str>],
+) -> bool {
+    effective_placeholder(until, placeholder).is_some_and(|ph| {
+        (body_words.iter().skip(1)).all(|word| word.is_some_and(|word| word != ph))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_body_terminators(
     key: Vec<String>,
@@ -1668,7 +1696,14 @@ pub(crate) fn push_body_terminators(
         Some(sub_range(atom, range.clone())),
         Verdict::Offered,
     );
-    for (word, is_ph) in body_expectations(until, placeholder, body_words) {
+    let expected = body_expectations(until, placeholder, body_words);
+    // Before the placeholder is written it is the one offer, and completes at once: the
+    // terminators come after it.
+    let placeholder_due = typed.is_empty() && placeholder_due(until, placeholder, body_words);
+    for (word, is_ph) in expected {
+        if placeholder_due && !is_ph {
+            continue;
+        }
         if fits(typed, &word) {
             let (desc, part) = if is_ph {
                 (

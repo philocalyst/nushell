@@ -541,13 +541,9 @@ fn placeholder_single_candidate_and_union_sources_in_line_editor() {
         .iter()
         .map(|s| s.value.clone())
         .collect();
-    assert!(
-        exec_offers.len() >= 3
-            && exec_offers[0] == "'{}'"
-            && exec_offers[1] == "';'"
-            && exec_offers[2] == "+",
-        "placeholder and terminators should lead ahead of delegated files: {exec_offers:?}"
-    );
+    // Until it is written, the placeholder is the one offer, so it completes at once: not the
+    // terminators that come after it, nor files `find` never hands the command.
+    assert_eq!(exec_offers, ["'{}'"]);
     let after_placeholder: Vec<String> = completer
         .complete_blocking("find . -exec rm '{}' ", "find . -exec rm '{}' ".len())
         .iter()

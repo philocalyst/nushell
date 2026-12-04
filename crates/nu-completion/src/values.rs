@@ -1171,7 +1171,16 @@ impl Router<'_> {
                             cx.depth + 1,
                             sections,
                         );
-                        if sections.len() == before {
+                        let body_words = &cx.words[command_from..cx.hole];
+                        // Until the placeholder is written, it is what an argument of a command
+                        // nothing is declared for is, not the files a fallback would list.
+                        let placeholder_due = typed.is_empty()
+                            && crate::router::placeholder_due(
+                                &until,
+                                placeholder.as_deref(),
+                                body_words,
+                            );
+                        if sections.len() == before && !placeholder_due {
                             section.verdict = Verdict::Deferred(Deferred::CommandLine {
                                 from_atom: command_from,
                                 byte_start: cx.atoms[command_from].span.start,
@@ -1182,7 +1191,7 @@ impl Router<'_> {
                             owner_key.to_vec(),
                             &until,
                             placeholder.as_deref(),
-                            &cx.words[command_from..cx.hole],
+                            body_words,
                             atom,
                             range,
                             typed,
