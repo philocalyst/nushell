@@ -36,40 +36,41 @@ extern ssh [
 ]
 ```
 
-The same declarations drive three things: completion (what can be written at the cursor),
+The same declarations drive four things: completion (what can be written at the cursor),
 highlighting of the user's command lines (each piece of `bob@host:22` painted by what reads it),
-and editor support while the specs are written (highlighting, completion, hover, go-to and
-diagnostics for the language itself).
+REPL status-line signature help (the active slot, remaining sequence, alternative readings, and flag
+values anchored under the text being edited), and editor support while the specs are written
+(highlighting, completion, hover, go-to and diagnostics for the language itself).
 
-An extern that uses nothing of the language (only `--long(-s)`, `-s`, positionals with
-ordinary types and `@completer`s) is not touched: it keeps Nushell's own completion, including
-custom completers with their context argument. One reading of a command that uses the language
-brings its whole family (the command, its subcommands and sections) into the new engine.
+Every `extern` uses this single model: there is no separate classic/v2 split. An `extern` written
+with ordinary Nushell syntax (`--long(-s)`, `-s`, typed positionals, `@completer`) is stored as an
+`ExternDecl` and routed through the same engine, including custom completers taking `context` and
+`offset`.
 
 ### Architecture
 
 | Crate | Owns |
 |---|---|
-| `nu-completion` | The engine, independent of the rest of Nushell (it depends only on `nu-utils`). `earley.rs`: sequences parsed by an Earley chart over characters or words, keeping every reading; derivations for highlighting. `spec.rs`: the lowered IR (`Spec`, `Slot`, `Domain`, `TableDomain`, `ExternMeta`, `Rule`). `scan.rs`: reads a call's words into options, operands, tails, with spellings inferred from the declaration. `rules.rs`: cardinality (at most one, at least one, overrides). `router.rs`: routes a call to its readings and sections and answers at the cursor through the `Catalog` trait. `values.rs`: answers holes from sequences, tables and joins. `refresh.rs`: `Refresh`, `SourceKey`, `FileReads` and `TableCache` (kept rows, staleness, runs, cancellation). `highlight.rs`: cutting a call into pieces for painting. `script.rs`: word/script routing for delegated command lines. |
-| `nu-parser` | Reading the language: `parse_sequence/` (`reader.rs` sequences, flags and types; `source.rs` what follows `@` and column checks; `definition.rs` extern bodies, type definitions and routes, plus the projection onto an ordinary `Signature`; `check.rs` declaration diagnostics). `extern_spec.rs` lowers the visible externs and types onto `nu_completion::Spec`s (`DeclaredExterns::of`). `flatten/sequence.rs` cuts externs and types into `FlatShape` parts for highlighting. `cursor.rs` finds what is being written when the cursor is inside a spec (`Wants::Spec`). |
-| `nu-protocol` | The AST of the language (`completion_spec.rs`: `Sequence`, `Element`, `Hole`, `FlagSpec`, `ExternMeta`, `RoutePart`, `RefreshPolicy`; `Completion::{Table, Delegation, Ledger}` in `signature.rs`), the new parse errors, `Signature.extern_meta` and `.refresh`, `TypeAlias.sequence`/`.written`. On `EngineState` it holds only file-read tracing (`watch_file_reads`, `record_file_read`, used by `open`, `ls` and `glob` in `nu-command`) and a type-erased completion store shared by every clone of the engine state. |
-| `nu-cli` | The `Catalog` implementation (`completions/declared.rs`: `NuCatalog`, `Families`), which runs providers and expansions; the session's `TableCache` (owned here and kept in the engine's completion store) and the bridge that runs sources through it (`completions/tables.rs`); value completions from the user's own pipeline (`completions/data.rs`); the shipped wrappers (`completions/wrappers.nu`: `sudo`, `doas`, `env`, `nice`, `nohup`, `time`, `timeout`, `watch`, `xargs`, `exec`, `strace`, `valgrind`); completing the language while it is written (`completions/language.rs`); the streaming completer (`completions/completer.rs`); the REPL highlighter's refinement of declared calls (`syntax_highlight.rs`); and the `completion why/preview/inspect/check/admit` commands (`commands/completion.rs`). |
-| `nu-lsp` | Hover and go-to for the language (`language.rs`), semantic tokens for specs and for declared calls (`semantic_tokens.rs`). Completion reuses `nu-cli`'s engine; diagnostics are the parser's. |
-| `nu-cmd-lang` | The attributes: `@refresh`, `@alias`, `@prefix`, `@no-terminator`, `@expand`, `@bundle`, `@at-most-one`, `@last-wins`. |
+| `nu-completion` | The engine over `nu-protocol` data (depends only on `nu-protocol` and `nu-utils`, no parser, engine, or OS crates). `call_view.rs`: ephemeral `CallView` directly over `ExternDecl` (no intermediate lowering IR) and shared shape label formatting. `earley.rs`: sequences parsed by an Earley chart over characters or words, keeping every reading; derivations for highlighting. `scan.rs`: reads a call's words into options, operands, tails, with spellings inferred from the declaration. `rules.rs`: cardinality (`@at-most-one`, `@requires`, negation, group rules). `router.rs`: routes a call to its readings and sections, answers at the cursor through `Catalog`, and provides syntax-only status-line help (`Router::describe_at`). `values.rs`: answers holes from sequences, tables and joins. `refresh.rs`: `Refresh`, `SourceKey`, `FileReads` and `TableCache` (`Kept::{Fresh, Stale, Invalidated, Missing}`, runs, cancellation). `highlight.rs`: cutting a call into pieces for painting. `script.rs`: word/script routing for delegated command lines. |
+| `nu-parser` | Reading and flattening the language: `parse_shape_specs.rs` (unified reader for types, `@source`s, sequences, flags, extern bodies, routes, and declaration diagnostics); `parse_keywords.rs` (extern/type statements, verbatim `parse_known_external_call`, scan-driven `extern --strict` validation); `flatten.rs` (direct AST-span flattening for specs and `flatten_block_with_externs` for declared calls, emitting `FlatShape::Subcommand`, `extern_shapes`, and matching `brackets` with a 5 ms budget); `cursor.rs` (cursor analysis including `Wants::Spec`). |
+| `nu-protocol` | First-class AST and declarations (`extern_decl.rs`: `ExternDecl`, `ExternReading`, `ExternRule`, `GlobalFlags`, `RefreshPolicy`, `Sequence`, `Element`, `Hole`, `FlagSpec`, `RoutePart`, `SourceToken`; `SyntaxShape::{TypeRef, Sequence, SequenceBuiltin, ExternArgv, WithCompletion}`; `Completion::{Table, Delegation, Ledger}`; 3-field `TypeAlias` and `Expr::TypeAlias`). `KnownExternal` owns `Arc<ExternDecl>` and projects a `Signature` lazily for `help` and `scope commands` (`Signature` holds no completion-language fields). `Command::as_extern()` and `Command::refresh_policy()` expose metadata cleanly. `OverlayFrame` maintains live `extern_families` and `type_sections` indices; `EngineState` keeps a hidden fallback overlay for shipped wrappers, file-read tracing (`watch_file_reads`, `record_file_read`), and a type-erased completion store shared across clones. |
+| `nu-cli` | The `Catalog` implementation (`completions/declared.rs`: `NuCatalog`, syntax-only `HighlightCatalog`, `describe_atoms`, isolated non-interactive provider execution, and `register_shipped_wrappers` into the hidden fallback overlay); the session's `TableCache` bridge (`completions/tables.rs`); value completions from the user's own pipeline (`completions/data.rs`); the shipped wrappers (`completions/wrappers.nu`: `sudo`, `doas`, `env`, `nice`, `nohup`, `time`, `timeout`, `watch`, `xargs`, `exec`, `strace`, `valgrind`); completing the language while it is written (`completions/language.rs`); the streaming completer (`completions/completer.rs`); REPL highlighting consuming `flatten_block_with_externs` (`syntax_highlight.rs`); REPL status-line signature help over `ExternDecl` readings anchored to the described element (`status_line.rs`); and the `completion why/preview/inspect/check/admit` commands (`commands/completion.rs`). |
+| `nu-lsp` | Hover and go-to for the language (`language.rs`), semantic tokens consuming `flatten_block_with_externs` directly from `nu-parser` (`semantic_tokens.rs`, no direct `nu-completion` dependency). Completion reuses `nu-cli`'s engine; diagnostics are the parser's. |
+| `nu-cmd-lang` | The attributes: `@refresh`, `@alias`, `@prefix`, `@no-terminator`, `@expand`, `@bundle`, `@global`, `@at-most-one`, `@requires`, `@last-wins`. |
 | `nu-std` | `std/completions`: `ssh-hosts` and an `ssh` extern written in the language. |
 
 The flow for one completion request:
 
-1. The line editor asks `nu-cli`'s completer. A call whose head has a family declared in the
-   language (a user extern, or a shipped wrapper not overridden by one) is answered by the
-   router; anything else goes through Nushell's usual paths.
-2. `DeclaredExterns::of(working_set)` lowers every visible family that uses the language. The
-   result is memoised in the engine's completion store, keyed by the counts of declarations and
-   type aliases and the active overlays; a working-set delta that declares anything is lowered
-   afresh.
-3. The router reads the call's words (including those right of the cursor), keeps every reading
-   the input has not ruled out, opens sections, and answers each hole at the cursor. Table holes
-   ask the catalog, which runs providers through the `TableCache`.
+1. The line editor asks `nu-cli`'s completer. A call whose head matches an `extern` family in the
+   active overlays (or a shipped wrapper in the hidden fallback overlay not shadowed by a user
+   extern) is answered by the router; undeclared commands go through Nushell's usual paths.
+2. `Catalog::family` and `Catalog::type_sections` read directly from the overlay indices in
+   `StateWorkingSet` — there is no lowering cache, and `hide` / overlay changes take effect
+   immediately.
+3. The router builds ephemeral `CallView`s over the `ExternDecl` readings, reads the call's words
+   (including those right of the cursor), keeps every reading the input has not ruled out, opens
+   sections, and answers each hole at the cursor. Table holes ask the catalog, which runs providers
+   in an isolated non-interactive environment through the `TableCache`.
 4. The completer streams late rows into the open menu as runs finish.
 
 ## Concepts
@@ -161,11 +162,12 @@ Nushell's rules and reports the extern-only syntax as `nu::parser::extern_only_s
 
 A hole name in a spelling (`dir`, `stream`, `toolchain`) is a key like any other.
 
-Only the classic spellings are projected onto the Nushell `Signature` that the call parser
-uses (`--long(-s)`, `--long`, `-s`, and both halves of `--[no-]x`); the others pass through as
-unknown arguments. `extern --strict` with such a spelling is a parse error. Several rests are
-allowed; only the first is projected. Positionals after a literal `--` are projected as
-optional.
+**Execution and `--strict`.** Every `extern` call executes verbatim like `^cmd` (arguments are
+passed through without `--flag=(null)` coercion or flag splitting). `extern --strict` validates
+calls at parse time through `nu_completion::scan` and `rules` across all declared spellings (classic
+flags, glued flags, single-dash long flags, `--[no-]x`, etc.) and cardinality/exclusion rules,
+emitting parse errors for unknown flags, missing flag values, extra positionals, or rule violations.
+For `help` and `scope commands`, `KnownExternal` lazily projects a `Signature` from its `ExternDecl`.
 
 **Clustering is inferred.** The scanner tries, for each dashed word: the exact spelling; then
 the longest declared glued prefix family (`-I…`, `-std=…`, `-c:…`); then a unique long-option
@@ -186,12 +188,15 @@ with `...command` rules itself out instead.
 `extern "<name>" [ … ]`: the name is a route. It is the command, then subcommand words, then
 flags declared on the parent with optional literal values, then holes.
 
-- **The same name twice** in one block or module gives two readings. Both stay live until the
-  input rules one out: `ps` BSD vs UNIX syntax, `sudo` running a command vs `sudo -e` editing
-  files, a `--help` reading. A module's `export extern main` may be written twice the same way.
-  A nested block's extern shadows instead of adding a reading.
-- **Subcommands**: `"git switch"`, `"tmux new-window"`. Parent options written before the
-  subcommand route to it (`git -C repo switch`).
+- **The same name twice** in one block or module merges symmetrically into readings of the same
+  declaration (order does not matter). Both stay live until the input rules one out: `ps` BSD vs
+  UNIX syntax, `sudo` running a command vs `sudo -e` editing files, a `--help` reading. A module's
+  `export extern main` may be written twice the same way. A nested block's extern shadows instead of
+  adding a reading.
+- **Subcommands and `@global`**: `"git switch"`, `"tmux new-window"`. Parent options written before
+  the subcommand route to it (`git -C repo switch`). Parent options are inherited *after* a
+  subcommand only when opted in with `@global` (all parent flags) or `@global [--flag -f]` (named
+  parent flags); a subcommand that redeclares an inherited spelling shadows the parent's copy.
 - **Flag-keyed sections**: `"iptables -m state"`, `"iptables -p tcp"`. The flag must be declared on
   the parent (a typo is `RouteFlagNotDeclared`). A section opens when its flag has that value; it
   stays open, and its flags join the parent's. With `@last-wins [-m]` on the parent, a later `-m`
@@ -225,9 +230,10 @@ merged; otherwise answers are labelled by reading (`reading 1 of 2` in `completi
 
 A branch with several flags counts every one: in `((--a --b) | --c)?`, `--a` excludes `--c`
 and `--c` excludes both. `@at-most-one [--oneline --format]` is sugar for overlapping conflict
-sets; `@last-wins [-m]` makes a repeatable section opener replace the earlier section. Both
-attributes may name only declared spellings. Every rule is labelled with its source text, so
-`completion why` says `blocked=--detach by=(--create(-c): string | --detach(-d))?`.
+sets; `@requires [--a] [--b]` requires at least one flag from the second list whenever any flag in
+the first list is present; `@last-wins [-m]` makes a repeatable section opener replace the earlier
+section. All rule attributes may name only declared spellings. Every rule is labelled with its
+source text, so `completion why` says `blocked=--detach by=(--create(-c): string | --detach(-d))?`.
 
 ### Attributes
 
@@ -238,7 +244,9 @@ attributes may name only declared spellings. Every rule is labelled with its sou
 | `@no-terminator` | extern | `--` is an ordinary word. |
 | `@expand PROVIDER` | extern | Expand the first word after the command through a provider (git aliases), then route the expansion. A word that is a subcommand's `@alias` is not expanded. |
 | `@bundle` | extern | The first word is a bundle of letters (`tar xbf 20 archive.tar`); letters that take values take the next words, in order. |
-| `@at-most-one [...]`, `@last-wins [...]` | extern | See rules above. |
+| `@global`, `@global [-n --context]` | extern | Opt parent flags into inheritance by descendant subcommands (all flags, or only those listed). |
+| `@at-most-one [...]`, `@last-wins [...]` | extern | Exclusion and section-replacement rules; see above. |
+| `@requires [when...] [needs...]` | extern | Giving any flag in the first list requires at least one flag in the second. |
 | `@refresh …` | def | When a provider's rows go stale; see [Refresh](#refresh-and-the-cache). |
 
 Extern-only attributes on a `def`, and `@refresh` on an extern, are parse errors.
@@ -255,7 +263,7 @@ What follows `@`:
 | `@hosts` `@users` `@groups` `@signals` `@processes` `@env` | Builtin tables. A builtin name is not hidden by an extern of the same name (`string@env` inside `extern env`). |
 | `@cwd` | On a `directory` hole: paths later in the call (and in its subcommands) are completed relative to it (`tar -C dir`, `git -C repo add`). |
 | `@none` | No values: the hole is typed but not completed. |
-| `@command`, `@(command --until [";"] --repeat --lazy)` | The rest of the line is a command line. |
+| `@command`, `@(command --until [";"] --placeholder "{}" --repeat --lazy)` | The rest of the line is a command line. |
 | `@(argv-of CMD --split ",")` | The word is `CMD`'s command line, split at `,` (as `list<CMD>`). |
 | `@(script sh)` | The word is shell code. |
 | `@remote`, `@(remote destination)` | The rest is a command run on the host the hole `destination` names. |
@@ -304,9 +312,12 @@ checked.
 
 - `...command: string@command`: the rest of the line is a command line of its own, completed,
   routed and highlighted from its first word. `sudo find . -⌶` completes find.
-- `(command --until [";" "+"])`: a command that ends at one of those words (find's `-exec`). In a
-  type, `-exec: string@(command --until [";" "+"])` reads every word up to the terminator as the
-  command's.
+- `(command --until [";" "+"] --placeholder "{}")`: a command that ends at one of those words
+  (find's `-exec`). In a type, `-exec: string@(command --until [";" "+"])` reads every word up to
+  the terminator as the command's and offers the placeholder word (`{}` automatically when
+  `--until` contains both `";"` and `"+"`, or a multi-word terminator like `"{} +"`, or explicitly
+  via `--placeholder`) alongside the terminators. Required literals and closing delimiters (`)` /
+  `}`) are likewise offered directly even when only a single candidate is possible.
 - `(command --until [";"] --repeat)`: a list of commands of the same head (tmux's `neww ; split-window`).
   The leading options of the line apply to each command (`tmux -L sock neww ; split-window -t ⌶`
   asks the provider with `-L sock`).
@@ -344,7 +355,7 @@ VALUE      := TYPE | ...TYPE | [name: TYPE, …]
 SOURCE     := [words] | "cmd" | $const(.col)? | provider(.col)?((k: v, …))?
             | hosts | users | groups | signals | processes | env | cwd | none
             | command | remote
-            | (command --until [..] --repeat --lazy) | (argv-of CMD --split S)
+            | (command --until [..] --placeholder WORD --repeat --lazy) | (argv-of CMD --split S)
             | (script SH) | (remote HOLE) | (labels NAME --declare|--consume)
 ```
 
@@ -353,7 +364,9 @@ SOURCE     := [words] | "cmd" | $const(.col)? | provider(.col)?((k: v, …))?
 | `@refresh` | `once`, `live`, a duration (`30sec`), `--watch [paths]`; a duration and `--watch` combine. `live --watch` is an error. |
 | `@alias` | `[names]` |
 | `@expand` | a provider |
+| `@global` | none (all flags), or `[spellings]` |
 | `@at-most-one`, `@last-wins` | `[spellings]` |
+| `@requires` | `[when-spellings] [needed-spellings]` |
 | `@prefix`, `@no-terminator`, `@bundle` | none |
 
 `type` right-hand sides are in the language when they start with `[`, have a top-level `|`, or
@@ -667,8 +680,9 @@ env -⌶                → env's options and the lone -  (a literal spelled wit
 
 ### Highlighting specs
 
-`flatten/sequence.rs` cuts an extern's name and body, a `type`'s right-hand side and the extern
-attributes into existing `FlatShape`s, so themes need no new keys:
+`nu-parser`'s `flatten.rs` cuts an extern's name and body, a `type`'s right-hand side (`Expr::TypeAlias`),
+and the extern attributes directly from AST spans (with zero byte re-lexing) into existing `FlatShape`s,
+so themes need no new keys:
 
 | Part | Shape |
 |---|---|
@@ -688,12 +702,13 @@ the REPL already cuts into names, types and operators. `def` signatures are unch
 
 ### Highlighting command lines
 
-When the REPL highlights a line, each call whose head has a declared family (an external call,
-or a known extern) is routed the way completion routes it, and each of its words is cut by what
-reads it (`nu_completion::highlight`):
+`nu-parser` exposes `flatten_block_with_externs(working_set, block) -> FlattenedBlock`, shared by
+both `nu-cli`'s REPL highlighter and `nu-lsp`'s semantic tokens. Each call whose head matches a
+declared family (in active overlays or the hidden fallback wrapper overlay) is routed through
+`nu_completion::highlight`:
 
 - route words and nested command names (`find` in `sudo find`, `rm` in `-exec rm '{}' +`) are
-  painted as commands;
+  painted as `FlatShape::Subcommand` (or external/internal command head);
 - option spellings, glued spellings' leading literals (`-c:`, `-Wl,`) and sequence flags as
   flags; an attached value's `=` as an operator;
 - alphanumeric sequence literals (`-o`, `if=`) as keywords, punctuation literals (`@`, `:`, `#{`,
@@ -702,16 +717,31 @@ reads it (`nu_completion::highlight`):
 - unnamed free text and `text` stay unpainted.
 
 Pieces are mapped inside quotes, so `'#{?#{==:#{pane_current_command},vim},a,b}'` is painted inside
-its quotes, and the bracket pairs a sequence writes (`#{`…`}`, find's `'('`…`')'`) are added to the
-REPL's matching-bracket pairs.
+its quotes, and the bracket pairs a sequence writes (`#{`…`}`, find's `'('`…`')'`) are returned in
+`FlattenedBlock::brackets` for the REPL's matching-bracket pairs.
 
-The pass is syntax only. The catalog it gets forwards families and nothing else, so no provider,
-expansion, kept-rows lookup, world lookup or system table is consulted, and no user code runs.
-Each call has a 5 ms budget (`highlight::BUDGET`), checked inside the Earley chart every 1024
-items; past it the call keeps the colouring it would have without declarations. Only one reading
-is painted: the first that what is written does not rule out (checked against `const` tables
-only). On a line being typed, words past what parses are left alone, and an unclosed bracket
+The pass is syntax only. The `ParserCatalog` it gets forwards overlay families and type aliases and
+nothing else, so no provider, expansion, kept-rows lookup, world lookup or system table is consulted,
+and no user code runs. Each call has a 5 ms budget (`highlight::BUDGET`), checked inside the Earley
+chart every 1024 items; past it the call keeps the colouring it would have without declarations. Only
+one reading is painted: the first that what is written does not rule out (checked against `const`
+tables only). On a line being typed, words past what parses are left alone, and an unclosed bracket
 pairs with nothing.
+
+### Status-line signature help
+
+`nu-cli`'s REPL status line (`status_line.rs`) reads declared extern calls directly from their
+`ExternDecl` readings via `Router::describe_at` (syntax only, never running providers or hooks) and
+never falls back to `KnownExternal`'s lazily projected `Signature`:
+
+- shows the active slot under the cursor with its name, resolved type name, and description,
+  followed by remaining positional slots;
+- drills into sequence-typed words (`ssh bob@` -> `destination: <host: string>`) and wrapped
+  delegated commands (`sudo git annotate HEAD~1 ` -> `<file: path>`);
+- shows concise alternative readings separated by `│`, flag value slots (`-t <target-session>`),
+  or declared options when no positionals remain;
+- anchors the rendered status row directly under the cursor or pipeline element it describes,
+  including inside closures, `try` blocks, nested pipelines, and multiline prompts.
 
 ### Completion while writing specs
 
@@ -737,11 +767,10 @@ answers them:
   or type section. On a flag: its spellings and markers.
 - **Go to definition** from a source to the provider or `const`, from a type name to its `type`
   statement, from a section's flag to the parent's spelling.
-- **Semantic tokens**: extern and type statements emit their flattened parts (FUNCTION,
-  PARAMETER, STRING, OPERATOR, KEYWORD, VARIABLE); declared calls emit the same pieces as the REPL
-  (commands and subcommands FUNCTION, flags PARAMETER, keywords KEYWORD, operators OPERATOR, ints
-  NUMBER, other values STRING). Tokens are sorted and overlaps dropped (first wins) before delta
-  encoding.
+- **Semantic tokens**: both specs and declared calls come straight from
+  `nu_parser::flatten_block_with_externs` (commands and subcommands FUNCTION, flags PARAMETER,
+  keywords KEYWORD, operators OPERATOR, ints NUMBER, variables VARIABLE, other values STRING).
+  Tokens are sorted and overlaps dropped (first wins) before delta encoding.
 - **Diagnostics** are the parser's language errors listed under the syntax reference.
 
 ## Refresh and the cache
@@ -778,15 +807,24 @@ stamped file makes the rows stale under every policy. A run that reads more than
 traced at all and gets the 2 s time-to-live. Stamps are taken and checked outside the cache's lock.
 Tracing costs nothing outside completion runs.
 
-**States.** A lookup finds the rows `Fresh`, `Stale`, or `Missing` (and `Live` rows are reported
-as such):
+**States.** A lookup finds the rows `Fresh`, `Stale`, `Invalidated`, or `Missing` (and `Live` rows
+are reported as such):
 
 - fresh rows are offered at once;
-- stale rows are offered at once while a background run fetches them again (`refreshing`);
+- TTL-expired `Stale` rows are offered at once while a background run fetches them again
+  (`refreshing`, stale-while-revalidate);
+- `Invalidated` rows (a watched or traced file changed) start a refresh and wait up to the 100 ms
+  foreground budget so fast providers return fresh rows on the very next keystroke, falling back to
+  the invalidated rows only if the run exceeds that budget;
 - missing rows start a run that the request waits 100 ms for. Past that, the request is answered
   without them, the run goes on, and the completer answers again when it finishes (up to four
   more times per request, looking for a newer request every 50 ms), so late rows stream into the
   open menu.
+
+**Provider isolation.** Providers are evaluated non-interactively: `is_interactive` is cleared,
+shell hooks (including `command_not_found` and `pre_execution`) are disabled, stdin is closed, and
+stray stdout/stderr are discarded while only the pipeline's return value is collected. A missing
+external command simply yields an empty result and can never prompt or write to the terminal.
 
 A failure is asked again after 2 s at the latest. `completion why`, `preview` and `inspect`, and
 blocking completion from scripts, are patient: they wait up to 10 s.
@@ -823,7 +861,7 @@ new file and `open data.json | get ⌶` sees rewritten keys.
 | Traced reads per run | 64, else untraced | `refresh::TRACED_READS` |
 | Entries stamped per watched directory | 2048 | `refresh::DIRECTORY_ENTRIES` |
 | Streamed re-answers per request | 4, polled every 50 ms | `completer::STREAMED`, `STREAM_SLICE` |
-| Readings from mixed groups | 64 per extern | `extern_spec::BODY_VARIANTS` |
+| Readings from mixed groups | 64 per extern | `call_view::BODY_VARIANTS` |
 | Readings reported per parse or candidate | 32 | `earley::MAX_READINGS` |
 | Chart items per parse | 200 000, then `Overflow` | `earley::MAX_ITEMS` |
 | Input per parse | 4096 bytes of a word, or words of a line | `earley::MAX_INPUT` |
@@ -843,9 +881,11 @@ Contracts:
   parameters or without a column are never checked.
 - Completion never offers local files for a remote command, and answers a remote world only for
   an admitted destination.
-- An extern family that uses nothing of the language keeps Nushell's own completion. A
-  language extern of the same head replaces a shipped wrapper. The shipped wrappers are lowered
-  once per process against a default engine, independent of any session.
+- Providers run isolated from interactive hooks, stdin, and terminal output so a missing binary or
+  command hook can never prompt or pollute the completion menu.
+- Every `extern` goes through the single `ExternDecl` engine; a user `extern` of the same head
+  shadows a shipped wrapper in the hidden fallback overlay, and `hide` / overlay changes take
+  effect immediately without cache invalidation.
 
 ## Debugging
 
@@ -854,7 +894,7 @@ Contracts:
 | `completion why <line> --cursor N` | Line by line: the readings (`reading 1 of 2`), sections opened, the joins applied with row counts, rules that blocked flags and by which group, the verdict of each section (`no-match`, `join-empty`, `refreshing`, `world-unresolved`, deferred paths or command lines), and `source: <provider> (fresh\|stale\|refreshing\|live)`. |
 | `completion preview <line> --cursor N` | Each offer and the line it would produce, with its source's refresh state. |
 | `completion inspect <line> --cursor N` | A record: `matched`, `offers` (value, insert, description, replace range), `sections` (owner, part, verdict, count, notes, source, refresh), and `cache`: every kept source with freshness, policy, age and watched files. |
-| `completion check` | Every extern written in the language, each reading lowered (slots, rules), and every kept source with its refresh summary. |
+| `completion check` | Every extern in scope, each reading's slots and rules, and every kept source with its refresh summary. |
 | `completion admit <destination> [world] [--deny]` | Map a remote destination to a completion world, or deny it. |
 
 All of them read the whole line, including text right of the cursor, as the line editor does.
@@ -870,10 +910,6 @@ completion inspect 'git switch ' | get cache
 - **Reads of external commands are not traced.** A provider that runs `^git` or `^kubectl` is
   fresh for 2 s unless it says `@refresh`; `--watch` is the way to tie it to files.
 - **No prefetch.** Sources are run when a request needs them, never ahead of time.
-- **Bare `@completer` in a classic extern** keeps Nushell's custom completer path, which does not
-  go through the table cache.
-- **`hide` does not invalidate the lowered externs.** The memo is keyed by declaration and alias
-  counts and active overlays; hiding a command changes visibility without changing any of these.
 - **Highlighting paints one reading**: the first that what is written does not rule out, by
   syntax and `const` tables only. Values are not checked against provider rows.
 - **Script and remote tails paint only their command word.** A lazy command's known wrapper
@@ -884,7 +920,9 @@ completion inspect 'git switch ' | get cache
 - **Nushell's own syntax** (`(`, `{}`, `;`, `#`) must be quoted in command lines. A bare `{}` is a
   record expression and is painted by Nushell, not by the extern.
 - **`@prefix`** applies to long options and subcommand words, not to short options.
-- **Semantic tokens for specs** are emitted for single-line extern and type statements only.
+- **LSP semantic tokens** skip individual tokens that themselves span a newline (standard LSP
+  single-line token encoding); single-line tokens inside multi-line extern and type statements are
+  all emitted.
 - **All language diagnostics are errors**; there are no warnings yet.
 - **The `sudo` terminal rule**: options such as `-e`, `-K`, `-v`, `-V` are modelled as a second
   reading and a `"sudo -e"` section, which covers `sudo -e file`; other wrappers with options that
