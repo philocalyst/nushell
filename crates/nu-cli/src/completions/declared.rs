@@ -1407,4 +1407,144 @@ mod tests {
             prompt_answer.sections
         );
     }
+
+    #[test]
+    fn describe_atoms_in_find_exec_body() {
+        use nu_completion::ActiveSlot;
+
+        let mut engine_state = nu_cmd_lang::create_default_context();
+        let setup = r#"
+            type find-expr = [find-term (("-o" | "-a")? find-term)*]
+            type find-term = ["!" find-term] | ["(" find-expr ")"] | [-name: glob]
+                           | [
+                               -exec: string@(command --until [";" "+"])  # Run a command on the path
+                           ]
+            extern find [...start: path, ...expr: find-expr]
+            extern myrm [-f, ...files: path]
+            extern runner [-exec: string@(command --until [";" "+"])]  # Top-level exec body
+            extern gb [(revision: string@[main dev])? -- file: path -b --root]
+        "#;
+        let mut working_set = StateWorkingSet::new(&engine_state);
+        let _ = nu_parser::parse(&mut working_set, None, setup.as_bytes(), false);
+        assert!(
+            working_set.parse_errors.is_empty(),
+            "{:?}",
+            working_set.parse_errors
+        );
+        engine_state.merge_delta(working_set.render()).expect("merge");
+
+        let describe_line = |line: &str| -> CallHelp {
+            let mut ws = StateWorkingSet::new(&engine_state);
+            let base = ws.next_span_start();
+            let block = nu_parser::parse(&mut ws, None, line.as_bytes(), false);
+            let site = cursor::analyze(&ws, &block, Span::new(base, base + line.len()), base + line.len());
+            let (atoms, hole, typed) = match site.wants {
+                Wants::External { head, args } => {
+                    cursor::external_atoms(&ws, head, args, base + line.len(), base)
+                }
+                Wants::Arg { call, .. } | Wants::Flag { call, .. } | Wants::FlagValue { call, .. } => {
+                    cursor::native_atoms(&ws, call, base + line.len(), base)
+                }
+                other => panic!("unexpected site for `{line}`: {other:?}"),
+            };
+            describe_atoms(&ws, &atoms, hole, typed).expect("expected CallHelp")
+        };
+
+        // At command head of `-exec`, describe `-exec` expecting `<command>`, never `start`.
+        let head = describe_line("find . -exec ");
+        assert_eq!(head.readings.len(), 1);
+        assert!(
+            matches!(
+                &head.readings[0].active,
+                ActiveSlot::Sequence { slot_name, expected, .. }
+                    if slot_name == "-exec" && expected == &["<command>"]
+            ),
+            "unexpected head help: {head:?}"
+        );
+
+        // Inside `find . -exec rm ` (undeclared `rm`), describe `-exec`'s own `{}` | `;` | `+`.
+        let rm_body = describe_line("find . -exec rm ");
+        assert_eq!(rm_body.readings.len(), 1);
+        assert!(
+            matches!(
+                &rm_body.readings[0].active,
+                ActiveSlot::Sequence { slot_name, expected, description }
+                    if slot_name == "-exec"
+                        && expected == &["{}", ";", "+"]
+                        && description.as_deref() == Some("Run a command on the path")
+            ),
+            "unexpected rm body help: {rm_body:?}"
+        );
+
+        // After `{}` is written, terminators lead before `{}`.
+        let after_ph = describe_line("find . -exec rm '{}' ");
+        assert!(
+            matches!(
+                &after_ph.readings[0].active,
+                ActiveSlot::Sequence { slot_name, expected, .. }
+                    if slot_name == "-exec" && expected == &[";", "+", "{}"]
+            ),
+            "unexpected after-placeholder help: {after_ph:?}"
+        );
+
+        // Typing `-` inside `-exec rm -` stays in the `-exec` body instead of falling back to `start`.
+        let dash = describe_line("find . -exec rm -");
+        assert!(
+            matches!(
+                &dash.readings[0].active,
+                ActiveSlot::Sequence { slot_name, expected, .. }
+                    if slot_name == "-exec" && expected == &["{}", ";", "+"]
+            ),
+            "unexpected dash help: {dash:?}"
+        );
+
+        // When the inner command IS a declared extern (`myrm`), its readings lead and `-exec`
+        // body expectations follow as a secondary reading.
+        let declared_inner = describe_line("find . -exec myrm ");
+        assert_eq!(declared_inner.route, ["myrm"]);
+        assert!(
+            matches!(
+                &declared_inner.readings[0].active,
+                ActiveSlot::Positional(slot) if slot.name == "files" && slot.rest
+            ),
+            "expected myrm's rest positional first: {declared_inner:?}"
+        );
+        assert!(
+            declared_inner.readings.iter().any(|r| matches!(
+                &r.active,
+                ActiveSlot::Sequence { slot_name, expected, .. }
+                    if slot_name == "-exec" && expected == &["{}", ";", "+"]
+            )),
+            "expected -exec expectations alongside inner readings: {declared_inner:?}"
+        );
+
+        // Top-level `Kind::Body` `-exec` behaves the same way.
+        let top_body = describe_line("runner -exec rm ");
+        assert!(
+            matches!(
+                &top_body.readings[0].active,
+                ActiveSlot::Sequence { slot_name, expected, .. }
+                    if slot_name == "-exec" && expected == &["{}", ";", "+"]
+            ),
+            "unexpected top-level body help: {top_body:?}"
+        );
+
+        // Post-terminator positional `file` remains visible in `gb `'s remaining slots.
+        let gb_help = describe_line("gb ");
+        assert!(
+            matches!(
+                &gb_help.readings[0].active,
+                ActiveSlot::Positional(slot) if slot.name == "revision" && slot.optional
+            ),
+            "unexpected gb active slot: {gb_help:?}"
+        );
+        assert_eq!(
+            gb_help.readings[0]
+                .remaining
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["file"]
+        );
+    }
 }

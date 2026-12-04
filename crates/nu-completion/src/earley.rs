@@ -533,6 +533,13 @@ impl Compiled {
         &self.flags[id.index()]
     }
 
+    pub fn flag_description(&self, spelling: &str) -> Option<&str> {
+        self.flags
+            .iter()
+            .find(|f| f.spelling == spelling)
+            .and_then(|f| f.description.as_deref())
+    }
+
     pub fn sub_leading_literal(&self, id: SubId) -> Option<&str> {
         self.subs[id.index()]
             .leading_literal

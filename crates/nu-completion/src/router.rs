@@ -2748,9 +2748,10 @@ fn describe_call(
         let at = typed_in_hole.min(value.len());
         if let Some(ev) = scan.at(hole, at) {
             match ev.kind {
-                Kind::Tail { slot } if !is_leader(view, value) => {
+                Kind::Tail { slot } if !(is_leader(view, value) && scan.options_allowed_at_hole) => {
                     if let Some(start) = scan.tail_start() {
-                        match &view.positionals[slot].shape {
+                        let pos = &view.positionals[slot];
+                        match &pos.shape {
                             PosShape::Single(shape) => match shape_and_completion(catalog, shape).1
                             {
                                 Some(Completion::Delegation(Delegation::Command { .. }))
@@ -2790,7 +2791,7 @@ fn describe_call(
                                 _ => {}
                             },
                             PosShape::Words(holes) if hole > start => {
-                                if let Some(cmd_start) = delegated_command_start_in_words(
+                                if let Some(delegated) = delegated_command_in_words(
                                     catalog,
                                     holes,
                                     &view.join_keys,
@@ -2798,17 +2799,22 @@ fn describe_call(
                                     start,
                                     hole,
                                     at,
-                                ) && hole > cmd_start
-                                    && let Some(inner) = describe_call(
+                                    &pos.name,
+                                ) {
+                                    return Some(describe_delegated_body(
                                         catalog,
+                                        view,
                                         atoms,
-                                        cmd_start,
+                                        &words,
+                                        delegated.cmd_start,
                                         hole,
                                         typed_in_hole,
-                                        depth + 1,
-                                    )
-                                {
-                                    return Some(inner);
+                                        depth,
+                                        delegated.slot_name,
+                                        &delegated.until,
+                                        delegated.placeholder.as_deref(),
+                                        delegated.description,
+                                    ));
                                 }
                             }
                             _ => {}
@@ -2816,27 +2822,41 @@ fn describe_call(
                     }
                 }
                 Kind::Body { slot } => {
+                    let opt = &view.options[slot];
                     let is_body = |i: usize| scan.of_atom(i).any(|e| e.kind == Kind::Body { slot });
                     let start = (0..hole)
                         .rev()
                         .take_while(|&i| is_body(i))
                         .last()
                         .unwrap_or(hole);
-                    if hole > start {
-                        let end = (hole..atoms.len())
-                            .find(|&i| !is_body(i))
-                            .unwrap_or(atoms.len());
-                        if let Some(inner) = describe_call(
-                            catalog,
-                            &atoms[..end],
-                            start,
-                            hole,
-                            typed_in_hole,
-                            depth + 1,
-                        ) {
-                            return Some(inner);
-                        }
-                    }
+                    let end = (hole..atoms.len())
+                        .find(|&i| !is_body(i))
+                        .unwrap_or(atoms.len());
+                    let (until, placeholder) = opt
+                        .value_shape()
+                        .and_then(|shape| match shape_and_completion(catalog, shape).1 {
+                            Some(Completion::Delegation(Delegation::Command {
+                                until,
+                                placeholder,
+                                ..
+                            })) => Some((until, placeholder)),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    return Some(describe_delegated_body(
+                        catalog,
+                        view,
+                        &atoms[..end],
+                        &words[..end],
+                        start,
+                        hole,
+                        typed_in_hole,
+                        depth,
+                        opt.name.clone(),
+                        &until,
+                        placeholder.as_deref(),
+                        opt.description.clone(),
+                    ));
                 }
                 _ => {}
             }
@@ -3179,7 +3199,16 @@ fn expected_in_glued(
     expected_in_parse(catalog, &compiled, Input::Chars(word), at, 0)
 }
 
-fn delegated_command_start_in_words(
+struct DelegatedWordCommand {
+    cmd_start: usize,
+    slot_name: String,
+    until: Vec<String>,
+    placeholder: Option<String>,
+    description: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delegated_command_in_words(
     catalog: &SyntaxOnlyCatalog<'_>,
     holes: &[nu_protocol::Hole],
     scope_keys: &[String],
@@ -3187,7 +3216,8 @@ fn delegated_command_start_in_words(
     start: usize,
     hole: usize,
     at: usize,
-) -> Option<usize> {
+    fallback_slot: &str,
+) -> Option<DelegatedWordCommand> {
     let tail = words.get(start..)?;
     let rel_hole = hole.checked_sub(start)?;
     let compiled = Compiled::for_words(catalog, holes, scope_keys, true);
@@ -3200,8 +3230,9 @@ fn delegated_command_start_in_words(
     let parse = compiled.parse(Input::Words(tail), Some(cursor)).ok()?;
     for cand in &parse.candidates {
         if let Expect::Hole(hid) = cand.expect
-            && let Some(Completion::Delegation(Delegation::Command { until, .. })) =
-                shape_and_completion(catalog, &compiled.hole(hid).shape).1
+            && let Some(Completion::Delegation(Delegation::Command {
+                until, placeholder, ..
+            })) = shape_and_completion(catalog, &compiled.hole(hid).shape).1
         {
             let mut cmd_start = start + crate::values::command_start(cand, hid, rel_hole);
             if !until.is_empty() {
@@ -3212,10 +3243,120 @@ fn delegated_command_start_in_words(
                     cmd_start = ended + 1;
                 }
             }
-            return Some(cmd_start);
+            let preceding_flag = cmd_start
+                .checked_sub(1)
+                .filter(|&i| i >= start)
+                .and_then(|i| words.get(i).copied().flatten())
+                .filter(|w| w.starts_with('-'));
+            let description = preceding_flag
+                .and_then(|flag| compiled.flag_description(flag))
+                .map(str::to_owned);
+            let slot_name = preceding_flag
+                .map(str::to_owned)
+                .or_else(|| compiled.hole(hid).name.clone())
+                .unwrap_or_else(|| fallback_slot.to_owned());
+            return Some(DelegatedWordCommand {
+                cmd_start,
+                slot_name,
+                until,
+                placeholder,
+                description,
+            });
         }
     }
     None
+}
+
+fn describe_body_expectations(
+    until: &[String],
+    placeholder: Option<&str>,
+    body_words: &[Option<&str>],
+) -> Vec<String> {
+    let terms = parse_terminators(until);
+    let ph = effective_placeholder(until, placeholder);
+    let has_ph = ph.as_deref().is_some_and(|p| body_words.contains(&Some(p)));
+    let mut out = Vec::new();
+    let push_ph = |out: &mut Vec<String>| {
+        if let Some(p) = &ph
+            && !out.contains(p)
+        {
+            out.push(p.clone());
+        }
+    };
+    let push_terms = |out: &mut Vec<String>| {
+        for term in terms.iter().filter(|t| t.may_follow(body_words)) {
+            if !out.contains(&term.word) {
+                out.push(term.word.clone());
+            }
+        }
+    };
+    if has_ph {
+        push_terms(&mut out);
+        push_ph(&mut out);
+    } else {
+        push_ph(&mut out);
+        push_terms(&mut out);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn describe_delegated_body(
+    catalog: &SyntaxOnlyCatalog<'_>,
+    view: &CallView,
+    atoms: &[Atom<'_>],
+    words: &[Option<&str>],
+    cmd_start: usize,
+    hole: usize,
+    typed_in_hole: usize,
+    depth: usize,
+    slot_name: String,
+    until: &[String],
+    placeholder: Option<&str>,
+    description: Option<String>,
+) -> CallHelp {
+    if hole <= cmd_start {
+        return CallHelp {
+            route: view.route.clone(),
+            readings: vec![ReadingHelp {
+                active: ActiveSlot::Sequence {
+                    slot_name,
+                    expected: vec!["<command>".to_owned()],
+                    description,
+                },
+                remaining: Vec::new(),
+                description: view.description.clone(),
+            }],
+        };
+    }
+    let body_expected = describe_body_expectations(until, placeholder, &words[cmd_start..hole]);
+    let body_reading = (!body_expected.is_empty()).then(|| ReadingHelp {
+        active: ActiveSlot::Sequence {
+            slot_name,
+            expected: body_expected,
+            description,
+        },
+        remaining: Vec::new(),
+        description: view.description.clone(),
+    });
+    if let Some(mut inner) = describe_call(catalog, atoms, cmd_start, hole, typed_in_hole, depth + 1)
+    {
+        if let Some(body) = body_reading
+            && !inner.readings.contains(&body)
+        {
+            inner.readings.push(body);
+        }
+        return inner;
+    }
+    let reading = body_reading.unwrap_or_else(|| ReadingHelp {
+        active: ActiveSlot::Delegated,
+        remaining: Vec::new(),
+        description: view.description.clone(),
+    });
+    CallHelp {
+        route: view.route.clone(),
+        readings: vec![reading],
+    }
 }
 
 fn expected_in_words(
