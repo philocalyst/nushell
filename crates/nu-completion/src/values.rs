@@ -22,8 +22,8 @@ use crate::{
     table::Table,
 };
 use nu_protocol::{
-    BuiltinCompletion, BuiltinTable, Completion, DeclId, Delegation, Hole as ProtoHole, LedgerOp,
-    SyntaxShape, TableRef, TableSource,
+    BuiltinCompletion, BuiltinTable, Completion, DeclId, Delegation, FixedColumn,
+    Hole as ProtoHole, LedgerOp, SyntaxShape, TableRef, TableSource,
 };
 use std::{collections::BTreeSet, ops::Range};
 
@@ -134,19 +134,15 @@ pub(crate) fn option_given(opt: &OptionView, value: &str) -> BoundVal {
 /// Binding produced by a switch option (or its `--no-x` negation).
 pub(crate) fn switch_given(view: &CallView, opt_idx: usize) -> BoundVal {
     let opt = &view.options[opt_idx];
-    match opt.negated_of.and_then(|of| view.options.get(of)) {
-        Some(negated) => BoundVal {
-            key: negated.bind_key(),
-            short: negated.short_letter().map(str::to_owned),
-            value: "false".to_owned(),
-            is_switch: true,
-        },
-        None => BoundVal {
-            key: opt.bind_key(),
-            short: opt.short_letter().map(str::to_owned),
-            value: "true".to_owned(),
-            is_switch: true,
-        },
+    let (target, value) = match opt.negated_of.and_then(|of| view.options.get(of)) {
+        Some(negated) => (negated, "false"),
+        None => (opt, "true"),
+    };
+    BoundVal {
+        key: target.bind_key(),
+        short: target.short_letter().map(str::to_owned),
+        value: value.to_owned(),
+        is_switch: true,
     }
 }
 
@@ -324,43 +320,129 @@ impl Call<'_, '_> {
         word.get(range.start..end).unwrap_or("")
     }
 
-    /// Values bound across the call (the word at the cursor aside).
-    pub(crate) fn declared(&self, catalog: &dyn Catalog) -> Given {
+    /// Walk every non-cursor scanned value (switches, scalars, glued flags, inline/word
+    /// sequences), populating either `given` ([`Self::declared`]) or `labels` ([`Self::labels`]).
+    fn collect_events(
+        &self,
+        catalog: &dyn Catalog,
+        mut given: Option<&mut Given>,
+        mut labels: Option<&mut Vec<Label>>,
+    ) {
+        let include_type_refs = labels.is_some();
         let (view, words) = (self.view, self.words);
-        let mut out = Given::new();
         let (mut tails, mut runs) = (BTreeSet::new(), BTreeSet::new());
-        let superseded = superseded_switches(view, self.scan);
-        for ev in &self.scan.events {
-            if ev.atom == self.hole {
-                continue;
+        let superseded = given
+            .is_some()
+            .then(|| superseded_switches(view, self.scan));
+        let emit_chars = |given: &mut Option<&mut Given>,
+                          labels: &mut Option<&mut Vec<Label>>,
+                          compiled: Compiled,
+                          text: &str| {
+            if let Ok(parse) = compiled.parse(Input::Chars(text), None)
+                && let Some(reading) = parse.readings.first()
+            {
+                let read = |b: &Binding| text.get(b.range.clone());
+                if let Some(out) = given.as_deref_mut() {
+                    out.extend(pairs(&compiled, &reading.bindings, read));
+                }
+                if let Some(out) = labels.as_deref_mut() {
+                    out.extend(labels_of(catalog, &compiled, &reading.bindings, read));
+                }
             }
+        };
+        let emit_words = |given: &mut Option<&mut Given>,
+                          labels: &mut Option<&mut Vec<Label>>,
+                          holes: &[ProtoHole],
+                          run: Range<usize>| {
+            if !include_type_refs
+                && holes.len() == 1
+                && matches!(holes[0].shape.strip_completion(), SyntaxShape::TypeRef(_))
+            {
+                return;
+            }
+            let compiled = Compiled::for_words(catalog, holes, &view.join_keys, true);
+            let mut tail: Vec<Option<&str>> = words[run.clone()].to_vec();
+            if let Some(at) = self
+                .hole
+                .checked_sub(run.start)
+                .filter(|&at| at < tail.len())
+            {
+                tail[at] = None;
+            }
+            if let Ok(parse) = compiled.parse(Input::Words(&tail), None)
+                && let Some(reading) = parse.readings.first()
+            {
+                let read = |b: &Binding| tail.get(b.atom).copied().flatten()?.get(b.range.clone());
+                if let Some(out) = given.as_deref_mut() {
+                    out.extend(pairs(&compiled, &reading.bindings, read));
+                }
+                if let Some(out) = labels.as_deref_mut() {
+                    out.extend(labels_of(catalog, &compiled, &reading.bindings, read));
+                }
+            }
+        };
+        let emit_shape = |given: &mut Option<&mut Given>,
+                          labels: &mut Option<&mut Vec<Label>>,
+                          shape: &SyntaxShape,
+                          name: Option<&str>,
+                          text: &str| {
+            if let Some(out) = labels.as_deref_mut()
+                && let Some(Completion::Ledger(ledger)) = shape_and_completion(catalog, shape).1
+            {
+                out.push(Label {
+                    ledger: ledger.name.item,
+                    op: ledger.op,
+                    value: text.to_owned(),
+                });
+                return;
+            }
+            if is_sequence_shape(catalog, shape)
+                && (include_type_refs
+                    || !matches!(shape.strip_completion(), SyntaxShape::TypeRef(_)))
+            {
+                emit_chars(
+                    given,
+                    labels,
+                    Compiled::for_shape(
+                        catalog,
+                        shape,
+                        name,
+                        &view.join_keys,
+                        true,
+                        Granularity::Chars,
+                    ),
+                    text,
+                );
+            }
+        };
+
+        for ev in self.scan.events.iter().filter(|ev| ev.atom != self.hole) {
             match ev.kind {
                 Kind::Option { slot } => {
                     let opt = &view.options[slot];
-                    if !opt.takes_value() && !opt.is_glued() && !superseded.contains(&ev.atom) {
+                    if let Some(out) = given.as_deref_mut()
+                        && !opt.takes_value()
+                        && !opt.is_glued()
+                        && superseded.as_ref().is_some_and(|s| !s.contains(&ev.atom))
+                    {
                         out.push(switch_given(view, slot));
                     }
                     if opt.is_glued()
                         && let Some(word) = words[ev.atom]
                     {
-                        let compiled =
-                            Compiled::for_glued(catalog, &opt.flag, &view.join_keys, true);
-                        if let Ok(parse) = compiled.parse(Input::Chars(word), None)
-                            && let Some(reading) = parse.readings.first()
-                        {
-                            out.extend(pairs(&compiled, &reading.bindings, |b| {
-                                word.get(b.range.clone())
-                            }));
-                        }
+                        emit_chars(
+                            &mut given,
+                            &mut labels,
+                            Compiled::for_glued(catalog, &opt.flag, &view.join_keys, true),
+                            word,
+                        );
                     }
                 }
                 Kind::Attached { slot } if view.options[slot].is_glued() => {}
-                Kind::Operand { slot } if view.options[slot].word_holes().is_some() => {
+                Kind::Operand { slot } if let Some(holes) = view.options[slot].word_holes() => {
                     let run = self.operand_run(slot, ev.atom);
-                    if runs.insert(run.start)
-                        && let Some(holes) = view.options[slot].word_holes()
-                    {
-                        out.extend(self.words_given(catalog, holes, run));
+                    if runs.insert(run.start) {
+                        emit_words(&mut given, &mut labels, holes, run);
                     }
                 }
                 Kind::Operand { slot } | Kind::Attached { slot } => {
@@ -370,61 +452,38 @@ impl Call<'_, '_> {
                     };
                     let Some(text) = text else { continue };
                     let opt = &view.options[slot];
-                    out.push(option_given(opt, text));
-                    if let Some(shape) = opt.value_shape()
-                        && is_sequence_shape(catalog, shape)
-                    {
-                        self.inline_shape_given(catalog, shape, None, text, &mut out);
+                    if let Some(out) = given.as_deref_mut() {
+                        out.push(option_given(opt, text));
+                    }
+                    if let Some(shape) = opt.value_shape() {
+                        emit_shape(&mut given, &mut labels, shape, None, text);
                     }
                 }
                 Kind::Positional { slot: Some(slot) } => {
                     let Some(text) = words[ev.atom] else { continue };
                     let pos = &view.positionals[slot];
-                    out.push(positional_given(pos, text));
-                    if let PosShape::Single(shape) = &pos.shape
-                        && is_sequence_shape(catalog, shape)
-                    {
-                        self.inline_shape_given(catalog, shape, Some(&pos.name), text, &mut out);
+                    if let Some(out) = given.as_deref_mut() {
+                        out.push(positional_given(pos, text));
+                    }
+                    if let PosShape::Single(shape) = &pos.shape {
+                        emit_shape(&mut given, &mut labels, shape, Some(&pos.name), text);
                     }
                 }
                 Kind::Tail { slot } if tails.insert(slot) => {
                     if let PosShape::Words(holes) = &view.positionals[slot].shape {
-                        out.extend(self.words_given(catalog, holes, ev.atom..words.len()));
+                        emit_words(&mut given, &mut labels, holes, ev.atom..words.len());
                     }
                 }
                 _ => {}
             }
         }
-        out
     }
 
-    fn inline_shape_given(
-        &self,
-        catalog: &dyn Catalog,
-        shape: &SyntaxShape,
-        name: Option<&str>,
-        text: &str,
-        out: &mut Given,
-    ) {
-        // Named types (except pure union aliases) have their own declaration scope.
-        if matches!(shape.strip_completion(), SyntaxShape::TypeRef(_)) {
-            return;
-        }
-        let compiled = Compiled::for_shape(
-            catalog,
-            shape,
-            name,
-            &self.view.join_keys,
-            true,
-            Granularity::Chars,
-        );
-        if let Ok(parse) = compiled.parse(Input::Chars(text), None)
-            && let Some(reading) = parse.readings.first()
-        {
-            out.extend(pairs(&compiled, &reading.bindings, |b| {
-                text.get(b.range.clone())
-            }));
-        }
+    /// Values bound across the call (the word at the cursor aside).
+    pub(crate) fn declared(&self, catalog: &dyn Catalog) -> Given {
+        let mut out = Given::new();
+        self.collect_events(catalog, Some(&mut out), None);
+        out
     }
 
     pub(crate) fn operand_run(&self, slot: usize, atom: usize) -> Range<usize> {
@@ -441,150 +500,11 @@ impl Call<'_, '_> {
         run
     }
 
-    fn words_given(&self, catalog: &dyn Catalog, holes: &[ProtoHole], run: Range<usize>) -> Given {
-        // Only collect bindings from inline holes (not named type aliases).
-        if holes.len() == 1 && matches!(holes[0].shape.strip_completion(), SyntaxShape::TypeRef(_))
-        {
-            return Given::new();
-        }
-        let start = run.start;
-        let compiled = Compiled::for_words(catalog, holes, &self.view.join_keys, true);
-        let mut tail: Vec<Option<&str>> = self.words[run].to_vec();
-        if let Some(at) = self.hole.checked_sub(start).filter(|&at| at < tail.len()) {
-            tail[at] = None;
-        }
-        let Ok(parse) = compiled.parse(Input::Words(&tail), None) else {
-            return Given::new();
-        };
-        (parse.readings.first())
-            .map(|r| {
-                pairs(&compiled, &r.bindings, |b| {
-                    tail[b.atom]?.get(b.range.clone())
-                })
-            })
-            .unwrap_or_default()
-    }
-
     /// Every ledger label written across the call (the word at the cursor aside), including inside
     /// named types.
     fn labels(&self, catalog: &dyn Catalog) -> Vec<Label> {
-        let (view, words) = (self.view, self.words);
         let mut out = Vec::new();
-        let mut runs = BTreeSet::new();
-        let scan_chars =
-            |shape: &SyntaxShape, name: Option<&str>, text: &str, out: &mut Vec<Label>| {
-                let compiled = Compiled::for_shape(
-                    catalog,
-                    shape,
-                    name,
-                    &view.join_keys,
-                    true,
-                    Granularity::Chars,
-                );
-                if let Ok(parse) = compiled.parse(Input::Chars(text), None)
-                    && let Some(reading) = parse.readings.first()
-                {
-                    out.extend(labels_of(catalog, &compiled, &reading.bindings, |b| {
-                        text.get(b.range.clone())
-                    }));
-                }
-            };
-        let scan_words = |holes: &[ProtoHole], run: Range<usize>, out: &mut Vec<Label>| {
-            let compiled = Compiled::for_words(catalog, holes, &view.join_keys, true);
-            let mut run_words: Vec<Option<&str>> = words[run.clone()].to_vec();
-            if let Some(at) = self
-                .hole
-                .checked_sub(run.start)
-                .filter(|&at| at < run_words.len())
-            {
-                run_words[at] = None;
-            }
-            if let Ok(parse) = compiled.parse(Input::Words(&run_words), None)
-                && let Some(reading) = parse.readings.first()
-            {
-                out.extend(labels_of(catalog, &compiled, &reading.bindings, |b| {
-                    run_words
-                        .get(b.atom)
-                        .copied()
-                        .flatten()?
-                        .get(b.range.clone())
-                }));
-            }
-        };
-        for ev in self.scan.events.iter().filter(|ev| ev.atom != self.hole) {
-            match ev.kind {
-                Kind::Option { slot } => {
-                    let opt = &view.options[slot];
-                    if opt.is_glued()
-                        && let Some(word) = words[ev.atom]
-                    {
-                        let compiled =
-                            Compiled::for_glued(catalog, &opt.flag, &view.join_keys, true);
-                        if let Ok(parse) = compiled.parse(Input::Chars(word), None)
-                            && let Some(reading) = parse.readings.first()
-                        {
-                            out.extend(labels_of(catalog, &compiled, &reading.bindings, |b| {
-                                word.get(b.range.clone())
-                            }));
-                        }
-                    }
-                }
-                Kind::Attached { slot } if view.options[slot].is_glued() => {}
-                Kind::Operand { slot } if view.options[slot].word_holes().is_some() => {
-                    let run = self.operand_run(slot, ev.atom);
-                    if runs.insert(run.start)
-                        && let Some(holes) = view.options[slot].word_holes()
-                    {
-                        scan_words(holes, run, &mut out);
-                    }
-                }
-                Kind::Operand { slot } | Kind::Attached { slot } => {
-                    let text = match ev.kind {
-                        Kind::Attached { .. } => words[ev.atom].and_then(|w| w.get(ev.sub.clone())),
-                        _ => words[ev.atom],
-                    };
-                    let (Some(shape), Some(text)) = (view.options[slot].value_shape(), text) else {
-                        continue;
-                    };
-                    if let Some(Completion::Ledger(ledger)) = shape_and_completion(catalog, shape).1
-                    {
-                        out.push(Label {
-                            ledger: ledger.name.item,
-                            op: ledger.op,
-                            value: text.to_owned(),
-                        });
-                    } else if is_sequence_shape(catalog, shape) {
-                        scan_chars(shape, None, text, &mut out);
-                    }
-                }
-                Kind::Positional { slot: Some(slot) } => {
-                    let Some(text) = words[ev.atom] else { continue };
-                    let pos = &view.positionals[slot];
-                    if let PosShape::Single(shape) = &pos.shape {
-                        if let Some(Completion::Ledger(ledger)) =
-                            shape_and_completion(catalog, shape).1
-                        {
-                            out.push(Label {
-                                ledger: ledger.name.item,
-                                op: ledger.op,
-                                value: text.to_owned(),
-                            });
-                        } else if is_sequence_shape(catalog, shape) {
-                            scan_chars(shape, Some(&pos.name), text, &mut out);
-                        }
-                    }
-                }
-                Kind::Tail { slot } => {
-                    let run = ev.atom..words.len();
-                    if runs.insert(run.start)
-                        && let PosShape::Words(holes) = &view.positionals[slot].shape
-                    {
-                        scan_words(holes, run, &mut out);
-                    }
-                }
-                _ => {}
-            }
-        }
+        self.collect_events(catalog, None, Some(&mut out));
         out
     }
 
@@ -607,8 +527,35 @@ impl Call<'_, '_> {
 }
 
 impl Router<'_> {
-    /// Answer a glued option spelling (`-c:v`, `-I<dir>`, `+<toolchain>`) at the cursor.
     #[allow(clippy::too_many_arguments)]
+    fn parse_and_answer<'t>(
+        &self,
+        cx: &Call<'_, '_>,
+        owner_key: &[String],
+        compiled: &Compiled,
+        input: Input<'t>,
+        cursor: Cursor<'_>,
+        base: usize,
+        at: usize,
+        outer: &Outer,
+        read: &dyn Fn(&Binding) -> Option<&'t str>,
+        inline: bool,
+        sections: &mut Vec<Section>,
+    ) {
+        let Ok(parse) = compiled.parse(input, Some(cursor)) else {
+            sections.push(Section::opaque(
+                owner_key.to_vec(),
+                Part::Value,
+                "sequence-overflow",
+            ));
+            return;
+        };
+        self.answer_parse(
+            cx, owner_key, compiled, &parse, base, at, outer, read, inline, sections,
+        );
+    }
+
+    /// Answer a glued option spelling (`-c:v`, `-I<dir>`, `+<toolchain>`) at the cursor.
     pub(crate) fn answer_glued(
         &self,
         cx: &Call<'_, '_>,
@@ -624,17 +571,13 @@ impl Router<'_> {
             offset: 0,
             fits: cx.fits,
         };
-        let owner_key = cx.view.option_key(opt_idx);
-        let Ok(parse) = compiled.parse(Input::Chars(word), Some(cursor)) else {
-            sections.push(Section::opaque(owner_key, Part::Value, "sequence-overflow"));
-            return;
-        };
         let read = |b: &Binding| word.get(b.range.clone());
-        self.answer_parse(
+        self.parse_and_answer(
             cx,
-            &owner_key,
+            &cx.view.option_key(opt_idx),
             &compiled,
-            &parse,
+            Input::Chars(word),
+            cursor,
             0,
             at,
             &Outer::default(),
@@ -645,7 +588,6 @@ impl Router<'_> {
     }
 
     /// Answer a words-level sequence (`FlagValue::Words` or `PosShape::Words`).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn answer_words(
         &self,
         cx: &Call<'_, '_>,
@@ -662,30 +604,23 @@ impl Router<'_> {
         let Some(rel_hole) = cx.hole.checked_sub(start) else {
             return;
         };
-        let tail: Vec<Option<&str>> = cx.words[run].to_vec();
+        let tail = &cx.words[run];
         let cursor = Cursor {
             at: rel_hole,
             offset: typed_in_hole,
             fits: cx.fits,
-        };
-        let Ok(parse) = compiled.parse(Input::Words(&tail), Some(cursor)) else {
-            sections.push(Section::opaque(
-                owner_key.to_vec(),
-                Part::Value,
-                "sequence-overflow",
-            ));
-            return;
         };
         let read = |b: &Binding| tail.get(b.atom).copied().flatten()?.get(b.range.clone());
         let outer = Outer {
             first_word: Some(start),
             ..Outer::default()
         };
-        self.answer_parse(
+        self.parse_and_answer(
             cx,
             owner_key,
             &compiled,
-            &parse,
+            Input::Words(tail),
+            cursor,
             0,
             typed_in_hole,
             &outer,
@@ -710,13 +645,11 @@ impl Router<'_> {
         skip: &BTreeSet<String>,
         sections: &mut Vec<Section>,
     ) {
-        // `list<ld>` or bare `ExternArgv`: command line inside a word.
         if let Some(command) = extern_argv_command(shape) {
             self.answer_argv_of(cx, command, ",", range, at, sections);
             return;
         }
 
-        // Sequence-shaped word slot (inline sequence, `TypeRef`, `List<T>`, `Record<...>`, `OneOf`).
         if is_sequence_shape(self.catalog, shape) {
             let inline = match shape.strip_completion() {
                 SyntaxShape::TypeRef(id) => self
@@ -733,27 +666,19 @@ impl Router<'_> {
                 inline,
                 Granularity::Chars,
             );
-            let word = cx.word();
-            let text = &word[range.clone()];
+            let text = &cx.word()[range.clone()];
             let cursor = Cursor {
                 at: text.floor_char_boundary(at.clamp(range.start, range.end) - range.start),
                 offset: 0,
                 fits: cx.fits,
             };
-            let Ok(parse) = compiled.parse(Input::Chars(text), Some(cursor)) else {
-                sections.push(Section::opaque(
-                    owner_key.to_vec(),
-                    Part::Value,
-                    "sequence-overflow",
-                ));
-                return;
-            };
             let read = |b: &Binding| text.get(b.range.clone());
-            self.answer_parse(
+            self.parse_and_answer(
                 cx,
                 owner_key,
                 &compiled,
-                &parse,
+                Input::Chars(text),
+                cursor,
                 range.start,
                 at,
                 &Outer::default(),
@@ -764,7 +689,6 @@ impl Router<'_> {
             return;
         }
 
-        // Scalar / `@source` slot.
         let atom = &cx.atoms[cx.hole];
         let typed = cx.typed(&range, at);
         let mut section = Section::new(
@@ -805,7 +729,6 @@ impl Router<'_> {
             return;
         }
 
-        // Plain shape with no `@source`.
         match base_shape {
             SyntaxShape::Filepath | SyntaxShape::GlobPattern | SyntaxShape::Any => {
                 self.defer_paths(cx, &mut section, false, range);
@@ -819,9 +742,7 @@ impl Router<'_> {
                         push_offer(&mut section, atom, &range, b, None, part.clone());
                     }
                 }
-                if section.offers.is_empty() {
-                    section.verdict = Verdict::Empty("no-match");
-                }
+                section.finish_offers();
             }
             SyntaxShape::ExternalArgument => {
                 section.verdict = Verdict::Deferred(Deferred::Fallback);
@@ -861,9 +782,7 @@ impl Router<'_> {
                         push_offer(section, atom, &range, &w, None, part.clone());
                     }
                 }
-                if section.offers.is_empty() {
-                    section.verdict = Verdict::Empty("no-match");
-                }
+                section.finish_offers();
             }
             Completion::Command(decl_id) => {
                 self.answer_provider_table(
@@ -910,9 +829,7 @@ impl Router<'_> {
                             push_offer(section, atom, &range, &label, None, part.clone());
                         }
                     }
-                    if section.offers.is_empty() {
-                        section.verdict = Verdict::Empty("no-match");
-                    }
+                    section.finish_offers();
                 }
             },
             Completion::Delegation(_) => {
@@ -958,9 +875,7 @@ impl Router<'_> {
                 push_offer(section, atom, &range, &cand, desc, part.clone());
             }
         }
-        if section.offers.is_empty() {
-            section.verdict = Verdict::Empty("no-match");
-        }
+        section.finish_offers();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1242,11 +1157,11 @@ impl Router<'_> {
                 Completion::Delegation(Delegation::Command {
                     until, placeholder, ..
                 }) => {
-                    // Lead Req #4: inside a command body (`find . -exec rm ⌶`), route the nested
-                    // command if declared (else defer to CommandLine) AND offer its placeholder
-                    // (e.g. `{}`) once the command word is present!
+                    // Inside a command body (`find . -exec rm ⌶`), route the nested command (or
+                    // defer to CommandLine) AND offer its placeholder/terminators once the command
+                    // word is present.
                     if cx.hole > command_from {
-                        let mut inner = Vec::new();
+                        let before = sections.len();
                         self.route_call(
                             cx.atoms,
                             command_from,
@@ -1254,16 +1169,14 @@ impl Router<'_> {
                             typed.len(),
                             cx.fits,
                             cx.depth + 1,
-                            &mut inner,
+                            sections,
                         );
-                        if inner.is_empty() {
+                        if sections.len() == before {
                             section.verdict = Verdict::Deferred(Deferred::CommandLine {
                                 from_atom: command_from,
                                 byte_start: cx.atoms[command_from].span.start,
                             });
                             sections.push(section);
-                        } else {
-                            sections.extend(inner);
                         }
                         crate::router::push_body_terminators(
                             owner_key.to_vec(),
@@ -1278,18 +1191,17 @@ impl Router<'_> {
                         );
                         return;
                     }
-                    if self.offer_command_head(&mut section, atom, range.clone(), typed, cx.fits) {
-                        sections.push(section);
-                        return;
+                    if !self.offer_command_head(&mut section, atom, range.clone(), typed, cx.fits) {
+                        let byte_start = if command_from == cx.hole {
+                            sub_range(atom, range).start
+                        } else {
+                            cx.atoms[command_from].span.start
+                        };
+                        section.verdict = Verdict::Deferred(Deferred::CommandLine {
+                            from_atom: command_from,
+                            byte_start,
+                        });
                     }
-                    let byte_start = match command_from == cx.hole {
-                        true => sub_range(atom, range.clone()).start,
-                        false => cx.atoms[command_from].span.start,
-                    };
-                    section.verdict = Verdict::Deferred(Deferred::CommandLine {
-                        from_atom: command_from,
-                        byte_start,
-                    });
                     sections.push(section);
                     return;
                 }
@@ -1314,7 +1226,6 @@ impl Router<'_> {
             return;
         }
 
-        // No `@source` on hole: inspect base shape & lexeme.
         match (&base_shape, &def.lexeme) {
             (SyntaxShape::Filepath | SyntaxShape::GlobPattern, _) => {
                 self.defer_paths(cx, &mut section, false, range);
@@ -1328,9 +1239,7 @@ impl Router<'_> {
                         push_offer(&mut section, atom, &range, w, None, part.clone());
                     }
                 }
-                if section.offers.is_empty() {
-                    section.verdict = Verdict::Empty("no-match");
-                }
+                section.finish_offers();
             }
             _ => {
                 section.verdict = Verdict::Text;
@@ -1352,13 +1261,10 @@ impl Router<'_> {
         typed: &str,
         skip: &BTreeSet<String>,
     ) {
+        let column = source.column.as_ref().map(|c| c.item.as_str());
         match &source.table {
-            TableRef::Builtin(BuiltinTable::Cwd) => {
-                self.defer_paths(cx, section, true, range);
-            }
-            TableRef::Builtin(BuiltinTable::None) => {
-                section.verdict = Verdict::Text;
-            }
+            TableRef::Builtin(BuiltinTable::Cwd) => self.defer_paths(cx, section, true, range),
+            TableRef::Builtin(BuiltinTable::None) => section.verdict = Verdict::Text,
             TableRef::Builtin(table) => {
                 self.answer_system(cx, section, *table, range, typed, skip);
             }
@@ -1367,18 +1273,13 @@ impl Router<'_> {
                     section.verdict = Verdict::Opaque("invalid-const-table".into());
                     return;
                 };
-                let fixed: Vec<(String, String)> = source
-                    .fixed
-                    .iter()
-                    .map(|f| (f.column.item.clone(), f.value.item.clone()))
-                    .collect();
                 self.narrow_and_offer_table(
                     cx,
                     section,
                     &rows,
                     "const",
-                    source.column.as_ref().map(|c| c.item.as_str()),
-                    &fixed,
+                    column,
+                    &source.fixed,
                     key,
                     scope_keys,
                     given,
@@ -1389,17 +1290,12 @@ impl Router<'_> {
                 );
             }
             TableRef::Provider(decl_id) => {
-                let fixed: Vec<(String, String)> = source
-                    .fixed
-                    .iter()
-                    .map(|f| (f.column.item.clone(), f.value.item.clone()))
-                    .collect();
                 self.answer_provider_table(
                     cx,
                     section,
                     *decl_id,
-                    source.column.as_ref().map(|c| c.item.as_str()),
-                    &fixed,
+                    column,
+                    &source.fixed,
                     key,
                     scope_keys,
                     given,
@@ -1418,7 +1314,7 @@ impl Router<'_> {
         section: &mut Section,
         decl_id: DeclId,
         column: Option<&str>,
-        fixed: &[(String, String)],
+        fixed: &[FixedColumn],
         key: Option<&str>,
         scope_keys: &[String],
         given: &[Given],
@@ -1493,7 +1389,7 @@ impl Router<'_> {
         rows: &Table,
         source: &str,
         explicit_column: Option<&str>,
-        fixed_cols: &[(String, String)],
+        fixed_cols: &[FixedColumn],
         key: Option<&str>,
         scope_keys: &[String],
         given: &[Given],
@@ -1518,12 +1414,16 @@ impl Router<'_> {
         };
         let fixed: Vec<&[String]> = (rows.rows().iter())
             .map(Vec::as_slice)
-            .filter(|row| (fixed_cols.iter()).all(|(k, v)| rows.cell(row, k) == Some(v.as_str())))
+            .filter(|row| {
+                fixed_cols
+                    .iter()
+                    .all(|f| rows.cell(row, &f.column.item) == Some(f.value.item.as_str()))
+            })
             .collect();
         let own = key.map(|k| k.trim_start_matches(['-', '+', '/']));
         let joins: Vec<&str> = (scope_keys.iter())
             .map(String::as_str)
-            .filter(|&k| Some(k) != own && k != column)
+            .filter(|&k| Some(k) != own && k != column && rows.column(k).is_some())
             .collect();
         let part = section.owner.part.clone();
         let atom = &cx.atoms[cx.hole];
@@ -1534,7 +1434,7 @@ impl Router<'_> {
             let mut kept = fixed.clone();
             for &join_key in &joins {
                 let values = values_for_join(reading, join_key);
-                if values.is_empty() || rows.column(join_key).is_none() || join_key == column {
+                if values.is_empty() {
                     continue;
                 }
                 kept.retain(|row| {
@@ -1632,7 +1532,7 @@ impl Router<'_> {
     }
 }
 
-fn extern_argv_command(shape: &SyntaxShape) -> Option<&str> {
+pub(crate) fn extern_argv_command(shape: &SyntaxShape) -> Option<&str> {
     match shape.strip_completion() {
         SyntaxShape::List(inner) => match inner.strip_completion() {
             SyntaxShape::ExternArgv(cmd) => Some(cmd.as_str()),

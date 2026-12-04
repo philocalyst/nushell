@@ -108,8 +108,7 @@ impl Scan {
             let mut push = |kind, sub: Range<usize>| events.push(Event { atom, sub, kind });
 
             if let Some(slot) = tail {
-                let lazy = positional_command_delegation(view, catalog, slot)
-                    .is_some_and(|(_, _, lazy)| lazy);
+                let lazy = is_lazy_command_positional(view, catalog, slot);
                 if lazy && let Some((opt, left)) = owed {
                     owed = left.filter(|&n| n > 1).map(|n| (opt, Some(n - 1)));
                     push(Kind::Operand { slot: opt }, whole);
@@ -354,26 +353,26 @@ pub fn spelling_of(s: &str) -> &str {
     }
 }
 
+fn short_option(view: &CallView, ch: char) -> Option<usize> {
+    let mut buf = [0u8; 5];
+    buf[0] = b'-';
+    let len = ch.encode_utf8(&mut buf[1..]).len() + 1;
+    view.option(std::str::from_utf8(&buf[..len]).ok()?)
+}
+
 /// Whether `word` is a single-dash short-option cluster (`-Syu`, `-yuS`) mentioning short switch
 /// `opt_idx` before any option that consumes the rest of the word as an attached value (Gap 4).
 pub(crate) fn cluster_mentions_option(view: &CallView, word: &str, opt_idx: usize) -> bool {
-    if !word.starts_with('-') || word.starts_with("--") || word.len() <= 2 || word.contains('=') {
-        return false;
-    }
-    let Some(opt) = view.options.get(opt_idx) else {
-        return false;
-    };
-    if opt.arity != OptionArity::Switch {
+    if !word.starts_with('-')
+        || word.starts_with("--")
+        || word.len() <= 2
+        || word.contains('=')
+        || view.options.get(opt_idx).map(|o| o.arity) != Some(OptionArity::Switch)
+    {
         return false;
     }
     for ch in word[1..].chars() {
-        let mut buf = [0u8; 5];
-        buf[0] = b'-';
-        let len = ch.encode_utf8(&mut buf[1..]).len() + 1;
-        let Ok(short) = std::str::from_utf8(&buf[..len]) else {
-            return false;
-        };
-        if let Some(found) = view.option(short) {
+        if let Some(found) = short_option(view, ch) {
             if found == opt_idx {
                 return true;
             }
@@ -403,23 +402,29 @@ fn option_command_until(
     }
 }
 
-fn positional_command_delegation(
-    view: &CallView,
-    catalog: &dyn Catalog,
-    slot: usize,
-) -> Option<(Vec<String>, bool, bool)> {
-    let PosShape::Single(shape) = &view.positionals.get(slot)?.shape else {
-        return None;
+fn is_lazy_command_positional(view: &CallView, catalog: &dyn Catalog, slot: usize) -> bool {
+    let Some(PosShape::Single(shape)) = view.positionals.get(slot).map(|p| &p.shape) else {
+        return false;
     };
-    match shape_and_completion(catalog, shape).1 {
+    matches!(
+        shape_and_completion(catalog, shape).1,
         Some(Completion::Delegation(Delegation::Command {
-            until,
-            repeat,
-            lazy,
+            lazy: true,
             ..
-        })) => Some((until, repeat, lazy)),
-        _ => None,
-    }
+        }))
+    )
+}
+
+fn chars_viable(compiled: &Compiled, s: &str) -> bool {
+    let fits = |typed: &str, candidate: &str| candidate.starts_with(typed);
+    let cursor = Cursor {
+        at: s.len(),
+        offset: 0,
+        fits: &fits,
+    };
+    compiled
+        .parse(Input::Chars(s), Some(cursor))
+        .is_ok_and(|p| p.complete || p.viable || !p.candidates.is_empty())
 }
 
 fn typed_positional<'p>(
@@ -464,20 +469,13 @@ fn fits_type(
                     true,
                     Granularity::Chars,
                 );
-                if typing {
-                    let fits = |typed: &str, candidate: &str| candidate.starts_with(typed);
-                    let cursor = Cursor {
-                        at: word.len(),
-                        offset: 0,
-                        fits: &fits,
-                    };
-                    return compiled
-                        .parse(Input::Chars(word), Some(cursor))
-                        .is_ok_and(|p| p.complete || p.viable || !p.candidates.is_empty());
-                }
-                return compiled
-                    .parse(Input::Chars(word), None)
-                    .is_ok_and(|p| p.complete);
+                return if typing {
+                    chars_viable(&compiled, word)
+                } else {
+                    compiled
+                        .parse(Input::Chars(word), None)
+                        .is_ok_and(|p| p.complete)
+                };
             }
             let (base, completion) = shape_and_completion(catalog, shape);
             match (&completion, &base) {
@@ -494,19 +492,13 @@ fn fits_type(
 }
 
 fn spelled_glued(view: &CallView, catalog: &dyn Catalog, s: &str) -> Option<Spelled> {
-    let fits = |typed: &str, candidate: &str| candidate.starts_with(typed);
     let (slot, lead) = (view.options.iter().enumerate())
         .filter(|(_, opt)| opt.is_glued() && s.starts_with(&opt.leading))
         .filter(|(_, opt)| {
-            let compiled = Compiled::for_glued(catalog, &opt.flag, &view.join_keys, true);
-            let cursor = Cursor {
-                at: s.len(),
-                offset: 0,
-                fits: &fits,
-            };
-            compiled
-                .parse(Input::Chars(s), Some(cursor))
-                .is_ok_and(|p| p.complete || p.viable || !p.candidates.is_empty())
+            chars_viable(
+                &Compiled::for_glued(catalog, &opt.flag, &view.join_keys, true),
+                s,
+            )
         })
         .map(|(i, opt)| (i, opt.leading.as_str()))
         .max_by_key(|(_, lead)| lead.len())?;
@@ -516,6 +508,30 @@ fn spelled_glued(view: &CallView, catalog: &dyn Catalog, s: &str) -> Option<Spel
     ];
     let waits = view.options[slot].arity.expects_operand().then_some(slot);
     Some((parts, waits))
+}
+
+fn finish_long_option(
+    view: &CallView,
+    slot: usize,
+    name_len: usize,
+    s_len: usize,
+) -> Option<Spelled> {
+    let arity = view.options[slot].arity;
+    if name_len < s_len {
+        return (arity != OptionArity::Switch).then(|| {
+            (
+                vec![
+                    (Kind::Option { slot }, 0..name_len),
+                    (Kind::Attached { slot }, name_len + 1..s_len),
+                ],
+                None,
+            )
+        });
+    }
+    Some((
+        vec![(Kind::Option { slot }, 0..s_len)],
+        arity.expects_operand().then_some(slot),
+    ))
 }
 
 fn spelled_prefix(view: &CallView, s: &str) -> Option<Spelled> {
@@ -528,36 +544,13 @@ fn spelled_prefix(view: &CallView, s: &str) -> Option<Spelled> {
         (Some(only), None) if name.len() > 2 => only,
         _ => return None,
     };
-    let arity = view.options[slot].arity;
-    let mut parts = vec![(Kind::Option { slot }, 0..name.len())];
-    if name.len() < s.len() {
-        if arity == OptionArity::Switch {
-            return None;
-        }
-        parts.push((Kind::Attached { slot }, name.len() + 1..s.len()));
-        return Some((parts, None));
-    }
-    Some((parts, arity.expects_operand().then_some(slot)))
+    finish_long_option(view, slot, name.len(), s.len())
 }
 
 fn spelled(view: &CallView, catalog: &dyn Catalog, s: &str) -> Option<Spelled> {
-    if s.starts_with("--")
-        && let Some((name, _)) = s.split_once('=')
-        && let Some(slot) = view.option(name).filter(|&i| !view.options[i].is_glued())
-    {
-        return (view.options[slot].arity != OptionArity::Switch).then(|| {
-            (
-                vec![
-                    (Kind::Option { slot }, 0..name.len()),
-                    (Kind::Attached { slot }, name.len() + 1..s.len()),
-                ],
-                None,
-            )
-        });
-    }
-    if let Some(slot) = view.option(s).filter(|&i| !view.options[i].is_glued()) {
-        let waits = view.options[slot].arity.expects_operand().then_some(slot);
-        return Some((vec![(Kind::Option { slot }, 0..s.len())], waits));
+    let name = spelling_of(s);
+    if let Some(slot) = view.option(name).filter(|&i| !view.options[i].is_glued()) {
+        return finish_long_option(view, slot, name.len(), s.len());
     }
     if let Some(found) = spelled_glued(view, catalog, s) {
         return Some(found);
@@ -579,11 +572,7 @@ fn spelled_cluster(view: &CallView, s: &str, skip_bytes: usize) -> Option<Spelle
     for (rel, ch) in s[skip_bytes..].char_indices() {
         let at = skip_bytes + rel;
         let end = at + ch.len_utf8();
-        let mut buf = [0u8; 5];
-        buf[0] = b'-';
-        let len = ch.encode_utf8(&mut buf[1..]).len() + 1;
-        let short = std::str::from_utf8(&buf[..len]).ok()?;
-        let slot = view.option(short)?;
+        let slot = short_option(view, ch)?;
         let start = if at == skip_bytes { 0 } else { at };
         out.push((Kind::Option { slot }, start..end));
         let arity = view.options[slot].arity;
@@ -594,8 +583,7 @@ fn spelled_cluster(view: &CallView, s: &str, skip_bytes: usize) -> Option<Spelle
             out.push((Kind::Attached { slot }, end..s.len()));
             return Some((out, None));
         }
-        let waits = arity.expects_operand().then_some(slot);
-        return Some((out, waits));
+        return Some((out, arity.expects_operand().then_some(slot)));
     }
     (!out.is_empty()).then_some((out, None))
 }
@@ -604,7 +592,7 @@ fn spelled_bundle(view: &CallView, word: &str) -> Option<Bundled> {
     let mut parts = Vec::new();
     let mut waiting = Vec::new();
     for (at, ch) in word.char_indices() {
-        let slot = view.option(&format!("-{ch}"))?;
+        let slot = short_option(view, ch)?;
         parts.push((Kind::Option { slot }, at..at + ch.len_utf8()));
         if view.options[slot].arity.expects_operand() {
             waiting.push(slot);

@@ -8,8 +8,8 @@
 use crate::router::Catalog;
 use nu_protocol::{
     BuiltinTable, Completion, Delegation, Element, ElementKind, ExternDecl, ExternReading,
-    ExternRule, ExternRuleKind, FlagSpec, FlagValue, Hole, Repeat, RoutePart, Sequence,
-    SpellingPart, SyntaxShape, TableRef, TypeAliasId,
+    ExternRule, ExternRuleKind, FlagSpec, FlagValue, Hole, Repeat, RoutePart, SpellingPart,
+    SyntaxShape, TableRef, TypeAliasId,
 };
 use nu_utils::NuCow;
 use std::{collections::BTreeSet, fmt, sync::Arc};
@@ -236,19 +236,14 @@ pub fn parse_terminators(until: &[String]) -> Vec<Terminator> {
 /// Uses an explicit `--placeholder`, a multi-word terminator prefix (`"{} +"` -> `"{}"`), or the
 /// POSIX `find -exec` convention (`--until [";" "+"]` -> `"{}"`).
 pub fn effective_placeholder(until: &[String], placeholder: Option<&str>) -> Option<String> {
-    if let Some(ph) = placeholder.filter(|s| !s.is_empty()) {
-        return Some(ph.to_owned());
-    }
-    for raw in until {
-        let mut parts = raw.split_whitespace();
-        if let (Some(first), Some(_)) = (parts.next(), parts.next()) {
-            return Some(first.to_owned());
-        }
-    }
-    if until.iter().any(|u| u == ";") && until.iter().any(|u| u == "+") {
-        return Some("{}".to_owned());
-    }
-    None
+    placeholder
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| parse_terminators(until).into_iter().find_map(|t| t.after))
+        .or_else(|| {
+            (until.iter().any(|u| u == ";") && until.iter().any(|u| u == "+"))
+                .then(|| "{}".to_owned())
+        })
 }
 
 /// A flat, ephemeral view of one reading of a command route for scanning, rule evaluation,
@@ -281,7 +276,7 @@ impl CallView {
         globals: &[OptionView],
         global_rules: &[RuleView],
     ) -> Vec<Self> {
-        body_variants(&reading.elements)
+        split_mixed(&reading.elements, 0, BODY_VARIANTS)
             .into_iter()
             .map(|body| {
                 let mut view = Self::from_body(catalog, route, decl, reading, &body);
@@ -289,23 +284,6 @@ impl CallView {
                 view
             })
             .collect()
-    }
-
-    fn empty(decl: &ExternDecl) -> Self {
-        Self {
-            route: Vec::new(),
-            options: Vec::new(),
-            positionals: Vec::new(),
-            rules: Vec::new(),
-            join_keys: Vec::new(),
-            no_terminator: decl.no_terminator,
-            prefix: decl.prefix,
-            bundle: decl.bundle,
-            last_wins: Vec::new(),
-            has_command_wide: false,
-            description: String::new(),
-            route_after_terminator: false,
-        }
     }
 
     fn from_body(
@@ -317,7 +295,13 @@ impl CallView {
     ) -> Self {
         let mut view = Self {
             route: route.to_vec(),
+            options: Vec::new(),
+            positionals: Vec::new(),
+            rules: Vec::new(),
             join_keys: reading.join_keys.clone(),
+            no_terminator: decl.no_terminator,
+            prefix: decl.prefix,
+            bundle: decl.bundle,
             last_wins: reading.last_wins.iter().map(|s| s.item.clone()).collect(),
             has_command_wide: reading.complete.is_some(),
             description: if reading.description.is_empty() {
@@ -325,7 +309,7 @@ impl CallView {
             } else {
                 reading.description.clone()
             },
-            ..Self::empty(decl)
+            route_after_terminator: false,
         };
 
         let mut after_terminator = false;
@@ -355,13 +339,11 @@ impl CallView {
         );
         view.push_rests(catalog, &rests_before, false);
         view.push_rests(catalog, &rests_after, true);
-
-        for rule in &reading.rules {
-            if let Some(mapped) = view.map_extern_rule(rule) {
-                view.rules.push(mapped);
-            }
-        }
-
+        view.rules = reading
+            .rules
+            .iter()
+            .filter_map(|r| view.map_extern_rule(r))
+            .collect();
         view
     }
 
@@ -374,41 +356,25 @@ impl CallView {
         if !decl.global.is_any() {
             return (Vec::new(), Vec::new());
         }
-        let mut temp = Self::empty(decl);
-        let mut after = false;
-        let (mut rb, mut ra) = (Vec::new(), Vec::new());
-        temp.collect_elements(
-            catalog,
-            &reading.elements,
-            None,
-            "",
-            &mut after,
-            &mut rb,
-            &mut ra,
-        );
-
+        let temp = Self::from_body(catalog, &[], decl, reading, &reading.elements);
         let mut kept_opts = Vec::new();
         let mut old_to_new: Vec<Option<usize>> = vec![None; temp.options.len()];
         for (i, opt) in temp.options.iter().enumerate() {
-            let matches = match opt.negated_of {
-                Some(base) => old_to_new.get(base).copied().flatten().is_some(),
+            let neg = opt
+                .negated_of
+                .and_then(|base| old_to_new.get(base).copied().flatten());
+            let keep = match opt.negated_of {
+                Some(_) => neg.is_some(),
                 None => decl.global.matches_flag(&opt.flag),
             };
-            if matches {
+            if keep {
                 let mut cloned = opt.clone();
-                cloned.negated_of = cloned
-                    .negated_of
-                    .and_then(|base| old_to_new.get(base).copied().flatten());
+                cloned.negated_of = neg;
                 old_to_new[i] = Some(kept_opts.len());
                 kept_opts.push(cloned);
             }
         }
-        let mapped: Vec<RuleView> = reading
-            .rules
-            .iter()
-            .filter_map(|r| temp.map_extern_rule(r))
-            .collect();
-        (kept_opts, remap_rules(&mapped, &old_to_new))
+        (kept_opts, remap_rules(&temp.rules, &old_to_new))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -654,31 +620,26 @@ impl CallView {
     fn absorb_globals(&mut self, globals: &[OptionView], global_rules: &[RuleView]) {
         let mut old_to_new: Vec<Option<usize>> = vec![None; globals.len()];
         for (i, opt) in globals.iter().enumerate() {
-            if let Some(base) = opt.negated_of {
-                let Some(new_base) = old_to_new.get(base).copied().flatten() else {
-                    continue;
-                };
-                if self.option(&opt.leading).is_some() {
-                    continue;
-                }
-                let mut cloned = opt.clone();
-                cloned.negated_of = Some(new_base);
-                let at = self.options.len();
-                self.options.push(cloned);
-                old_to_new[i] = Some(at);
-                continue;
-            }
+            let neg = match opt.negated_of {
+                Some(base) => match old_to_new.get(base).copied().flatten() {
+                    Some(new_base) => Some(new_base),
+                    None => continue,
+                },
+                None => None,
+            };
             let shadowed = self.option(&opt.leading).is_some()
-                || opt
-                    .short
-                    .as_deref()
-                    .is_some_and(|s| self.option(s).is_some());
+                || (neg.is_none()
+                    && opt
+                        .short
+                        .as_deref()
+                        .is_some_and(|s| self.option(s).is_some()));
             if shadowed {
                 continue;
             }
-            let at = self.options.len();
-            self.options.push(opt.clone());
-            old_to_new[i] = Some(at);
+            let mut cloned = opt.clone();
+            cloned.negated_of = neg;
+            old_to_new[i] = Some(self.options.len());
+            self.options.push(cloned);
         }
         self.rules.extend(remap_rules(global_rules, &old_to_new));
     }
@@ -777,10 +738,6 @@ impl CallView {
 }
 
 /// Split mixed groups (`(--from-file(-f): path | filter: jq-expr)`) into separate reading bodies.
-fn body_variants(elements: &[Element]) -> Vec<Vec<Element>> {
-    split_mixed(elements, 0, BODY_VARIANTS)
-}
-
 fn split_mixed(elements: &[Element], from: usize, budget: usize) -> Vec<Vec<Element>> {
     let mixed = (elements.iter().enumerate().skip(from)).find_map(|(at, element)| {
         let ElementKind::Group(group) = &element.kind else {
@@ -917,22 +874,12 @@ fn is_word_level_inner(
                 .resolve_type(*id)
                 .is_some_and(|(_, resolved)| is_word_level_inner(catalog, &resolved, seen))
         }
-        SyntaxShape::Sequence(seq) => sequence_is_word_level(catalog, seq, seen),
+        SyntaxShape::Sequence(seq) => seq
+            .branches
+            .iter()
+            .any(|b| elements_are_word_level(catalog, &b.elements, seen)),
         _ => false,
     }
-}
-
-fn sequence_is_word_level(
-    catalog: &dyn Catalog,
-    seq: &Sequence,
-    seen: &mut BTreeSet<TypeAliasId>,
-) -> bool {
-    for branch in &seq.branches {
-        if elements_are_word_level(catalog, &branch.elements, seen) {
-            return true;
-        }
-    }
-    false
 }
 
 fn elements_are_word_level(
@@ -940,38 +887,28 @@ fn elements_are_word_level(
     elements: &[Element],
     seen: &mut BTreeSet<TypeAliasId>,
 ) -> bool {
-    // Check individual elements first.
-    for el in elements {
-        match &el.kind {
-            ElementKind::Flag(_) | ElementKind::Terminator => return true,
-            ElementKind::Hole(hole) => {
-                if hole.rest || is_word_level_inner(catalog, &hole.shape, seen) {
-                    return true;
-                }
-            }
-            ElementKind::Group(group) => {
-                if sequence_is_word_level(catalog, &group.body, seen) {
-                    return true;
-                }
-                // A repeated group whose body is a single free element (`(arg: string)*`) needs
-                // word boundaries between repetitions unless it is a closed set or contains a
-                // literal separator.
-                if matches!(group.repeat, Repeat::ZeroOrMore | Repeat::OneOrMore)
+    let any_element = elements.iter().any(|el| match &el.kind {
+        ElementKind::Flag(_) | ElementKind::Terminator => true,
+        ElementKind::Hole(hole) => hole.rest || is_word_level_inner(catalog, &hole.shape, seen),
+        ElementKind::Group(group) => {
+            group
+                .body
+                .branches
+                .iter()
+                .any(|b| elements_are_word_level(catalog, &b.elements, seen))
+                || (matches!(group.repeat, Repeat::ZeroOrMore | Repeat::OneOrMore)
                     && group.body.branches.iter().any(|b| {
                         !b.elements.is_empty()
                             && b.elements.iter().all(|e| is_free_element(catalog, e))
-                    })
-                {
-                    return true;
-                }
-            }
-            _ => {}
+                    }))
         }
-    }
-    // Check adjacent free elements with no literal separator (`[program: string (arg: string)*]`).
-    elements
-        .windows(2)
-        .any(|pair| edge_is_free(catalog, &pair[0], true) && edge_is_free(catalog, &pair[1], false))
+        _ => false,
+    });
+    // Also word-level when adjacent free elements have no literal separator (`[prog (arg)*]`).
+    any_element
+        || elements.windows(2).any(|pair| {
+            edge_is_free(catalog, &pair[0], true) && edge_is_free(catalog, &pair[1], false)
+        })
 }
 
 fn remap_rules(rules: &[RuleView], map: &[Option<usize>]) -> Vec<RuleView> {
@@ -1098,7 +1035,6 @@ pub fn format_shape_label(catalog: &dyn Catalog, shape: &SyntaxShape) -> String 
             .resolve_type(*id)
             .map(|(name, _)| name)
             .unwrap_or_else(|| "type".into()),
-        SyntaxShape::Sequence(_) => "sequence".into(),
         SyntaxShape::List(inner) => format!("list<{}>", format_shape_label(catalog, inner)),
         SyntaxShape::Record(fields) if !fields.is_empty() => {
             let names: Vec<&str> = fields.iter().take(4).map(|(k, _)| k.as_str()).collect();
@@ -1113,15 +1049,6 @@ pub fn format_shape_label(catalog: &dyn Catalog, shape: &SyntaxShape) -> String 
             .map(|s| format_shape_label(catalog, s))
             .collect::<Vec<_>>()
             .join(" | "),
-        SyntaxShape::Filepath => "path".into(),
-        SyntaxShape::Directory => "directory".into(),
-        SyntaxShape::GlobPattern => "glob".into(),
-        SyntaxShape::String => "string".into(),
-        SyntaxShape::Int => "int".into(),
-        SyntaxShape::Float => "float".into(),
-        SyntaxShape::Number => "number".into(),
-        SyntaxShape::Boolean => "bool".into(),
-        SyntaxShape::Any => "any".into(),
         SyntaxShape::ExternalArgument => "external-arg".into(),
         other => other.to_string(),
     }

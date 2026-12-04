@@ -17,11 +17,11 @@ use crate::{
         closing_bracket, opening_bracket,
     },
     router::{
-        Atom, Catalog, Inherited, MAX_DEPTH, Route, Routed, SyntaxOnlyCatalog, route, ruled_out,
-        sub_range,
+        Atom, Catalog, Inherited, MAX_DEPTH, Route, Routed, SyntaxOnlyCatalog, argv_of_atoms,
+        route, ruled_out, sub_range,
     },
     scan::{Event, Kind},
-    values::Call,
+    values::{Call, extern_argv_command},
 };
 use nu_protocol::{
     BuiltinCompletion, BuiltinTable, Completion, Delegation, Hole as ProtoHole, SyntaxShape,
@@ -289,13 +289,10 @@ impl Painter<'_> {
                                     command,
                                     split: None,
                                 })) => {
-                                    let mut line: Vec<Atom<'_>> = command
-                                        .item
-                                        .split_whitespace()
-                                        .map(|w| Atom::bare(w, 0..0))
-                                        .collect();
-                                    if !line.is_empty() {
-                                        line.extend(run.iter().map(|&a| atoms[a].clone()));
+                                    let tail: Vec<Atom<'_>> =
+                                        run.iter().map(|&a| atoms[a].clone()).collect();
+                                    let (line, prefix) = argv_of_atoms(&command.item, &tail);
+                                    if prefix > 0 {
                                         self.call(&line, depth + 1);
                                     }
                                 }
@@ -357,20 +354,7 @@ impl Painter<'_> {
         range: Range<usize>,
         depth: usize,
     ) {
-        match shape.strip_completion() {
-            SyntaxShape::List(inner)
-                if let SyntaxShape::ExternArgv(command) = inner.strip_completion() =>
-            {
-                self.argv(command, ",", atom, range, depth);
-                return;
-            }
-            SyntaxShape::ExternArgv(command) => {
-                self.argv(command, ",", atom, range, depth);
-                return;
-            }
-            _ => {}
-        }
-        if is_sequence_shape(&self.catalog, shape) {
+        if extern_argv_command(shape).is_none() && is_sequence_shape(&self.catalog, shape) {
             let compiled = Compiled::for_shape(
                 &self.catalog,
                 shape,
@@ -382,6 +366,23 @@ impl Painter<'_> {
             self.chars(&compiled, None, atom, range.start, depth, false);
             return;
         }
+        let paint_span = sub_range(atom, range.clone());
+        self.paint_leaf_shape(shape, None, atom, range, paint_span, depth);
+    }
+
+    fn paint_leaf_shape(
+        &mut self,
+        shape: &SyntaxShape,
+        hole: Option<&CompiledHole>,
+        atom: &Atom<'_>,
+        range: Range<usize>,
+        paint_span: Range<usize>,
+        depth: usize,
+    ) {
+        if let Some(command) = extern_argv_command(shape) {
+            self.argv(command, ",", atom, range, depth);
+            return;
+        }
         let (base, completion) = shape_and_completion(&self.catalog, shape);
         match completion {
             Some(Completion::Delegation(Delegation::ArgvOf { command, split })) => {
@@ -389,11 +390,15 @@ impl Painter<'_> {
                 self.argv(&command.item, split, atom, range, depth);
             }
             Some(Completion::Delegation(Delegation::Command { .. })) => {
-                self.paint(sub_range(atom, range), Role::Command);
+                self.paint(paint_span, Role::Command);
             }
             other => {
-                if let Some(value) = value_of_shape(&base, other.as_ref()) {
-                    self.paint(sub_range(atom, range), Role::Value(value));
+                let value = match hole {
+                    Some(h) => hole_value(h, &base, other.as_ref()),
+                    None => value_of_shape(&base, other.as_ref()),
+                };
+                if let Some(value) = value {
+                    self.paint(paint_span, Role::Value(value));
                 }
             }
         }
@@ -457,52 +462,9 @@ impl Painter<'_> {
                 Read::BackRef => self.paint(at(span), Role::Operator),
                 Read::Hole(id) => {
                     let hole = compiled.hole(id);
-                    match hole.shape.strip_completion() {
-                        SyntaxShape::List(inner)
-                            if let SyntaxShape::ExternArgv(command) = inner.strip_completion() =>
-                        {
-                            self.argv(
-                                command,
-                                ",",
-                                atom,
-                                offset + span.start..offset + span.end,
-                                depth,
-                            );
-                            continue;
-                        }
-                        SyntaxShape::ExternArgv(command) => {
-                            self.argv(
-                                command,
-                                ",",
-                                atom,
-                                offset + span.start..offset + span.end,
-                                depth,
-                            );
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    let (base, comp) = shape_and_completion(&self.catalog, &hole.shape);
-                    match comp {
-                        Some(Completion::Delegation(Delegation::ArgvOf { command, split })) => {
-                            let split = split.as_deref().unwrap_or(",");
-                            self.argv(
-                                &command.item,
-                                split,
-                                atom,
-                                offset + span.start..offset + span.end,
-                                depth,
-                            );
-                        }
-                        Some(Completion::Delegation(Delegation::Command { .. })) => {
-                            self.paint(at(span), Role::Command);
-                        }
-                        other => {
-                            if let Some(value) = hole_value(hole, &base, other.as_ref()) {
-                                self.paint(at(span), Role::Value(value));
-                            }
-                        }
-                    }
+                    let range = offset + span.start..offset + span.end;
+                    let paint_span = sub_range(atom, range.clone());
+                    self.paint_leaf_shape(&hole.shape, Some(hole), atom, range, paint_span, depth);
                 }
                 Read::Space | Read::Text | Read::Quoted => {}
             }
@@ -557,25 +519,25 @@ impl Painter<'_> {
                         self.chars(&compiled, Some(sub), atom, 0, depth, glued);
                         continue;
                     }
-                    let (base, comp) = shape_and_completion(&self.catalog, &hole.shape);
-                    match comp {
-                        Some(Completion::Delegation(Delegation::Command { .. })) => {
-                            let mut command = vec![atom.clone()];
-                            while let Some(next) = pieces.next_if(|p| p.read == Read::Hole(id)) {
-                                command.push(atoms[run[next.range.start]].clone());
-                            }
-                            self.call(&command, depth + 1);
+                    if matches!(
+                        shape_and_completion(&self.catalog, &hole.shape).1,
+                        Some(Completion::Delegation(Delegation::Command { .. }))
+                    ) {
+                        let mut command = vec![atom.clone()];
+                        while let Some(next) = pieces.next_if(|p| p.read == Read::Hole(id)) {
+                            command.push(atoms[run[next.range.start]].clone());
                         }
-                        Some(Completion::Delegation(Delegation::ArgvOf { command, split })) => {
-                            let split = split.as_deref().unwrap_or(",");
-                            self.argv(&command.item, split, atom, 0..text.len(), depth);
-                        }
-                        other => {
-                            if let Some(value) = hole_value(hole, &base, other.as_ref()) {
-                                self.paint(word_span(atom), Role::Value(value));
-                            }
-                        }
+                        self.call(&command, depth + 1);
+                        continue;
                     }
+                    self.paint_leaf_shape(
+                        &hole.shape,
+                        Some(hole),
+                        atom,
+                        0..text.len(),
+                        word_span(atom),
+                        depth,
+                    );
                 }
                 Read::Space | Read::Text | Read::Quoted => {}
             }
