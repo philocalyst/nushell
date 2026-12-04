@@ -35,6 +35,7 @@ pub fn add_default_context(mut engine_state: EngineState) -> EngineState {
             AttrNoTerminator,
             AttrPrefix,
             AttrRefresh,
+            AttrRequires,
             AttrSearchTerms,
             AttrStructured,
             Break,

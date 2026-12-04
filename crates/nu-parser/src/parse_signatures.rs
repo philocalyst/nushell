@@ -495,14 +495,24 @@ pub fn parse_full_signature(
             let input_output_types =
                 parse_input_output_types(working_set, &spans[input_output_types_pos..]);
 
-            if let Expression {
-                expr: Expr::Signature(sig),
-                span: expr_span,
-                ..
-            } = &mut arg_signature
-            {
-                sig.input_output_types = input_output_types;
-                expr_span.end = Span::concat(&spans[input_output_types_pos..]).end;
+            match &mut arg_signature {
+                Expression {
+                    expr: Expr::Signature(sig),
+                    span: expr_span,
+                    ..
+                } => {
+                    sig.input_output_types = input_output_types;
+                    expr_span.end = Span::concat(&spans[input_output_types_pos..]).end;
+                }
+                Expression {
+                    expr: Expr::ExternSignature(decl),
+                    span: expr_span,
+                    ..
+                } => {
+                    decl.input_output_types = input_output_types;
+                    expr_span.end = Span::concat(&spans[input_output_types_pos..]).end;
+                }
+                _ => {}
             }
             arg_signature
         }
@@ -620,22 +630,12 @@ pub fn parse_signature(
         working_set.error(ParseError::unclosed("] or )", open, Span::new(end, end)));
     }
 
-    let sig = parse_signature_helper(working_set, Span::new(start, end), is_external);
-
-    Expression::new(working_set, Expr::Signature(sig), span, Type::Any)
-}
-
-/// Parse the parameters between a signature's brackets. An `extern`'s are read in the
-/// completion language (see [`parse_extern_signature`]).
-pub fn parse_signature_helper(
-    working_set: &mut StateWorkingSet,
-    span: Span,
-    is_external: bool,
-) -> Box<Signature> {
     if is_external {
-        parse_extern_signature(working_set, span)
+        let decl = parse_extern_signature(working_set, Span::new(start, end));
+        Expression::new(working_set, Expr::ExternSignature(decl), span, Type::Any)
     } else {
-        parse_signature_inner(working_set, span, None)
+        let sig = parse_signature_inner(working_set, Span::new(start, end), None);
+        Expression::new(working_set, Expr::Signature(sig), span, Type::Any)
     }
 }
 

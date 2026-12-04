@@ -10,19 +10,11 @@ type Shared = Arc<dyn Any + Send + Sync>;
 
 /// What completion keeps for a session, shared by every clone of the engine state, so that the
 /// line editor and the `completion` commands see the same: one value of each type completion
-/// keeps there (the rows its sources gave, the worlds destinations were admitted as), and a
-/// memo of what it derives from the declarations in scope. The values are opaque here; the
-/// crates that complete own their types.
+/// keeps there (the rows its sources gave, the worlds destinations were admitted as). The values
+/// are opaque here; the crates that complete own their types.
 #[derive(Clone, Default)]
 pub struct CompletionState {
     shared: Arc<Mutex<HashMap<TypeId, Shared>>>,
-    memo: Arc<Mutex<Option<Memo>>>,
-}
-
-/// A value derived from the declarations in scope, and the key of the scope it was derived in.
-struct Memo {
-    key: u64,
-    value: Shared,
 }
 
 impl fmt::Debug for CompletionState {
@@ -41,24 +33,6 @@ impl CompletionState {
         Arc::clone(value)
             .downcast::<T>()
             .unwrap_or_else(|_| unreachable!("kept by its own type id"))
-    }
-
-    /// What `derive` makes of the declarations in scope, kept while their `key` stays the same:
-    /// the externs written in the completion language, lowered, are worked out once, not on
-    /// every keystroke.
-    pub fn memo<T: Any + Send + Sync>(&self, key: u64, derive: impl FnOnce() -> T) -> Arc<T> {
-        let mut memo = self.memo.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(kept) = memo.as_ref().filter(|memo| memo.key == key)
-            && let Ok(value) = Arc::clone(&kept.value).downcast::<T>()
-        {
-            return value;
-        }
-        let value = Arc::new(derive());
-        *memo = Some(Memo {
-            key,
-            value: Arc::clone(&value) as Shared,
-        });
-        value
     }
 }
 

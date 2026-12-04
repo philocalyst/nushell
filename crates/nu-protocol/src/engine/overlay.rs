@@ -1,7 +1,10 @@
-use crate::{DeclId, ModuleId, OverlayId, Span, Spanned, TypeAliasId, VarId};
+use crate::{
+    DeclId, ModuleId, OverlayId, RoutePart, Span, Spanned, TypeAliasId, VarId, engine::Command,
+};
 use rustc_hash::FxBuildHasher;
 use std::{
     collections::HashMap,
+    hash::Hash,
     ops::Deref,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -507,11 +510,59 @@ impl ScopeFrame {
     }
 }
 
+/// Where an [`ExternDecl`](crate::ExternDecl) bound under a command name is indexed on an
+/// [`OverlayFrame`].
+#[derive(Debug, Clone)]
+pub enum ExternIndexKey {
+    /// Indexed by the first whitespace-delimited word of the bound command name (so `use ps.nu as
+    /// myps` indexes under `b"myps"`).
+    Family(Vec<u8>),
+    /// A section scoped to a `type` alias (`extern "ff-output -f mp4"`).
+    TypeSection(TypeAliasId),
+}
+
+impl ExternIndexKey {
+    /// Compute the index key for `decl` bound under `bound_name`, or `None` if `decl` is not a
+    /// `KnownExternal`.
+    pub fn of(bound_name: &[u8], decl: &dyn Command) -> Option<Self> {
+        let ext = decl.as_extern()?;
+        match ext.route.first() {
+            Some(RoutePart::Type(alias)) => Some(Self::TypeSection(alias.item)),
+            Some(RoutePart::Word(_)) => {
+                let head = bound_name
+                    .split(|b| b.is_ascii_whitespace())
+                    .find(|word| !word.is_empty())
+                    .unwrap_or(bound_name);
+                Some(Self::Family(head.to_vec()))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn upsert_indexed<K: Eq + Hash>(
+    map: &mut HashMap<K, Vec<(Vec<u8>, DeclId)>>,
+    key: K,
+    name: Vec<u8>,
+    decl_id: DeclId,
+) {
+    let entries = map.entry(key).or_default();
+    if let Some((_, existing)) = entries.iter_mut().find(|(n, _)| *n == name) {
+        *existing = decl_id;
+    } else {
+        entries.push((name, decl_id));
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OverlayFrame {
     pub vars: HashMap<Vec<u8>, VarId>,
     pub predecls: DeclNameMap, // temporary storage for predeclarations
     pub decls: DeclNameMap,
+    /// `KnownExternal` declarations indexed by bound family head.
+    pub extern_families: HashMap<Vec<u8>, Vec<(Vec<u8>, DeclId)>>,
+    /// Type-scoped `KnownExternal` sections indexed by target `TypeAliasId`.
+    pub type_sections: HashMap<TypeAliasId, Vec<(Vec<u8>, DeclId)>>,
     pub modules: HashMap<Vec<u8>, ModuleId>,
     pub type_aliases: HashMap<Vec<u8>, TypeAliasId>,
     pub shadowed_vars: Vec<VarId>,
@@ -526,6 +577,8 @@ impl OverlayFrame {
             vars: HashMap::new(),
             predecls: DeclNameMap::new(),
             decls: DeclNameMap::new(),
+            extern_families: HashMap::new(),
+            type_sections: HashMap::new(),
             modules: HashMap::new(),
             type_aliases: HashMap::new(),
             shadowed_vars: Vec::new(),
@@ -537,6 +590,36 @@ impl OverlayFrame {
 
     pub fn insert_decl(&mut self, name: Vec<u8>, decl_id: DeclId) -> Option<DeclId> {
         self.decls.insert(name, decl_id)
+    }
+
+    /// Record a `KnownExternal` binding in [`Self::extern_families`] or [`Self::type_sections`].
+    pub fn index_extern(&mut self, key: ExternIndexKey, name: Vec<u8>, decl_id: DeclId) {
+        match key {
+            ExternIndexKey::Family(head) => {
+                upsert_indexed(&mut self.extern_families, head, name, decl_id);
+            }
+            ExternIndexKey::TypeSection(alias) => {
+                upsert_indexed(&mut self.type_sections, alias, name, decl_id);
+            }
+        }
+    }
+
+    /// Merge another overlay frame's extern family and type-section indices into `self`.
+    pub fn merge_extern_indices(
+        &mut self,
+        extern_families: HashMap<Vec<u8>, Vec<(Vec<u8>, DeclId)>>,
+        type_sections: HashMap<TypeAliasId, Vec<(Vec<u8>, DeclId)>>,
+    ) {
+        for (head, entries) in extern_families {
+            for (name, decl_id) in entries {
+                upsert_indexed(&mut self.extern_families, head.clone(), name, decl_id);
+            }
+        }
+        for (alias, entries) in type_sections {
+            for (name, decl_id) in entries {
+                upsert_indexed(&mut self.type_sections, alias, name, decl_id);
+            }
+        }
     }
 
     pub fn insert_module(&mut self, name: Vec<u8>, module_id: ModuleId) -> Option<ModuleId> {

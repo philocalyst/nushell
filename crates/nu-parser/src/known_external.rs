@@ -1,6 +1,7 @@
+use crate::parse_sequence::project_elements;
 use nu_engine::{ClosureEvalOnce, command_prelude::*};
 use nu_protocol::{
-    CustomExample, OutDest,
+    Category, CustomExample, ExternDecl, OutDest, SyntaxShape,
     engine::{self, CallImpl, Closure, CommandType, Redirection},
     ir::{self, DataSlice},
     shell_error::eval_block_with_input::EvalBlockWithInputError,
@@ -8,9 +9,11 @@ use nu_protocol::{
 
 #[derive(Clone)]
 pub struct KnownExternal {
-    pub signature: Box<Signature>,
+    pub decl: ExternDecl,
     pub attributes: Vec<(String, Value)>,
     pub examples: Vec<CustomExample>,
+    pub search_terms: Vec<String>,
+    pub category: Category,
     /// How to get data from the command, from its `@structured` attribute.
     pub structured: Option<StructuredOutput>,
     /// The span of the `extern` declaration, used to look up its source file.
@@ -54,27 +57,27 @@ impl StructuredOutput {
 
 impl Command for KnownExternal {
     fn name(&self) -> &str {
-        &self.signature.name
+        &self.decl.name
+    }
+
+    fn as_extern(&self) -> Option<&ExternDecl> {
+        Some(&self.decl)
     }
 
     fn signature(&self) -> Signature {
-        *self.signature.clone()
+        project_extern_signature(&self.decl, &self.search_terms, self.category.clone())
     }
 
     fn description(&self) -> &str {
-        &self.signature.description
+        self.decl.description()
     }
 
     fn extra_description(&self) -> &str {
-        &self.signature.extra_description
+        self.decl.extra_description()
     }
 
     fn search_terms(&self) -> Vec<&str> {
-        self.signature
-            .search_terms
-            .iter()
-            .map(String::as_str)
-            .collect()
+        self.search_terms.iter().map(String::as_str).collect()
     }
 
     fn command_type(&self) -> CommandType {
@@ -190,6 +193,57 @@ impl Command for KnownExternal {
             .iter()
             .map(CustomExample::to_example)
             .collect()
+    }
+}
+
+/// Project a classic Nushell [`Signature`] lazily from an [`ExternDecl`] for `help`,
+/// `scope commands`, and signature-based callers.
+pub(crate) fn project_extern_signature(
+    decl: &ExternDecl,
+    search_terms: &[String],
+    category: Category,
+) -> Signature {
+    let mut signature = Signature::new(decl.name.clone());
+    signature.description = decl.description().to_owned();
+    signature.extra_description = decl.extra_description().to_owned();
+    signature.search_terms = search_terms.to_vec();
+    signature.category = category;
+    signature.allows_unknown_args = true;
+    signature.input_output_types = decl.input_output_types.clone();
+
+    if let Some(reading) = decl.readings.last() {
+        signature.rejects_unknown_flags = reading.strict;
+        signature.complete = reading.complete;
+        project_elements(&reading.elements, &mut signature, |shape| {
+            (
+                standalone_word_shape(shape),
+                shape.completion().map(|c| c.item.clone()),
+            )
+        });
+    }
+
+    if signature.rest_positional.is_none() {
+        signature = signature.rest(
+            "args",
+            SyntaxShape::ExternalArgument,
+            "All other arguments to the command.",
+        );
+    }
+
+    signature
+}
+
+/// Normalize a completion-language [`SyntaxShape`] for an extern word without a working set.
+fn standalone_word_shape(shape: &SyntaxShape) -> SyntaxShape {
+    match shape.strip_completion() {
+        SyntaxShape::Sequence(_)
+        | SyntaxShape::TypeRef(_)
+        | SyntaxShape::SequenceBuiltin(_)
+        | SyntaxShape::ExternArgv(_) => SyntaxShape::String,
+        SyntaxShape::List(_) | SyntaxShape::Record(_) | SyntaxShape::Table(_) => {
+            SyntaxShape::String
+        }
+        other => other.clone(),
     }
 }
 

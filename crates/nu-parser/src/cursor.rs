@@ -1699,7 +1699,7 @@ fn spec_site<'a>(
         "extern" => {
             let leaf = path.last()?.1;
             match &leaf.expr {
-                Expr::Signature(_) => (leaf.span, false),
+                Expr::Signature(_) | Expr::ExternSignature(_) => (leaf.span, false),
                 Expr::String(_)
                     if call
                         .positional_iter()

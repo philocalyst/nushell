@@ -1,5 +1,5 @@
 use nu_protocol::{
-    DeclId, ExternMeta, GetSpan, Span, SyntaxShape, VarId,
+    DeclId, ExternDecl, GetSpan, Span, SyntaxShape, VarId,
     ast::{
         Argument, Block, Call, Expr, Expression, ExternalArgument, ImportPatternMember, ListItem,
         MatchPattern, PathMember, Pattern, Pipeline, PipelineElement, PipelineRedirection,
@@ -236,9 +236,9 @@ fn flatten_expression_into(
             }
             // The completion language's attributes name the extern's flags and providers.
             if let Expr::Call(call) = &ab.item.expr
-                && let Some(meta) = extern_meta(call)
+                && let Some(decl) = extern_decl(call)
             {
-                sequence::attributes(meta, &mut output[start..]);
+                sequence::attributes(decl, &mut output[start..]);
             }
             flatten_expression_into(working_set, &ab.item, output);
         }
@@ -337,17 +337,17 @@ fn flatten_expression_into(
                 .chain(&signature.optional_positional);
 
             let arg_start = output.len();
-            let extern_meta = extern_meta(call);
+            let extern_decl = extern_decl(call);
             for arg in &call.arguments {
                 match arg {
                     Argument::Positional(positional) => {
                         let positional_arg = positional_args.next();
                         // An extern's name written in the completion language is a route.
-                        if let Some(meta) = extern_meta
+                        if let Some(decl) = extern_decl
                             && let Expr::String(_) = positional.expr
-                            && sequence::is_route_of(meta, positional.span)
+                            && sequence::is_route_of(decl, positional.span)
                         {
-                            output.extend(sequence::route(working_set, meta, positional.span));
+                            output.extend(sequence::route(working_set, decl, positional.span));
                             continue;
                         }
                         let shape = positional_arg
@@ -632,10 +632,10 @@ fn flatten_expression_into(
             flatten_expression_into(working_set, &kw.expr, output);
         }
         Expr::Operator(_) => output.push((expr.span, FlatShape::Operator)),
-        Expr::Signature(signature) => match &signature.extern_meta {
-            Some(meta) => output.extend(sequence::extern_body(working_set, meta, expr.span)),
-            None => output.push((expr.span, FlatShape::Signature)),
-        },
+        Expr::Signature(_) => output.push((expr.span, FlatShape::Signature)),
+        Expr::ExternSignature(decl) => {
+            output.extend(sequence::extern_body(working_set, decl, expr.span));
+        }
         Expr::TypeAlias(id) => {
             let shape = &working_set.get_type_alias(*id).shape;
             if shape.has_completion_syntax() {
@@ -702,10 +702,10 @@ fn flatten_expression_into(
 }
 
 /// The completion language's parts of the extern `call` declares, if it declares one.
-fn extern_meta(call: &Call) -> Option<&ExternMeta> {
+fn extern_decl(call: &Call) -> Option<&ExternDecl> {
     call.positional_iter()
         .find_map(|positional| match &positional.expr {
-            Expr::Signature(signature) => signature.extern_meta.as_deref(),
+            Expr::ExternSignature(decl) => Some(decl.as_ref()),
             _ => None,
         })
 }

@@ -5,14 +5,17 @@ use nu_completion::{
     Admission, Answer, Asked, Atom, Catalog, Deferred, Freshness, Provided, Router, RuleKind, Spec,
     Table, Verdict, World,
 };
-use nu_parser::{extern_spec::DeclaredExterns, parse};
-use nu_protocol::{DeclId, Signature, engine::StateWorkingSet};
+use nu_parser::{extern_spec::lower_family, parse};
+use nu_protocol::{
+    DeclId, Signature,
+    engine::{EngineState, StateWorkingSet},
+};
 use std::{collections::HashMap, sync::Arc};
 
 /// The lowered externs of `source`, and the tables their providers answer with, by provider
 /// name and the parameters they are given (`"jq-keys file=data.json"`), or by name alone.
 struct Shelf {
-    specs: Vec<Arc<Spec>>,
+    engine_state: EngineState,
     signatures: HashMap<DeclId, Arc<Signature>>,
     tables: HashMap<String, Table>,
     expansions: HashMap<String, Vec<String>>,
@@ -23,11 +26,10 @@ struct Shelf {
 }
 
 impl Catalog for Shelf {
-    fn family(&self, head: &str) -> Vec<&Spec> {
-        (self.specs.iter())
-            .filter(|spec| spec.route().first().is_some_and(|w| w == head))
-            .map(Arc::as_ref)
-            .collect()
+    fn family(&self, head: &str) -> Vec<Arc<Spec>> {
+        let working_set = StateWorkingSet::new(&self.engine_state);
+        let entries = working_set.extern_family(head.as_bytes());
+        lower_family(&working_set, head, &entries)
     }
     fn world(&self, destination: &str) -> Admission {
         match self.worlds.iter().any(|world| world == destination) {
@@ -74,7 +76,7 @@ fn table_of(columns: &[&str], rows: &[&[&str]]) -> Table {
 impl Shelf {
     /// The externs `source` declares, which must parse cleanly.
     fn of(source: &str) -> Self {
-        let engine_state = nu_cmd_lang::create_default_context();
+        let mut engine_state = nu_cmd_lang::create_default_context();
         let mut working_set = StateWorkingSet::new(&engine_state);
         let _ = parse(&mut working_set, None, source.as_bytes(), false);
         assert!(
@@ -82,6 +84,9 @@ impl Shelf {
             "{:#?}",
             working_set.parse_errors
         );
+        let delta = working_set.render();
+        engine_state.merge_delta(delta).expect("merge");
+        let working_set = StateWorkingSet::new(&engine_state);
         let mut signatures = HashMap::new();
         working_set.traverse_commands(|_, decl_id| {
             signatures
@@ -89,7 +94,7 @@ impl Shelf {
                 .or_insert_with(|| working_set.get_decl_signature_shared(decl_id));
         });
         Self {
-            specs: DeclaredExterns::of(&working_set).specs,
+            engine_state,
             signatures,
             tables: HashMap::new(),
             expansions: HashMap::new(),
@@ -149,10 +154,12 @@ impl Shelf {
     }
 
     /// The readings declared for `route`.
-    fn readings(&self, route: &str) -> Vec<&Spec> {
-        (self.specs.iter())
+    fn readings(&self, route: &str) -> Vec<Arc<Spec>> {
+        let Some(head) = route.split_whitespace().next() else {
+            return Vec::new();
+        };
+        (self.family(head).into_iter())
             .filter(|spec| spec.route().join(" ") == route && spec.meta().keys.is_empty())
-            .map(Arc::as_ref)
             .collect()
     }
 }
@@ -593,7 +600,10 @@ fn only_families_in_the_language_are_lowered() {
         extern "tool sub" [--[no-]color]
         "#,
     );
-    let routes: Vec<String> = (shelf.specs.iter()).map(|s| s.route().join(" ")).collect();
+    assert!(shelf.family("plain").is_empty());
+    let routes: Vec<String> = (shelf.family("tool").into_iter())
+        .map(|s| s.route().join(" "))
+        .collect();
     assert_eq!(routes, ["tool", "tool sub"]);
 }
 

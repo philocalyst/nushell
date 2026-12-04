@@ -205,7 +205,7 @@ pub(crate) fn provider_refresh(
     cwd: Option<&Path>,
 ) -> RefreshPolicy {
     let decl = working_set.get_decl(decl_id);
-    match decl.signature().refresh.as_deref() {
+    match decl.refresh_policy() {
         Some(RefreshPolicy::Watch { paths, ttl }) => RefreshPolicy::Watch {
             paths: paths
                 .iter()

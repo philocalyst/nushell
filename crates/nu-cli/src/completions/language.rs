@@ -183,8 +183,9 @@ impl<'c> Offer<'c> {
         let Some(decl_id) = working_set.find_decl(parent.as_bytes()) else {
             return;
         };
-        let signature = working_set.get_decl(decl_id).signature();
-        let Some(meta) = signature.extern_meta.as_deref() else {
+        let decl = working_set.get_decl(decl_id);
+        let Some(ext) = decl.as_extern() else {
+            let signature = decl.signature();
             for flag in &signature.named {
                 let description = Some(flag.desc.clone()).filter(|d| !d.is_empty());
                 self.push(
@@ -195,13 +196,9 @@ impl<'c> Offer<'c> {
             }
             return;
         };
-        let readings = meta
-            .readings
-            .iter()
-            .filter_map(|r| r.extern_meta.as_deref());
         let mut seen: Vec<String> = Vec::new();
-        for meta in readings.chain([meta]) {
-            for element in &meta.body {
+        for reading in &ext.readings {
+            for element in &reading.elements {
                 element.visit(&mut |element| {
                     if let nu_protocol::ElementKind::Flag(flag) = &element.kind {
                         for spelling in flag.spellings() {

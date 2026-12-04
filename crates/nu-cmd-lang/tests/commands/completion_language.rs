@@ -2,10 +2,10 @@
 
 use nu_parser::parse;
 use nu_protocol::{
-    BuiltinTable, Completion, Delegation, Element, ElementKind, ExternMeta, FlagSpec, FlagValue,
-    Hole, LedgerOp, ParseError, RefreshPolicy, Repeat, RoutePart, Sequence, SequenceBuiltin,
-    Signature, Span, SpellingPart, SyntaxShape, TableRef,
-    engine::{EngineState, StateWorkingSet},
+    BuiltinTable, Completion, Delegation, Element, ElementKind, ExternDecl, ExternRuleKind,
+    FlagSpec, FlagValue, GlobalFlags, Hole, LedgerOp, ParseError, RefreshPolicy, Repeat, RoutePart,
+    Sequence, SequenceBuiltin, Signature, Span, SpellingPart, SyntaxShape, TableRef,
+    engine::{Command, EngineState, StateWorkingSet},
 };
 use std::time::Duration;
 
@@ -32,15 +32,25 @@ fn errors(source: &str) -> Vec<ParseError> {
     parse_source(source).1
 }
 
-fn signature(engine_state: &EngineState, name: &str) -> Signature {
+fn decl<'a>(engine_state: &'a EngineState, name: &str) -> &'a dyn Command {
     let decl_id = engine_state
         .find_decl(name.as_bytes(), &[])
         .unwrap_or_else(|| panic!("`{name}` is not declared"));
-    engine_state.get_decl(decl_id).signature()
+    engine_state.get_decl(decl_id)
 }
 
-fn meta(signature: &Signature) -> &ExternMeta {
-    signature.extern_meta.as_deref().expect("an extern meta")
+fn signature(engine_state: &EngineState, name: &str) -> Signature {
+    decl(engine_state, name).signature()
+}
+
+fn extern_decl<'a>(engine_state: &'a EngineState, name: &str) -> &'a ExternDecl {
+    decl(engine_state, name)
+        .as_extern()
+        .unwrap_or_else(|| panic!("`{name}` is not an extern"))
+}
+
+fn body<'a>(engine_state: &'a EngineState, name: &str) -> &'a [Element] {
+    &extern_decl(engine_state, name).readings[0].elements
 }
 
 fn text(engine_state: &EngineState, span: Span) -> String {
@@ -123,7 +133,7 @@ fn classic_extern_keeps_its_signature() {
         (rest.name.as_str(), &rest.shape),
         ("rest", &SyntaxShape::Int)
     );
-    assert_eq!(meta(&signature).body.len(), 5);
+    assert_eq!(body(&engine_state, "cmd").len(), 5);
 }
 
 #[test]
@@ -142,7 +152,7 @@ fn ssh_reads_its_destination_through_a_type() {
         "#,
     );
     let ssh = signature(&engine_state, "ssh");
-    let body = &meta(&ssh).body;
+    let body = body(&engine_state, "ssh");
 
     let destination = hole(&body[0]);
     assert_eq!(alias_name(&engine_state, &destination.shape), "ssh-target");
@@ -227,8 +237,7 @@ fn unnamed_hole_joins_by_its_column() {
         "def procs [] { [[pid user]; [1 root]] }
         export extern ps [-u: list<string@procs.user>, -p: list<int@procs.pid>]",
     );
-    let ps = signature(&engine_state, "ps");
-    let FlagValue::Value(ty) = &flag(&meta(&ps).body[0]).value else {
+    let FlagValue::Value(ty) = &flag(&body(&engine_state, "ps")[0]).value else {
         panic!("expected a value");
     };
     assert_eq!(ty.item.table_column(), Some("user"));
@@ -335,7 +344,7 @@ fn flags_are_spelled_as_the_program_spells_them() {
         ]"#,
     );
     let tool = signature(&engine_state, "tool");
-    let body = &meta(&tool).body;
+    let body = body(&engine_state, "tool");
 
     let track = flag(&body[0]);
     assert_eq!(track.text(), "--track");
@@ -408,7 +417,8 @@ fn groups_carry_their_cardinality() {
         "#,
     );
     let switch = signature(&engine_state, "git switch");
-    let body = &meta(&switch).body;
+    let switch_ext = extern_decl(&engine_state, "git switch");
+    let body = &switch_ext.readings[0].elements;
     let branch = hole(&body[0]);
     assert!(branch.optional);
     let Some(Completion::Table(source)) = branch.shape.completion().map(|c| &c.item) else {
@@ -425,7 +435,7 @@ fn groups_carry_their_cardinality() {
     assert_eq!(group.body.branches.len(), 2);
     let longs: Vec<_> = switch.named.iter().map(|flag| flag.long.as_str()).collect();
     assert_eq!(longs, ["create", "detach", "track", "no-track"]);
-    let words: Vec<_> = meta(&switch)
+    let words: Vec<_> = switch_ext
         .route
         .iter()
         .map(|part| match part {
@@ -458,8 +468,8 @@ fn sources_of_every_kind() {
         ]
         "#,
     );
-    let cc = signature(&engine_state, "cc");
-    let completion = |index: usize| match &flag(&meta(&cc).body[index]).value {
+    let cc_body = body(&engine_state, "cc");
+    let completion = |index: usize| match &flag(&cc_body[index]).value {
         FlagValue::Value(ty) => ty.item.completion().map(|c| c.item.clone()),
         other => panic!("expected a value, got {other:?}"),
     };
@@ -504,7 +514,7 @@ fn sources_of_every_kind() {
         completion(9),
         Some(Completion::Table(table)) if table.table == TableRef::Builtin(BuiltinTable::None)
     ));
-    let wl = flag(&meta(&cc).body[10]);
+    let wl = flag(&cc_body[10]);
     let SyntaxShape::List(inner) = &wl.value_hole().expect("a glued list").shape else {
         panic!("expected list<ld>");
     };
@@ -519,17 +529,18 @@ fn same_name_externs_are_readings() {
         export extern ps [bundle: [(string@[a u x e f l w])+], ...pids: int@procs.pid]
         export extern ps [--help]",
     );
-    let ps = signature(&engine_state, "ps");
-    let readings = &meta(&ps).readings;
-    assert_eq!(readings.len(), 2);
-    assert_eq!(readings[0].named[0].short, Some('e'));
-    assert_eq!(readings[1].required_positional[0].name, "bundle");
-    assert!(
-        readings
-            .iter()
-            .all(|reading| meta(reading).readings.is_empty())
+    let ps = extern_decl(&engine_state, "ps");
+    assert_eq!(ps.readings.len(), 3);
+    assert_eq!(flag(&ps.readings[0].elements[0]).text(), "-e");
+    assert_eq!(
+        hole(&ps.readings[1].elements[0])
+            .name
+            .as_ref()
+            .expect("named")
+            .item,
+        "bundle"
     );
-    assert_eq!(ps.named[0].long, "help");
+    assert_eq!(flag(&ps.readings[2].elements[0]).text(), "--help");
 }
 
 #[test]
@@ -538,7 +549,7 @@ fn an_inner_block_shadows_instead_of_adding_a_reading() {
         "extern sudo [-u: string]
         do { extern sudo [-g: string] }",
     );
-    assert!(meta(&signature(&engine_state, "sudo")).readings.is_empty());
+    assert_eq!(extern_decl(&engine_state, "sudo").readings.len(), 1);
 }
 
 #[test]
@@ -556,17 +567,17 @@ fn routes_have_sections_holes_and_types() {
         extern "ff-output -f mp4" [-movflags: string]
         "#,
     );
-    let state = signature(&engine_state, "iptables -m state");
-    let route = &meta(&state).route;
+    let state = extern_decl(&engine_state, "iptables -m state");
+    let route = &state.route;
     assert!(matches!(&route[0], RoutePart::Word(word) if word.item == "iptables"));
     assert!(matches!(
         &route[1],
         RoutePart::Flag { flag, value: Some(value) } if flag.item == "-m" && value.item == "state"
     ));
-    assert!(meta(&state).is_section());
+    assert!(state.is_section());
 
-    let checkout = signature(&engine_state, "git checkout <branch: string@git-refs.name>");
-    let RoutePart::Hole(branch) = &meta(&checkout).route[2] else {
+    let checkout = extern_decl(&engine_state, "git checkout <branch: string@git-refs.name>");
+    let RoutePart::Hole(branch) = &checkout.route[2] else {
         panic!("expected a hole");
     };
     assert_eq!(branch.join_key(), Some("branch"));
@@ -575,11 +586,11 @@ fn routes_have_sections_holes_and_types() {
         "branch"
     );
 
-    let paths = signature(&engine_state, "git checkout --");
-    assert!(matches!(meta(&paths).route[2], RoutePart::Terminator(_)));
+    let paths = extern_decl(&engine_state, "git checkout --");
+    assert!(matches!(paths.route[2], RoutePart::Terminator(_)));
 
-    let mp4 = signature(&engine_state, "ff-output -f mp4");
-    assert!(matches!(meta(&mp4).route[0], RoutePart::Type(_)));
+    let mp4 = extern_decl(&engine_state, "ff-output -f mp4");
+    assert!(matches!(mp4.route[0], RoutePart::Type(_)));
 }
 
 /// A hole in a route's name may fix columns and list values: its brackets are not parameters
@@ -594,11 +605,11 @@ fn a_route_hole_may_fix_columns() {
         extern "git switch <mode: string@[fast slow]>" [--force]
         "#,
     );
-    let checkout = signature(
+    let checkout = extern_decl(
         &engine_state,
         "git checkout <branch: string@git-refs.name(kind: branch)>",
     );
-    let RoutePart::Hole(branch) = &meta(&checkout).route[2] else {
+    let RoutePart::Hole(branch) = &checkout.route[2] else {
         panic!("expected a hole");
     };
     let Some(Completion::Table(source)) = branch.shape.completion().map(|c| &c.item) else {
@@ -607,11 +618,7 @@ fn a_route_hole_may_fix_columns() {
     assert_eq!(source.fixed[0].column.item, "kind");
     assert_eq!(source.fixed[0].value.item, "branch");
     assert!(matches!(
-        meta(&signature(
-            &engine_state,
-            "git switch <mode: string@[fast slow]>"
-        ))
-        .route[2],
+        extern_decl(&engine_state, "git switch <mode: string@[fast slow]>").route[2],
         RoutePart::Hole(_)
     ));
 
@@ -654,13 +661,77 @@ fn attributes_describe_the_extern() {
         @last-wins [-m]
         extern tool [--oneline, --format: string, --match(-m)*: string]",
     );
-    let tool = signature(&engine_state, "tool");
-    let meta = meta(&tool);
-    assert_eq!(meta.aliases[0].item, "neww");
-    assert!(meta.prefix && meta.no_terminator && meta.bundle);
-    assert!(meta.expand.is_some());
-    assert_eq!(meta.at_most_one[0].item, ["--oneline", "--format"]);
-    assert_eq!(meta.last_wins[0].item, "-m");
+    let tool = extern_decl(&engine_state, "tool");
+    assert_eq!(tool.aliases[0].item, "neww");
+    assert!(tool.prefix && tool.no_terminator && tool.bundle);
+    assert!(tool.expand.is_some());
+    assert!(matches!(
+        &tool.readings[0].rules[0].kind,
+        ExternRuleKind::AtMostOne(flags) if flags == &["--oneline", "--format"]
+    ));
+    assert_eq!(tool.readings[0].last_wins[0].item, "-m");
+}
+
+#[test]
+fn global_and_requires_attributes_parse_and_validate() {
+    let engine_state = parse_ok(
+        "
+        @global [-n --context]
+        @requires [--follow] [--since]
+        extern kubectl [
+            --namespace(-n): string
+            --context: string
+            --follow
+            --since: string
+        ]
+        ",
+    );
+    let kubectl = extern_decl(&engine_state, "kubectl");
+    assert!(matches!(
+        &kubectl.global,
+        GlobalFlags::Flags(flags)
+            if flags.iter().map(|f| f.item.as_str()).collect::<Vec<_>>() == ["-n", "--context"]
+    ));
+    assert!(matches!(
+        &kubectl.readings[0].rules[0].kind,
+        ExternRuleKind::Requires { when, needs }
+            if when == &["--follow"] && needs == &["--since"]
+    ));
+
+    // Undeclared flags in `@global [...]` and `@requires` are rejected.
+    assert!(!errors("@global [--missing]\nextern tool [--ok]").is_empty());
+    assert!(!errors("@requires [--missing] [--ok]\nextern tool [--ok]").is_empty());
+    assert!(!errors("@requires [--ok] [--missing]\nextern tool [--ok]").is_empty());
+}
+
+#[test]
+fn quoted_route_name_with_brackets_is_not_treated_as_params_in_name() {
+    let engine_state = parse_ok(
+        r#"
+        extern z []
+        extern "z import <s: string@[a b]>" [--flag]
+        "#,
+    );
+    let import = extern_decl(&engine_state, "z import <s: string@[a b]>");
+    assert!(matches!(import.route.get(2), Some(RoutePart::Hole(_))));
+}
+
+#[test]
+fn hide_removes_extern_from_family_index() {
+    let engine_state = parse_ok(
+        r#"
+        extern mytool [--foo]
+        extern "mytool sub" [--bar]
+        hide mytool
+        "#,
+    );
+    let working_set = StateWorkingSet::new(&engine_state);
+    let family = working_set.user_extern_family(b"mytool");
+    let names: Vec<String> = family
+        .iter()
+        .map(|(n, _)| String::from_utf8_lossy(n).into_owned())
+        .collect();
+    assert_eq!(names, ["mytool sub"]);
 }
 
 #[test]
@@ -707,7 +778,7 @@ fn refresh_says_when_rows_go_stale() {
     for (attribute, policy) in cases {
         let engine_state = parse_ok(&format!("{attribute}\ndef provider [] {{ [] }}"));
         assert_eq!(
-            signature(&engine_state, "provider").refresh.as_deref(),
+            decl(&engine_state, "provider").refresh_policy(),
             Some(&policy),
             "{attribute}"
         );
@@ -849,9 +920,9 @@ fn an_ordinary_type_alias_keeps_its_order() {
 fn spelling_parts_and_markers_are_disjoint() {
     let engine_state =
         parse_ok("extern tool [--[no-]track(-t), --color[=]: string, -I*: directory]");
-    let tool = signature(&engine_state, "tool");
+    let tool_body = body(&engine_state, "tool");
     let mut texts = vec![];
-    for element in &meta(&tool).body {
+    for element in tool_body {
         let flag = flag(element);
         let mut spans: Vec<Span> = flag
             .spelling
@@ -886,7 +957,7 @@ fn spelling_parts_and_markers_are_disjoint() {
         );
     }
     assert_eq!(texts, [vec!["--", "track"], vec!["--color"], vec!["-I"]]);
-    assert_eq!(flag(&meta(&tool).body[0]).leading_text(), "--track");
+    assert_eq!(flag(&tool_body[0]).leading_text(), "--track");
 }
 
 /// `<name>` without a type is the glued value; `<name: TYPE>` is part of the name, and the
@@ -902,8 +973,7 @@ fn a_spelling_hole_is_the_value_unless_it_has_a_type() {
         ]
         "#,
     );
-    let ffmpeg = signature(&engine_state, "ffmpeg");
-    let body = &meta(&ffmpeg).body;
+    let body = body(&engine_state, "ffmpeg");
 
     let include = flag(&body[0]);
     assert_eq!(include.value, FlagValue::Glued { hole: 1 });
@@ -1012,8 +1082,8 @@ fn no_false_diagnostics_for_bound_parameters_and_routes() {
         extern "/usr/bin/foo" [--x]
         "#,
     );
-    let foo = signature(&engine_state, "/usr/bin/foo");
-    assert!(matches!(&meta(&foo).route[0], RoutePart::Word(word) if word.item == "/usr/bin/foo"));
+    let foo = extern_decl(&engine_state, "/usr/bin/foo");
+    assert!(matches!(&foo.route[0], RoutePart::Word(word) if word.item == "/usr/bin/foo"));
 
     let reported = errors(
         "def tmux-panes [socket: string] { [] }
@@ -1040,14 +1110,14 @@ fn sources_and_commands_may_be_defined_later() {
         def complete-me [] { [] }
     "#;
     let engine_state = parse_ok(source);
-    let cc = signature(&engine_state, "cc");
-    let wl = flag(&meta(&cc).body[0]);
+    let cc_body = body(&engine_state, "cc");
+    let wl = flag(&cc_body[0]);
     let SyntaxShape::List(inner) = &wl.value_hole().expect("glued").shape else {
         panic!("expected list<ld>");
     };
     assert_eq!(**inner, SyntaxShape::ExternArgv("ld".into()));
-    assert!(meta(&signature(&engine_state, "git")).expand.is_some());
-    let FlagValue::Value(provider) = &flag(&meta(&cc).body[2]).value else {
+    assert!(extern_decl(&engine_state, "git").expand.is_some());
+    let FlagValue::Value(provider) = &flag(&cc_body[2]).value else {
         panic!("expected a value");
     };
     assert!(matches!(
@@ -1079,7 +1149,7 @@ fn positionals_after_the_terminator_are_optional_for_nushell() {
         .collect();
     assert_eq!(optional, ["branch", "target"]);
     assert!(checkout.required_positional.is_empty());
-    let body = &meta(&checkout).body;
+    let body = body(&engine_state, "git checkout");
     assert!(matches!(body[1].kind, ElementKind::Terminator));
     assert!(!hole(&body[2]).optional, "the body keeps `target` required");
 }
@@ -1096,9 +1166,9 @@ fn types_declared_below_are_sequences_already() {
         type ssh-target = [(user: string "@")? host: string]
         "#,
     );
-    let section = signature(&engine_state, "ff-output -f mp4");
-    let RoutePart::Type(scope) = &meta(&section).route[0] else {
-        panic!("expected a type-scoped section: {:?}", meta(&section).route);
+    let section = extern_decl(&engine_state, "ff-output -f mp4");
+    let RoutePart::Type(scope) = &section.route[0] else {
+        panic!("expected a type-scoped section: {:?}", section.route);
     };
     assert_eq!(engine_state.get_type_alias(scope.item).name, "ff-output");
     let SyntaxShape::List(inner) = alias_shape(&engine_state, "hops") else {
@@ -1133,8 +1203,7 @@ fn unclosed_brackets_are_read_to_the_end() {
         has_error(&errors, "nu::parser::unclosed_delimiter"),
         "{errors:#?}"
     );
-    let signature = signature(&engine_state, "tool");
-    let Some(Completion::Table(table)) = hole(&meta(&signature).body[0])
+    let Some(Completion::Table(table)) = hole(&body(&engine_state, "tool")[0])
         .shape
         .completion()
         .map(|c| &c.item)

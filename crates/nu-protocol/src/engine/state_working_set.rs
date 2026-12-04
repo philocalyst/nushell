@@ -4,9 +4,10 @@ use crate::{
     SyntaxShape, Type, TypeAlias, TypeAliasId, TypeSet, Value, VarId, VirtualPathId,
     ast::{Block, Expr},
     engine::{
-        BoundNames, BracketTable, CachedFile, Command, CommandType, EngineState, OverlayFrame,
-        ScopeBindings, ScopeFrame, StateDelta, Variable, VirtualPath, Visibility, VisibilityStack,
-        description::build_desc, engine_state::FileHint, signature_cache::SignatureCache,
+        BoundNames, BracketTable, CachedFile, Command, CommandType, EngineState, ExternIndexKey,
+        OverlayFrame, ScopeBindings, ScopeFrame, StateDelta, Variable, VirtualPath, Visibility,
+        VisibilityStack, description::build_desc, engine_state::FileHint,
+        signature_cache::SignatureCache,
     },
     parser_path::ParserPath,
 };
@@ -254,22 +255,36 @@ impl<'a> StateWorkingSet<'a> {
 
     pub fn add_decl(&mut self, decl: Box<dyn Command>) -> DeclId {
         let name = decl.name().as_bytes().to_vec();
+        let index_key = ExternIndexKey::of(&name, decl.as_ref());
 
         self.delta.decls.push(decl);
-        let decl_id = self.num_decls() - 1;
-        let decl_id = DeclId::new(decl_id);
+        let decl_id = DeclId::new(self.num_decls() - 1);
 
-        self.last_overlay_mut().insert_decl(name, decl_id);
+        let overlay_frame = self.last_overlay_mut();
+        overlay_frame.insert_decl(name.clone(), decl_id);
+        if let Some(key) = index_key {
+            overlay_frame.index_extern(key, name, decl_id);
+        }
 
         decl_id
     }
 
     pub fn use_decls(&mut self, decls: Vec<(Vec<u8>, DeclId)>) {
-        let overlay_frame = self.last_overlay_mut();
+        let indexed: Vec<(Vec<u8>, DeclId, Option<ExternIndexKey>)> = decls
+            .into_iter()
+            .map(|(name, decl_id)| {
+                let key = ExternIndexKey::of(&name, self.get_decl(decl_id));
+                (name, decl_id, key)
+            })
+            .collect();
 
-        for (name, decl_id) in decls {
-            overlay_frame.insert_decl(name, decl_id);
+        let overlay_frame = self.last_overlay_mut();
+        for (name, decl_id, index_key) in indexed {
+            overlay_frame.insert_decl(name.clone(), decl_id);
             overlay_frame.visibility.use_decl_id(&decl_id);
+            if let Some(key) = index_key {
+                overlay_frame.index_extern(key, name, decl_id);
+            }
         }
     }
 
@@ -345,15 +360,15 @@ impl<'a> StateWorkingSet<'a> {
     pub fn merge_predecl(&mut self, name: &[u8]) -> Option<DeclId> {
         self.move_one_predecl_to_overlay(name);
 
+        let decl_id = self.last_overlay_mut().predecls.remove(name)?;
+        let index_key = ExternIndexKey::of(name, self.get_decl(decl_id));
         let overlay_frame = self.last_overlay_mut();
-
-        if let Some(decl_id) = overlay_frame.predecls.remove(name) {
-            overlay_frame.insert_decl(name.into(), decl_id);
-
-            return Some(decl_id);
+        overlay_frame.insert_decl(name.into(), decl_id);
+        if let Some(key) = index_key {
+            overlay_frame.index_extern(key, name.to_vec(), decl_id);
         }
 
-        None
+        Some(decl_id)
     }
 
     /// Drop the predeclaration of `name` without defining it, wherever [`Self::merge_predecl`]
@@ -1481,6 +1496,105 @@ impl<'a> StateWorkingSet<'a> {
         }
 
         self.permanent_state.traverse_commands(f);
+    }
+
+    /// Collect visible `KnownExternal` declarations across active overlays matching `entries_of`,
+    /// delegating visibility, `hide`, `overlay hide`, and shadowing resolution to [`Self::find_decl`].
+    fn collect_indexed_externs<'s>(
+        &'s self,
+        entries_of: impl Fn(&'s OverlayFrame) -> Option<&'s [(Vec<u8>, DeclId)]>,
+    ) -> Vec<(Vec<u8>, DeclId)> {
+        let mut removed_overlays = Vec::new();
+        let mut seen: HashSet<&'s [u8]> = HashSet::new();
+        let mut out = Vec::new();
+
+        let mut visit = |overlay: &'s OverlayFrame| {
+            let Some(entries) = entries_of(overlay) else {
+                return;
+            };
+            for (name, _) in entries {
+                if !seen.insert(name.as_slice()) {
+                    continue;
+                }
+                if let Some(decl_id) = self.find_decl(name.as_slice())
+                    && self.get_decl(decl_id).as_extern().is_some()
+                {
+                    out.push((name.clone(), decl_id));
+                }
+            }
+        };
+
+        for scope_frame in self.delta.scope.iter().rev() {
+            for overlay_frame in scope_frame.active_overlays(&mut removed_overlays).rev() {
+                visit(overlay_frame);
+            }
+        }
+        for overlay_frame in self
+            .permanent_state
+            .scope
+            .active_overlays(&mut removed_overlays)
+            .rev()
+        {
+            visit(overlay_frame);
+        }
+
+        out
+    }
+
+    /// All visible user-declared `KnownExternal` declarations in the active overlays whose family
+    /// head is `head` (respecting `hide`, `overlay hide`, `use ... as`, and shadowing by a `def`).
+    pub fn user_extern_family(&self, head: &[u8]) -> Vec<(Vec<u8>, DeclId)> {
+        let mut out = self.collect_indexed_externs(|overlay| {
+            overlay.extern_families.get(head).map(Vec::as_slice)
+        });
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// All visible `KnownExternal` declarations for `head`: active user overlays first, falling
+    /// back to the hidden shipped-wrapper overlay when no user extern owns `head`.
+    pub fn extern_family(&self, head: &[u8]) -> Vec<(Vec<u8>, DeclId)> {
+        let user = self.user_extern_family(head);
+        if !user.is_empty() {
+            return user;
+        }
+        let Some(fallback) = self.permanent_state.fallback_externs() else {
+            return Vec::new();
+        };
+        let mut out = fallback
+            .extern_families
+            .get(head)
+            .cloned()
+            .unwrap_or_default();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Whether any visible user extern owns command family `head`.
+    pub fn has_user_extern_family(&self, head: &[u8]) -> bool {
+        !self.user_extern_family(head).is_empty()
+    }
+
+    /// Whether any visible extern (user or shipped fallback wrapper) owns command family `head`.
+    pub fn has_extern_family(&self, head: &[u8]) -> bool {
+        !self.extern_family(head).is_empty()
+    }
+
+    /// All visible type-scoped extern sections (`extern "ff-output -f mp4"`) targeting `alias`.
+    pub fn type_sections(&self, alias: TypeAliasId) -> Vec<DeclId> {
+        let mut entries = self.collect_indexed_externs(|overlay| {
+            overlay.type_sections.get(&alias).map(Vec::as_slice)
+        });
+        if let Some(fallback) = self.permanent_state.fallback_externs()
+            && let Some(fallback_entries) = fallback.type_sections.get(&alias)
+        {
+            for (name, decl_id) in fallback_entries {
+                if !entries.iter().any(|(existing, _)| existing == name) {
+                    entries.push((name.clone(), *decl_id));
+                }
+            }
+        }
+        entries.into_iter().map(|(_, id)| id).collect()
     }
 
     pub fn find_commands_by_predicate(

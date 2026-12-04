@@ -3,9 +3,9 @@
 use super::definition::word_shape;
 use crate::parse_shape_specs::{source_name, table_columns};
 use nu_protocol::{
-    CompareTypes, Completion, DeclId, Delegation, Element, ElementKind, ExternMeta, Flag, FlagSpec,
-    FlagValue, Hole, ParseError, RoutePart, Sequence, SequenceBuiltin, Signature, Span, Spanned,
-    SpellingPart, SyntaxShape, TableRef, TableSource, Type, TypeAliasId, engine::StateWorkingSet,
+    CompareTypes, Completion, DeclId, Delegation, Element, ElementKind, Flag, FlagSpec, FlagValue,
+    Hole, ParseError, RoutePart, Sequence, SequenceBuiltin, Span, Spanned, SpellingPart,
+    SyntaxShape, TableRef, TableSource, Type, TypeAliasId, engine::StateWorkingSet,
 };
 
 /// The names and type of the holes, flags and sources of one declaration (an `extern` body or a
@@ -138,31 +138,25 @@ fn ancestor_names(working_set: &StateWorkingSet, route: &[RoutePart]) -> Vec<Str
         let Some(decl_id) = working_set.find_decl(name.as_bytes()) else {
             continue;
         };
-        let signature = working_set.get_decl(decl_id).signature();
-        names.extend(signature.named.iter().flat_map(flag_names));
-        for meta in readings(&signature) {
-            let declaration = Declaration::of(&meta.body);
-            names.extend(declaration.flags.iter().flat_map(|flag| spec_names(flag)));
-            names.extend(
-                declaration
-                    .holes
-                    .iter()
-                    .filter_map(|hole| hole.join_key())
-                    .map(str::to_string),
-            );
+        let decl = working_set.get_decl(decl_id);
+        if let Some(ext) = decl.as_extern() {
+            for reading in &ext.readings {
+                let declaration = Declaration::of(&reading.elements);
+                names.extend(declaration.flags.iter().flat_map(|flag| spec_names(flag)));
+                names.extend(
+                    declaration
+                        .holes
+                        .iter()
+                        .filter_map(|hole| hole.join_key())
+                        .map(str::to_string),
+                );
+            }
+        } else {
+            let signature = decl.signature();
+            names.extend(signature.named.iter().flat_map(flag_names));
         }
     }
     names
-}
-
-/// The extern meta of each reading of `signature`: its own and those of its earlier readings.
-fn readings(signature: &Signature) -> impl Iterator<Item = &ExternMeta> {
-    let meta = signature.extern_meta.as_deref();
-    meta.into_iter().chain(
-        meta.into_iter()
-            .flat_map(|meta| &meta.readings)
-            .filter_map(|reading| reading.extern_meta.as_deref()),
-    )
 }
 
 /// The name a signature flag binds a parameter by: its long name, or its letter.
@@ -400,18 +394,19 @@ pub(crate) fn check_route_flags(working_set: &mut StateWorkingSet, route: &[Rout
                     None => {
                         let parent = parent_words.join(" ");
                         let declared = working_set.find_decl(parent.as_bytes()).map(|decl_id| {
-                            let signature = working_set.get_decl(decl_id).signature();
-                            match &signature.extern_meta {
-                                Some(_) => {
-                                    readings(&signature).any(|meta| meta.flag(&flag.item).is_some())
+                            let decl = working_set.get_decl(decl_id);
+                            match decl.as_extern() {
+                                Some(ext) => ext.flag(&flag.item).is_some(),
+                                None => {
+                                    let signature = decl.signature();
+                                    signature.named.iter().any(|named| {
+                                        flag.item.strip_prefix("--") == Some(named.long.as_str())
+                                            || named.short.is_some_and(|short| {
+                                                flag.item.strip_prefix('-')
+                                                    == Some(short.encode_utf8(&mut [0; 4]))
+                                            })
+                                    })
                                 }
-                                None => signature.named.iter().any(|named| {
-                                    flag.item.strip_prefix("--") == Some(named.long.as_str())
-                                        || named.short.is_some_and(|short| {
-                                            flag.item.strip_prefix('-')
-                                                == Some(short.encode_utf8(&mut [0; 4]))
-                                        })
-                                }),
                             }
                         });
                         (parent, declared)

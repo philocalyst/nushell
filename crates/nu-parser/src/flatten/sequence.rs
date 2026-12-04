@@ -21,19 +21,21 @@
 
 use super::FlatShape;
 use nu_protocol::{
-    Completion, Element, ElementKind, ExternMeta, FlagSpec, FlagValue, Hole, RoutePart, Sequence,
-    Span, SpellingPart, SyntaxShape, TableRef, engine::StateWorkingSet,
+    Completion, Element, ElementKind, ExternDecl, FlagSpec, FlagValue, GlobalFlags, Hole,
+    RoutePart, Sequence, Span, SpellingPart, SyntaxShape, TableRef, engine::StateWorkingSet,
 };
 
 /// The parts of an `extern`'s body, the signature at `span`, sorted and covering all of it.
 pub(super) fn extern_body(
     working_set: &StateWorkingSet,
-    meta: &ExternMeta,
+    decl: &ExternDecl,
     span: Span,
 ) -> Vec<(Span, FlatShape)> {
     let mut parts = Parts::new(working_set);
-    for element in &meta.body {
-        parts.element(element);
+    if let Some(reading) = decl.readings.first() {
+        for element in &reading.elements {
+            parts.element(element);
+        }
     }
     parts.covering(span, FlatShape::Signature)
 }
@@ -53,11 +55,11 @@ pub(super) fn type_definition(
 /// parent's flags and their values, holes and `--`.
 pub(super) fn route(
     working_set: &StateWorkingSet,
-    meta: &ExternMeta,
+    decl: &ExternDecl,
     span: Span,
 ) -> Vec<(Span, FlatShape)> {
     let mut parts = Parts::new(working_set);
-    for part in &meta.route {
+    for part in &decl.route {
         match part {
             RoutePart::Word(_) => {}
             RoutePart::Type(name) => parts.push(name.span, FlatShape::Signature),
@@ -88,9 +90,9 @@ pub(super) fn route(
     parts.covering(span, FlatShape::String)
 }
 
-/// Whether the string at `span` is the name `meta`'s route was read from.
-pub(super) fn is_route_of(meta: &ExternMeta, span: Span) -> bool {
-    meta.route.first().is_some_and(|part| {
+/// Whether the string at `span` is the name `decl`'s route was read from.
+pub(super) fn is_route_of(decl: &ExternDecl, span: Span) -> bool {
+    decl.route.first().is_some_and(|part| {
         let start = match part {
             RoutePart::Word(word) => word.span.start,
             RoutePart::Type(name) => name.span.start,
@@ -102,18 +104,27 @@ pub(super) fn is_route_of(meta: &ExternMeta, span: Span) -> bool {
     })
 }
 
-/// Recolor the flattened arguments of an extern's attributes: the flags `@at-most-one` and
-/// `@last-wins` name are flags, and the provider `@expand` names is a call.
-pub(super) fn attributes(meta: &ExternMeta, flattened: &mut [(Span, FlatShape)]) {
+/// Recolor the flattened arguments of an extern's attributes: the flags `@at-most-one`,
+/// `@requires`, `@last-wins`, and `@global [...]` name are flags, and the provider `@expand`
+/// names is a call.
+pub(super) fn attributes(decl: &ExternDecl, flattened: &mut [(Span, FlatShape)]) {
+    let reading = decl.readings.first();
     let names_flag = |span: Span| {
-        (meta.at_most_one.iter()).any(|group| group.span.contains_span(span))
-            || meta.last_wins.iter().any(|flag| flag.span == span)
+        reading.is_some_and(|reading| {
+            reading.rules.iter().any(|rule| {
+                rule.span
+                    .is_some_and(|rule_span| rule_span.contains_span(span))
+            }) || reading.last_wins.iter().any(|flag| flag.span == span)
+        }) || matches!(
+            &decl.global,
+            GlobalFlags::Flags(flags) if flags.iter().any(|flag| flag.span == span)
+        )
     };
     for (span, shape) in flattened {
         match shape {
             FlatShape::String if names_flag(*span) => *shape = FlatShape::Flag,
-            FlatShape::String if meta.expand.as_ref().is_some_and(|e| e.span == *span) => {
-                if let Some(expand) = &meta.expand {
+            FlatShape::String if decl.expand.as_ref().is_some_and(|e| e.span == *span) => {
+                if let Some(expand) = &decl.expand {
                     *shape = FlatShape::InternalCall(expand.item);
                 }
             }

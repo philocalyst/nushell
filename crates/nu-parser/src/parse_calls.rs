@@ -1301,11 +1301,22 @@ pub fn parse_internal_call(
     // for completion and highlighting: its arguments run exactly as `^cmd` would run them,
     // never re-spelled from the flags its signature projects.
     if is_known_external
-        && (working_set
-            .get_signature_shared(call.decl_id)
-            .extern_meta
-            .as_deref())
-        .is_some_and(|meta| crate::extern_spec::uses_completion_language(working_set, meta))
+        && working_set
+            .get_decl(call.decl_id)
+            .as_extern()
+            .is_some_and(|decl| {
+                crate::extern_spec::uses_completion_language(working_set, decl)
+                    || decl.name.split_whitespace().next().is_some_and(|head| {
+                        working_set
+                            .user_extern_family(head.as_bytes())
+                            .into_iter()
+                            .any(|(_, id)| {
+                                working_set.get_decl(id).as_extern().is_some_and(|ext| {
+                                    crate::extern_spec::uses_completion_language(working_set, ext)
+                                })
+                            })
+                    })
+            })
     {
         for &span in &spans[spans_idx..] {
             match parse_external_arg(working_set, span) {

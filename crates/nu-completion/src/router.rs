@@ -45,7 +45,7 @@ pub enum Admission {
 }
 
 pub trait Catalog {
-    fn family(&self, head: &str) -> Vec<&Spec>;
+    fn family(&self, head: &str) -> Vec<Arc<Spec>>;
     /// The world a remote destination was admitted as.
     fn world(&self, _destination: &str) -> Admission {
         Admission::Unresolved
@@ -551,11 +551,11 @@ impl<'a> Router<'a> {
                 offers: Vec::new(),
                 verdict: Verdict::Offered,
             };
-            for &sel in &route.selectors {
+            for sel in &route.selectors {
                 if fits(typed, sel) {
                     section.offers.push(Offer {
-                        value: sel.to_owned(),
-                        insert: sel.to_owned(),
+                        value: sel.clone(),
+                        insert: sel.clone(),
                         replace: replace.clone(),
                         description: None,
                         kind: Part::Dispatch,
@@ -628,7 +628,7 @@ impl<'a> Router<'a> {
         scan: &Scan,
         hole: usize,
         typed_in_hole: usize,
-        selectors: &BTreeSet<&str>,
+        selectors: &BTreeSet<String>,
         inherited: Inherited<'_>,
         fits: &dyn Fn(&str, &str) -> bool,
         depth: usize,
@@ -1020,7 +1020,7 @@ impl<'a> Router<'a> {
         part: Part,
         hole: usize,
         at: usize,
-        skip: &BTreeSet<&str>,
+        skip: &BTreeSet<String>,
         inherited: Inherited<'_>,
         fits: &dyn Fn(&str, &str) -> bool,
         depth: usize,
@@ -1680,7 +1680,7 @@ fn given_to<'w>(
 
 /// Where the words of a call lead in its command's family, before anything is asked of the
 /// word at `hole`.
-pub(crate) enum Routed<'c, 'w> {
+pub(crate) enum Routed<'w> {
     /// The family has no command by the call's head.
     Unknown,
     /// `(command --until [";"] --repeat)`: word `end` ends a call of the command, and the
@@ -1689,24 +1689,24 @@ pub(crate) enum Routed<'c, 'w> {
     /// `@expand`: the unknown subcommand word `at` stands for `expansion`.
     Expanded { at: usize, expansion: Vec<String> },
     /// The call, by route.
-    Call(Route<'c, 'w>),
+    Call(Route<'w>),
 }
 
 /// The route a call takes: the readings of the longest route it gives in full before the
 /// hole, and what the routes above it give.
-pub(crate) struct Route<'c, 'w> {
-    pub(crate) family: Vec<&'c Spec>,
+pub(crate) struct Route<'w> {
+    pub(crate) family: Vec<Arc<Spec>>,
     pub(crate) head: &'w str,
     /// Where subcommand words may begin, past the root's leading options.
     pub(crate) sub_start: usize,
     /// Whether the root's options take the word at the hole as a value.
     pub(crate) root_claims_hole: bool,
     /// Subcommand words that may be written at the hole.
-    pub(crate) selectors: BTreeSet<&'c str>,
+    pub(crate) selectors: BTreeSet<String>,
     /// Every same-named reading of the route, none if the call gives no route in full.
-    pub(crate) readings: Vec<RouteReading<'c>>,
+    pub(crate) readings: Vec<RouteReading>,
     /// The flag-keyed sections of the route.
-    pub(crate) keyed: Vec<&'c Spec>,
+    pub(crate) keyed: Vec<Arc<Spec>>,
     /// The directory the root's options name (`git -C dir`).
     pub(crate) root_cwd: Option<&'w str>,
     /// The values the options of the routes above the call give, by key.
@@ -1715,26 +1715,26 @@ pub(crate) struct Route<'c, 'w> {
     pub(crate) route_words: Vec<usize>,
     /// The options given before the route's words: by the spec of the route they belong to,
     /// its scan, and the atoms they are.
-    pub(crate) leading: Vec<(&'c Spec, Scan, Range<usize>)>,
+    pub(crate) leading: Vec<(Arc<Spec>, Scan, Range<usize>)>,
 }
 
 /// A reading of a route, with the sections the line opens in it, and its scan.
-pub(crate) struct RouteReading<'c> {
+pub(crate) struct RouteReading {
     pub(crate) spec: Spec,
-    pub(crate) opened: Vec<&'c Spec>,
+    pub(crate) opened: Vec<Arc<Spec>>,
     pub(crate) scan: Scan,
 }
 
 /// Route the call of `words` whose head is word `base`, up to word `hole`; `expand` lets
 /// `@expand` providers name unknown subcommands (it runs them).
-pub(crate) fn route<'c, 'w>(
-    catalog: &'c dyn Catalog,
+pub(crate) fn route<'w>(
+    catalog: &dyn Catalog,
     words: &[Option<&'w str>],
     spreads: &[bool],
     base: usize,
     hole: usize,
     expand: bool,
-) -> Routed<'c, 'w> {
+) -> Routed<'w> {
     let Some(head) = words[base] else {
         return Routed::Unknown;
     };
@@ -1750,10 +1750,10 @@ pub(crate) fn route<'c, 'w>(
     // routing begins!
     // Of several root readings (`ps` BSD and UNIX), the one whose leading options reach
     // furthest decides where subcommands begin.
-    let mut root_spec = None;
+    let mut root_spec: Option<(Arc<Spec>, Scan)> = None;
     let mut sub_start = base + 1;
     let mut root_claims_hole = false;
-    for root in (family.iter().copied()).filter(|s| s.route().len() == 1 && !is_section(s)) {
+    for root in (family.iter()).filter(|s| s.route().len() == 1 && !is_section(s)) {
         let root_scan = Scan::of(root, words, spreads, base + 1, hole);
         root_claims_hole |= root_scan.pending.is_some()
             || root_scan.events.iter().any(|ev| {
@@ -1761,7 +1761,7 @@ pub(crate) fn route<'c, 'w>(
             });
         let reach = options_reach(&root_scan, base + 1, hole);
         if root_spec.is_none() || reach > sub_start {
-            root_spec = Some((root, root_scan));
+            root_spec = Some((Arc::clone(root), root_scan));
             sub_start = reach;
         }
     }
@@ -1788,12 +1788,12 @@ pub(crate) fn route<'c, 'w>(
     let mut root_cwd = None;
     // Values the options of the routes above the call give, for providers' parameters.
     let mut ancestors: Vec<(String, String)> = Vec::new();
-    let mut leading = Vec::new();
+    let mut leading: Vec<(Arc<Spec>, Scan, Range<usize>)> = Vec::new();
     if let Some((root, root_scan)) = root_spec {
         root_cwd = (root.slots().iter().enumerate().rev())
             .find(|(_, sl)| sl.cwd)
             .and_then(|(s, _)| bound_slot_value(words, &root_scan, s, hole));
-        ancestors.extend(given_by_options(root, words, &root_scan, sub_start));
+        ancestors.extend(given_by_options(&root, words, &root_scan, sub_start));
 
         // `@expand`: an unknown subcommand word stands for the words a provider says; a
         // subcommand's `@alias` is known.
@@ -1820,18 +1820,19 @@ pub(crate) fn route<'c, 'w>(
     }
 
     // The readings of the route `route`, its sections aside.
-    let readings_of = |route: &[String]| -> Vec<&'c Spec> {
-        (family.iter().copied())
+    let readings_of = |route: &[String]| -> Vec<Arc<Spec>> {
+        (family.iter())
             .filter(|s| s.route() == route && !is_section(s))
+            .cloned()
             .collect()
     };
     // The reading of `route` whose options, from `from`, reach furthest before its next word,
     // with its scan and where they end: a subcommand may follow its parent's options (`git
     // config -f x.cfg get`), whichever reading of the parent declares them.
-    let parent_of = |route: &[String], from: usize| -> Option<(&'c Spec, Scan, usize)> {
+    let parent_of = |route: &[String], from: usize| -> Option<(Arc<Spec>, Scan, usize)> {
         (readings_of(route).into_iter())
             .map(|parent| {
-                let scan = Scan::of(parent, words, spreads, from, hole);
+                let scan = Scan::of(&parent, words, spreads, from, hole);
                 let reach = options_reach(&scan, from, hole);
                 (parent, scan, reach)
             })
@@ -1889,12 +1890,12 @@ pub(crate) fn route<'c, 'w>(
     };
 
     // Subcommand selectors valid right at `hole`.
-    let mut selectors: BTreeSet<&'c str> = BTreeSet::new();
+    let mut selectors: BTreeSet<String> = BTreeSet::new();
     if hole >= sub_start {
-        for &spec in &family {
+        for spec in &family {
             let (m, next) = matched(spec);
             if spec.route().len() > m && next == hole {
-                selectors.insert(spec.route()[m].as_str());
+                selectors.insert(spec.route()[m].clone());
             }
         }
     }
@@ -1924,8 +1925,9 @@ pub(crate) fn route<'c, 'w>(
         route.ancestors = ancestors;
         return Routed::Call(route);
     };
-    let readings: Vec<&'c Spec> = (family.iter().copied())
+    let readings: Vec<Arc<Spec>> = (family.iter())
         .filter(|s| full(s) && s.route().len() == longest)
+        .cloned()
         .collect();
     let words_of_route = readings[0].route();
     // Right after the last word of the route, which the parents' options may have moved.
@@ -1938,7 +1940,7 @@ pub(crate) fn route<'c, 'w>(
             let mut next = at + 1;
             if let Some((parent, scan, reach)) = parent_of(&words_of_route[..=k], at + 1) {
                 next = reach;
-                ancestors.extend(given_by_options(parent, words, &scan, next));
+                ancestors.extend(given_by_options(&parent, words, &scan, next));
                 leading.push((parent, scan, at + 1..next));
             }
             at = next;
@@ -1946,16 +1948,17 @@ pub(crate) fn route<'c, 'w>(
         route.route_words.push(at);
         at + 1
     };
-    route.keyed = (family.iter().copied())
+    route.keyed = (family.iter())
         .filter(|s| is_section(s) && s.route() == words_of_route)
+        .cloned()
         .collect();
     // The routes above this one whose options may follow its words (`@global`).
-    let parents: Vec<&Spec> = (1..words_of_route.len())
+    let parents: Vec<Arc<Spec>> = (1..words_of_route.len())
         .flat_map(|k| readings_of(&words_of_route[..k]))
         .collect();
     route.readings = (readings.iter())
         .map(|reading| {
-            let reading = reading.with_globals(parents.iter().copied());
+            let reading = reading.with_globals(parents.iter().map(Arc::as_ref));
             let (spec, opened) =
                 open_sections(&reading, &route.keyed, words, spreads, scan_from, hole);
             let scan = Scan::of(&spec, words, spreads, scan_from, hole);
@@ -1987,19 +1990,19 @@ fn options_reach(scan: &Scan, from: usize, hole: usize) -> usize {
 /// open once its flag is given its value, its slots joining the reading's; for a flag that is
 /// `@last-wins`, only the section of its last value is open. Opening a section may let a later
 /// flag be read, so this repeats until nothing more opens.
-fn open_sections<'s>(
+fn open_sections(
     reading: &Spec,
-    keyed: &[&'s Spec],
+    keyed: &[Arc<Spec>],
     words: &[Option<&str>],
     spreads: &[bool],
     from: usize,
     hole: usize,
-) -> (Spec, Vec<&'s Spec>) {
-    let mut opened: Vec<&Spec> = Vec::new();
+) -> (Spec, Vec<Arc<Spec>>) {
+    let mut opened: Vec<Arc<Spec>> = Vec::new();
     let mut spec = reading.clone();
     for _ in 0..=keyed.len() {
         let scan = Scan::of(&spec, words, spreads, from, hole);
-        let now: Vec<&Spec> = (keyed.iter().copied())
+        let now: Vec<Arc<Spec>> = (keyed.iter())
             .filter(|section| {
                 section.meta().keys.iter().all(|key| match key {
                     RouteKey::Flag { name, value } => {
@@ -2022,12 +2025,13 @@ fn open_sections<'s>(
                     RouteKey::Hole(_) => true,
                 })
             })
+            .cloned()
             .collect();
-        if now.len() == opened.len() && now.iter().zip(&opened).all(|(a, b)| std::ptr::eq(*a, *b)) {
+        if now.len() == opened.len() && now.iter().zip(&opened).all(|(a, b)| Arc::ptr_eq(a, b)) {
             break;
         }
         opened = now;
-        spec = reading.with_sections(opened.iter().copied());
+        spec = reading.with_sections(opened.iter().map(Arc::as_ref));
     }
     (spec, opened)
 }
@@ -2133,7 +2137,7 @@ fn fits_table(
 #[allow(clippy::too_many_arguments)]
 fn harvest_section_values(
     spec: &Spec,
-    keyed: &[&Spec],
+    keyed: &[Arc<Spec>],
     atoms: &[Atom<'_>],
     scan: &Scan,
     hole: usize,

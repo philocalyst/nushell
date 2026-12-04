@@ -2,8 +2,7 @@
 //! wrappers, the worlds destinations were admitted as, and the Nu commands that provide values) and Nushell's
 //! completion engine + `completion` CLI commands.
 
-use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, atomic::AtomicBool};
 
@@ -14,7 +13,7 @@ use nu_completion::{
 use nu_engine::eval_ir_call;
 use nu_parser::{
     cursor::{self, Wants},
-    extern_spec::{DeclaredExterns, table_of_value},
+    extern_spec::{lower_family, table_of_value},
 };
 use nu_protocol::{
     BuiltinTable, DeclId, PipelineData, Signals, Signature, Span, Value,
@@ -29,30 +28,24 @@ use super::{data, tables};
 /// the completion language.
 const WRAPPERS: &str = include_str!("wrappers.nu");
 
-static SHIPPED_SPECS: OnceLock<Arc<[Arc<Spec>]>> = OnceLock::new();
-
-/// The shipped wrappers, lowered: [`WRAPPERS`] parsed once, with Nushell's core language and
-/// nothing of any session, so no session's commands, sources or readings join them. A user's
-/// own extern of the same name replaces one.
-pub(crate) fn shipped_specs() -> Arc<[Arc<Spec>]> {
-    let specs = SHIPPED_SPECS.get_or_init(|| {
-        let engine_state = nu_cmd_lang::create_default_context();
-        let mut working_set = StateWorkingSet::new(&engine_state);
-        working_set.skip_module_load = true;
-        let _ = nu_parser::parse(
-            &mut working_set,
-            Some("wrappers.nu"),
-            WRAPPERS.as_bytes(),
-            false,
-        );
-        debug_assert!(
-            working_set.parse_errors.is_empty(),
-            "the shipped wrappers parse: {:?}",
-            working_set.parse_errors
-        );
-        DeclaredExterns::of(&working_set).specs.into()
-    });
-    Arc::clone(specs)
+/// Parse the shipped wrappers (`wrappers.nu`) and install them in `engine_state`'s hidden
+/// fallback overlay, where any user `extern` of the same command shadows them.
+pub fn register_shipped_wrappers(engine_state: &mut EngineState) {
+    let mut working_set = StateWorkingSet::new(engine_state);
+    working_set.skip_module_load = true;
+    let _ = nu_parser::parse(
+        &mut working_set,
+        Some("wrappers.nu"),
+        WRAPPERS.as_bytes(),
+        false,
+    );
+    debug_assert!(
+        working_set.parse_errors.is_empty(),
+        "the shipped wrappers parse: {:?}",
+        working_set.parse_errors
+    );
+    let delta = working_set.render();
+    engine_state.merge_fallback_externs(delta);
 }
 
 /// Normalize a command head (stripping `^`, directory prefix, and `.exe` extension) when matching
@@ -65,15 +58,46 @@ fn head_stem(head: &str) -> &str {
         .unwrap_or(bare)
 }
 
-/// True if a shipped wrapper spec matches `program` (ignoring leading `^`, directory, extension).
-pub(crate) fn has_shipped_spec(program: &str) -> bool {
+/// True if a shipped wrapper extern matches `program` (ignoring leading `^`, directory, extension).
+pub(crate) fn has_shipped_spec(working_set: &StateWorkingSet, program: &str) -> bool {
     if program.is_empty() || program.ends_with('/') || program.ends_with('\\') {
         return false;
     }
+    let Some(fallback) = working_set.permanent_state.fallback_externs() else {
+        return false;
+    };
     let stem = head_stem(program);
-    shipped_specs()
-        .iter()
-        .any(|s| s.route().first().is_some_and(|r| r == stem))
+    fallback.extern_families.contains_key(stem.as_bytes())
+}
+
+/// Lower the visible extern family for `head` (checking the name as written, then its stem
+/// `/usr/bin/sudo` / `sudo.exe`).
+fn family_for_head(working_set: &StateWorkingSet, head: &str) -> Vec<Arc<Spec>> {
+    let lower_named = |name: &str| {
+        let user = working_set.user_extern_family(name.as_bytes());
+        if !user.is_empty() {
+            let specs = lower_family(working_set, name, &user);
+            if !specs.is_empty() {
+                return specs;
+            }
+        }
+        let entries = working_set.extern_family(name.as_bytes());
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        lower_family(working_set, name, &entries)
+    };
+    let bare = head.trim_start_matches('^');
+    let exact = lower_named(bare);
+    if !exact.is_empty() {
+        return exact;
+    }
+    let stem = head_stem(bare);
+    if stem != bare {
+        lower_named(stem)
+    } else {
+        Vec::new()
+    }
 }
 
 /// Cap concurrent dynamic provider evaluations so non-cooperative providers cannot stack threads.
@@ -88,66 +112,24 @@ impl Drop for ProviderSlot {
 }
 
 /// A [`Catalog`] implementation backed by the live [`EngineState`], [`StateWorkingSet`],
-/// [`Admissions`], shipped wrapper specs, `extern`s written in the completion language, and the
-/// Nu commands that provide their values.
+/// [`Admissions`], the hidden fallback wrapper overlay, `extern`s written in the completion
+/// language, and the Nu commands that provide their values.
 pub(crate) struct NuCatalog<'a> {
     engine_state: &'a EngineState,
     working_set: &'a StateWorkingSet<'a>,
     stack: &'a Stack,
-    families: Families,
     /// The commandline up to the cursor, which a provider that declares `buffer` is handed.
     buffer: &'a str,
     /// The signature of the environment providers run in, worked out once it is needed.
     env: OnceLock<u64>,
 }
 
-/// The command families a line may call: the externs written in the completion language, and
-/// the shipped wrappers none of them replaces (their readings share routes, so they are not
-/// keyed by route).
-struct Families {
-    specs: Vec<Arc<Spec>>,
-    /// The commands an `extern` of the language declares.
-    user_commands: HashSet<String>,
-}
+/// Extern families only, with no providers: what syntax highlighting asks of a catalog.
+struct HighlightCatalog<'a>(&'a StateWorkingSet<'a>);
 
-impl Families {
-    fn of(declared: &DeclaredExterns) -> Self {
-        let mut specs: Vec<Arc<Spec>> = (shipped_specs().iter())
-            .filter(|spec| !(spec.route().first()).is_some_and(|head| declared.covers(head)))
-            .cloned()
-            .collect();
-        let user_commands = (declared.specs.iter())
-            .filter_map(|spec| spec.route().first().cloned())
-            .collect();
-        specs.extend(declared.specs.iter().cloned());
-        Self {
-            specs,
-            user_commands,
-        }
-    }
-
-    /// The specs of the command `head` names: by name as written, else by its stem
-    /// (`/usr/bin/sudo`, `sudo.exe`).
-    fn of_head(&self, head: &str) -> Vec<&Spec> {
-        let named = |name: &str| -> Vec<&Spec> {
-            (self.specs.iter())
-                .filter(|s| s.route().first().is_some_and(|r| r == name))
-                .map(Arc::as_ref)
-                .collect()
-        };
-        let bare = head.trim_start_matches('^');
-        let exact = named(bare);
-        match exact.is_empty() {
-            true => named(head_stem(bare)),
-            false => exact,
-        }
-    }
-}
-
-/// Families and nothing else: what highlighting asks of a catalog.
-impl Catalog for Families {
-    fn family(&self, head: &str) -> Vec<&Spec> {
-        self.of_head(head)
+impl Catalog for HighlightCatalog<'_> {
+    fn family(&self, head: &str) -> Vec<Arc<Spec>> {
+        family_for_head(self.0, head)
     }
 }
 
@@ -160,7 +142,7 @@ pub fn highlight_declared_calls(
     block: &Block,
     base: usize,
 ) -> Highlights {
-    let families = Families::of(&declared_externs(working_set));
+    let catalog = HighlightCatalog(working_set);
     let of_call = |expression: &Expression| -> Vec<Highlights> {
         let atoms = match &expression.expr {
             Expr::ExternalCall(head, args) => cursor::external_words(working_set, head, args, base),
@@ -169,13 +151,16 @@ pub fn highlight_declared_calls(
             }
             _ => return Vec::new(),
         };
-        let declared = (atoms.first().and_then(|head| head.text))
-            .is_some_and(|head| !families.of_head(head).is_empty());
+        let declared = (atoms.first().and_then(|head| head.text)).is_some_and(|head| {
+            let bare = head.trim_start_matches('^');
+            working_set.has_extern_family(bare.as_bytes())
+                || working_set.has_extern_family(head_stem(bare).as_bytes())
+        });
         if !declared {
             return Vec::new();
         }
         let deadline = nu_utils::time::Instant::now() + nu_completion::highlight::BUDGET;
-        nu_completion::highlight(&families, &atoms, deadline)
+        nu_completion::highlight(&catalog, &atoms, deadline)
             .into_iter()
             .collect()
     };
@@ -191,43 +176,16 @@ pub fn highlight_declared_calls(
     all
 }
 
-/// The externs written in the completion language visible in `working_set`, lowered. They are
-/// kept in the engine's completion memo while the declarations in scope stay the same; a line
-/// that declares commands or types of its own is lowered afresh.
-fn declared_externs(working_set: &StateWorkingSet) -> Arc<DeclaredExterns> {
-    let declares = |frame: &nu_protocol::engine::ScopeFrame| {
-        (frame.overlays.iter())
-            .any(|(_, overlay)| !overlay.decls.is_empty() || !overlay.type_aliases.is_empty())
-    };
-    let delta = &working_set.delta;
-    if delta.num_decls() > 0 || delta.num_type_aliases() > 0 || delta.scope.iter().any(declares) {
-        return Arc::new(DeclaredExterns::of(working_set));
-    }
-    let engine_state = working_set.permanent_state;
-    let mut hasher = DefaultHasher::new();
-    engine_state.num_decls().hash(&mut hasher);
-    engine_state.num_type_aliases().hash(&mut hasher);
-    engine_state.scope.active_overlays.hash(&mut hasher);
-    for (name, overlay) in &engine_state.scope.overlays {
-        name.hash(&mut hasher);
-        overlay.decls.len().hash(&mut hasher);
-        overlay.type_aliases.len().hash(&mut hasher);
-    }
-    (engine_state.completion).memo(hasher.finish(), || DeclaredExterns::of(working_set))
-}
-
 impl<'a> NuCatalog<'a> {
     pub(crate) fn new(
         engine_state: &'a EngineState,
         working_set: &'a StateWorkingSet<'a>,
         stack: &'a Stack,
     ) -> Self {
-        let declared = declared_externs(working_set);
         Self {
             engine_state,
             working_set,
             stack,
-            families: Families::of(&declared),
             buffer: "",
             env: OnceLock::new(),
         }
@@ -355,21 +313,24 @@ impl<'a> NuCatalog<'a> {
 
     /// True if any spec (user-exported or shipped) starts with `head`.
     pub(crate) fn has_command(&self, head: &str) -> bool {
-        !self.families.of_head(head).is_empty()
+        !family_for_head(self.working_set, head).is_empty()
     }
 
     /// True if an `extern` written in the completion language owns `head`.
     pub(crate) fn is_user_command(&self, head: &str) -> bool {
+        let has_user = |name: &str| {
+            let entries = self.working_set.user_extern_family(name.as_bytes());
+            !entries.is_empty() && !lower_family(self.working_set, name, &entries).is_empty()
+        };
         let bare = head.trim_start_matches('^');
         let stem = head_stem(bare);
-        let user = &self.families.user_commands;
-        user.contains(bare) || user.contains(stem)
+        has_user(bare) || (stem != bare && has_user(stem))
     }
 }
 
 impl Catalog for NuCatalog<'_> {
-    fn family(&self, head: &str) -> Vec<&Spec> {
-        self.families.of_head(head)
+    fn family(&self, head: &str) -> Vec<Arc<Spec>> {
+        family_for_head(self.working_set, head)
     }
 
     fn world(&self, destination: &str) -> Admission {
@@ -869,30 +830,36 @@ mod tests {
     use super::*;
     use nu_completion::{Deferred, Verdict};
 
-    struct ShippedOnly(Arc<[Arc<Spec>]>);
-    impl Catalog for ShippedOnly {
-        fn family(&self, head: &str) -> Vec<&Spec> {
-            let stem = head_stem(head);
-            (self.0.iter())
-                .filter(|s| s.route().first().is_some_and(|r| r == stem))
-                .map(Arc::as_ref)
-                .collect()
-        }
+    fn engine_with_wrappers() -> EngineState {
+        let mut engine_state = nu_cmd_lang::create_default_context();
+        register_shipped_wrappers(&mut engine_state);
+        engine_state
     }
 
     #[test]
     fn every_shipped_wrapper_is_lowered() {
-        let specs = shipped_specs();
-        let mut heads: Vec<&str> = (specs.iter())
-            .filter_map(|spec| spec.route().first().map(String::as_str))
+        let engine_state = engine_with_wrappers();
+        let fallback = engine_state
+            .fallback_externs()
+            .expect("shipped wrappers registered");
+        let mut heads: Vec<String> = fallback
+            .extern_families
+            .keys()
+            .map(|k| String::from_utf8_lossy(k).into_owned())
             .collect();
         heads.sort_unstable();
-        heads.dedup();
         let wrappers = [
             "doas", "env", "exec", "nice", "nohup", "strace", "sudo", "time", "timeout",
             "valgrind", "watch", "xargs",
         ];
         assert_eq!(heads, wrappers);
+        let working_set = StateWorkingSet::new(&engine_state);
+        for head in wrappers {
+            assert!(
+                !family_for_head(&working_set, head).is_empty(),
+                "{head} should lower"
+            );
+        }
     }
 
     #[test]
@@ -951,7 +918,9 @@ mod tests {
             ("exec", &["-a", "name", "git"], Some(2)),
             ("exec", &["git"], Some(0)),
         ];
-        let catalog = ShippedOnly(shipped_specs());
+        let engine_state = engine_with_wrappers();
+        let working_set = StateWorkingSet::new(&engine_state);
+        let catalog = HighlightCatalog(&working_set);
         let router = Router {
             catalog: &catalog,
             world: &World::Local,
@@ -981,7 +950,9 @@ mod tests {
 
     #[test]
     fn sudo_edits_files_instead_of_running_a_command() {
-        let catalog = ShippedOnly(shipped_specs());
+        let engine_state = engine_with_wrappers();
+        let working_set = StateWorkingSet::new(&engine_state);
+        let catalog = HighlightCatalog(&working_set);
         let router = Router {
             catalog: &catalog,
             world: &World::Local,
@@ -1028,7 +999,7 @@ mod tests {
 
     #[test]
     fn shipped_wrappers_take_nothing_from_a_session() {
-        let mut engine_state = nu_cmd_lang::create_default_context();
+        let mut engine_state = engine_with_wrappers();
         let mut working_set = StateWorkingSet::new(&engine_state);
         let source = b"extern \"sudo frob\" [-x*]\nextern sudo [--frob(-F)*]";
         let _ = nu_parser::parse(&mut working_set, None, source, false);
@@ -1037,24 +1008,31 @@ mod tests {
         engine_state.merge_delta(delta).expect("merged");
         let working_set = StateWorkingSet::new(&engine_state);
         let stack = Stack::new();
-        // The session's catalog may be the first to ask for the wrappers.
         let catalog = NuCatalog::new(&engine_state, &working_set, &stack);
         assert!(catalog.is_user_command("sudo"));
-        let specs = shipped_specs();
-        let sudo = (specs.iter()).filter(|spec| spec.route().first().is_some_and(|h| h == "sudo"));
-        for spec in sudo {
-            assert_eq!(spec.route(), ["sudo"]);
-            assert!(spec.option("--frob").is_none());
+        // The fallback overlay's own sudo extern stays untouched by user declarations.
+        let fallback = engine_state
+            .fallback_externs()
+            .expect("shipped wrappers registered");
+        let fallback_sudo = fallback
+            .extern_families
+            .get(b"sudo".as_slice())
+            .expect("shipped sudo");
+        for (_, id) in fallback_sudo {
+            let ext = working_set.get_decl(*id).as_extern().expect("extern");
+            assert!(ext.flag("--frob").is_none());
         }
     }
 
     #[test]
     fn shipped_wrapper_lookup_ignores_directory_and_extension() {
+        let engine_state = engine_with_wrappers();
+        let working_set = StateWorkingSet::new(&engine_state);
         for name in ["sudo", "/usr/bin/sudo", "sudo.exe", "^watch"] {
-            assert!(has_shipped_spec(name), "{name}");
+            assert!(has_shipped_spec(&working_set, name), "{name}");
         }
         for name in ["", "sudoedit", "git", "/"] {
-            assert!(!has_shipped_spec(name), "{name}");
+            assert!(!has_shipped_spec(&working_set, name), "{name}");
         }
     }
 }

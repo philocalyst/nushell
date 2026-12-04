@@ -88,8 +88,7 @@ fn language_call(working_set: &StateWorkingSet, call: &Call) -> Option<Option<Sp
         "extern" => call
             .positional_iter()
             .any(|e| match &e.expr {
-                Expr::Signature(signature) => (signature.extern_meta.as_deref())
-                    .is_some_and(|meta| uses_completion_language(working_set, meta)),
+                Expr::ExternSignature(decl) => uses_completion_language(working_set, decl),
                 _ => false,
             })
             .then(|| {

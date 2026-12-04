@@ -1787,8 +1787,9 @@ mod tests {
 
     /// A highlighter whose engine state has what `source` declares.
     fn declaring(source: &str) -> NuHighlighter {
-        let mut engine_state =
-            nu_command::add_shell_command_context(nu_cmd_lang::create_default_context());
+        let mut engine_state = crate::add_cli_context(nu_command::add_shell_command_context(
+            nu_cmd_lang::create_default_context(),
+        ));
         let mut working_set = StateWorkingSet::new(&engine_state);
         let _ = parse(&mut working_set, None, source.as_bytes(), false);
         assert!(

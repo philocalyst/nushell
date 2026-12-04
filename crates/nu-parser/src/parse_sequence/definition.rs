@@ -1,12 +1,12 @@
-//! Entry points: extern bodies (with projection into a signature) and route names.
+//! Entry points: extern bodies (parsed directly into [`ExternDecl`]) and route names.
 
 use super::Level;
 use crate::parse_shape_specs::{
     Reader, resolve_for_signature, resolves_to_sequence, shape_completion,
 };
 use nu_protocol::{
-    Element, ElementKind, ExternMeta, Flag, FlagSpec, FlagValue, Hole, ParseError, PositionalArg,
-    RoutePart, Signature, Span, Spanned, SyntaxShape, engine::StateWorkingSet,
+    Completion, Element, ElementKind, ExternDecl, Flag, FlagSpec, FlagValue, Hole, ParseError,
+    PositionalArg, RoutePart, Signature, Span, Spanned, SyntaxShape, engine::StateWorkingSet,
 };
 
 /// The shape Nushell gives an extern's word of this type: an ordinary type's, and `string` for
@@ -21,17 +21,14 @@ pub(crate) fn word_shape(working_set: &StateWorkingSet, shape: &SyntaxShape) -> 
     }
 }
 
-/// Parse an `extern` body, the text between its brackets.
+/// Parse an `extern` body, the text between its brackets, directly into an [`ExternDecl`].
 ///
-/// The returned signature has the parameters Nushell needs to call the program: each named
-/// positional, and each flag with a classic spelling (`--long(-s)`, `--long`, `-s`, and both
-/// halves of `--[no-]long`). Other spellings reach the program as they are written. The whole
-/// body, with every spelling and group, is in the signature's [`ExternMeta`]; it is checked as
-/// a whole by [`super::check_declaration`] once the extern's route is known.
+/// The whole body, with every spelling and group, is kept on the declaration's single reading; it
+/// is checked as a whole by [`super::check_declaration`] once the extern's route is known.
 pub(crate) fn parse_extern_signature(
     working_set: &mut StateWorkingSet,
     span: Span,
-) -> Box<Signature> {
+) -> Box<ExternDecl> {
     let mut reader = Reader::new(working_set, span);
     let sequence = reader.parse_sequence(None, Level::Extern);
     if sequence.branches.len() > 1 {
@@ -51,47 +48,94 @@ pub(crate) fn parse_extern_signature(
         .flat_map(|branch| branch.elements)
         .collect();
 
-    let mut signature = Signature::new(String::new());
     let mut after_terminator = false;
+    let mut saw_optional = false;
     for element in &body {
         match &element.kind {
             ElementKind::Hole(hole) => {
-                project_positional(working_set, element, hole, after_terminator, &mut signature)
+                let Some(name) = &hole.name else {
+                    working_set.error(ParseError::InvalidSequence(
+                        "A positional of an extern needs a name".into(),
+                        element.span,
+                        "no name".into(),
+                        Some("write `name: TYPE`".into()),
+                    ));
+                    continue;
+                };
+                if !hole.rest {
+                    if hole.optional || after_terminator {
+                        saw_optional = true;
+                    } else if saw_optional {
+                        working_set.error(ParseError::RequiredAfterOptional(
+                            name.item.clone(),
+                            element.span,
+                        ));
+                    }
+                }
+            }
+            ElementKind::Terminator => after_terminator = true,
+            _ => {}
+        }
+    }
+
+    Box::new(ExternDecl::new(String::new(), vec![], body))
+}
+
+/// Project an `extern` reading's body elements onto a [`Signature`] using `resolve` for shapes
+/// and completions.
+pub(crate) fn project_elements(
+    elements: &[Element],
+    signature: &mut Signature,
+    resolve: impl Fn(&SyntaxShape) -> (SyntaxShape, Option<Completion>),
+) {
+    let mut after_terminator = false;
+    for element in elements {
+        match &element.kind {
+            ElementKind::Hole(hole) => {
+                project_positional(element, hole, after_terminator, signature, &resolve);
             }
             ElementKind::Flag(_) | ElementKind::Group(_) => element.visit(&mut |element| {
                 if let ElementKind::Flag(flag) = &element.kind {
-                    project_flag(working_set, flag, &element.description, &mut signature);
+                    project_flag(flag, &element.description, signature, &resolve);
                 }
             }),
             ElementKind::Terminator => after_terminator = true,
             ElementKind::Literal(_) | ElementKind::BackRef(_) => {}
         }
     }
-    signature.extern_meta = Some(Box::new(ExternMeta::new(vec![], body)));
-    Box::new(signature)
+}
+
+/// Project an `extern` reading's elements onto `signature` with a [`StateWorkingSet`] (for an
+/// `extern` declared with a custom body block).
+pub(crate) fn project_elements_with_working_set(
+    working_set: &StateWorkingSet,
+    elements: &[Element],
+    signature: &mut Signature,
+) {
+    project_elements(elements, signature, |shape| {
+        (
+            word_shape(working_set, shape),
+            shape_completion(working_set, shape),
+        )
+    });
 }
 
 fn project_positional(
-    working_set: &mut StateWorkingSet,
     element: &Element,
     hole: &Hole,
     after_terminator: bool,
     signature: &mut Signature,
+    resolve: &impl Fn(&SyntaxShape) -> (SyntaxShape, Option<Completion>),
 ) {
     let Some(name) = &hole.name else {
-        working_set.error(ParseError::InvalidSequence(
-            "A positional of an extern needs a name".into(),
-            element.span,
-            "no name".into(),
-            Some("write `name: TYPE`".into()),
-        ));
         return;
     };
+    let (shape, completion) = resolve(&hole.shape);
     let positional = PositionalArg {
         name: name.item.clone(),
         desc: element.description.clone(),
-        shape: word_shape(working_set, &hole.shape),
-        completion: shape_completion(working_set, &hole.shape),
+        shape,
+        completion,
         var_id: None,
         default_value: None,
     };
@@ -106,31 +150,25 @@ fn project_positional(
         // checkout [branch] -- paths`), which Nushell's signature can't tell apart.
         signature.optional_positional.push(positional);
     } else {
-        if !signature.optional_positional.is_empty() {
-            working_set.error(ParseError::RequiredAfterOptional(
-                positional.name.clone(),
-                element.span,
-            ));
-        }
         signature.required_positional.push(positional);
     }
 }
 
 fn project_flag(
-    working_set: &StateWorkingSet,
     flag: &FlagSpec,
     description: &str,
     signature: &mut Signature,
+    resolve: &impl Fn(&SyntaxShape) -> (SyntaxShape, Option<Completion>),
 ) {
     if flag.is_glued() || flag.optional_attached.is_some() {
         return;
     }
     let (arg, completion) = match &flag.value {
         FlagValue::Switch => (None, None),
-        FlagValue::Value(shape) => (
-            Some(word_shape(working_set, &shape.item)),
-            shape_completion(working_set, &shape.item),
-        ),
+        FlagValue::Value(shape) => {
+            let (s, c) = resolve(&shape.item);
+            (Some(s), c)
+        }
         FlagValue::Glued { .. } | FlagValue::Variadic(_) | FlagValue::Words(_) => return,
     };
     let text = flag.leading_text();

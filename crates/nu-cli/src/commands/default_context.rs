@@ -50,5 +50,7 @@ pub fn add_cli_context(mut engine_state: EngineState) -> EngineState {
         eprintln!("Error creating CLI command context: {err:?}");
     }
 
+    crate::completions::declared::register_shipped_wrappers(&mut engine_state);
+
     engine_state
 }

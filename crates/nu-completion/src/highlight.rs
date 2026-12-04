@@ -22,7 +22,7 @@ use crate::{
     values::Call,
 };
 use nu_utils::time::Instant;
-use std::{ops::Range, time::Duration};
+use std::{ops::Range, sync::Arc, time::Duration};
 
 /// How long highlighting one call may take before it gives up.
 pub const BUDGET: Duration = Duration::from_millis(5);
@@ -99,7 +99,7 @@ pub fn highlight(
 struct Families<'c>(&'c dyn Catalog);
 
 impl Catalog for Families<'_> {
-    fn family(&self, head: &str) -> Vec<&Spec> {
+    fn family(&self, head: &str) -> Vec<Arc<Spec>> {
         self.0.family(head)
     }
 }
@@ -193,7 +193,7 @@ impl Painter<'_> {
 
     fn route(
         &mut self,
-        route: &Route<'_, '_>,
+        route: &Route<'_>,
         atoms: &[Atom<'_>],
         words: &[Option<&str>],
         hole: usize,

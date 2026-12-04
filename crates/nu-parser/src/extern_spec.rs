@@ -33,120 +33,48 @@ use nu_completion::{
 };
 use nu_protocol::{
     BuiltinCompletion, BuiltinTable, Completion, DeclId, Delegation, Element, ElementKind,
-    ExternMeta, FlagSpec, FlagValue, Hole, Repeat, RoutePart, Sequence, SequenceBuiltin, Signature,
-    Span, SpellingPart, SyntaxShape, TableRef, TypeAliasId, Value, engine::StateWorkingSet,
+    ExternDecl, ExternReading, ExternRuleKind, FlagSpec, FlagValue, Hole, Repeat, RoutePart,
+    Sequence, SequenceBuiltin, Span, SpellingPart, SyntaxShape, TableRef, TypeAliasId, Value,
+    engine::StateWorkingSet,
 };
 use nu_utils::NuCow;
-use std::{
-    collections::{BTreeSet, HashMap},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 /// The parameters a provider is handed by the host rather than by the line.
 const ASKED: [&str; 3] = ["token", "place", "buffer"];
 /// The most readings one extern is split into by groups that alternate flags with positionals.
 const BODY_VARIANTS: usize = 64;
 
-/// The `extern` declarations of a working set that are written in the completion language,
-/// lowered: what the completion router reads them by.
-#[derive(Debug, Default)]
-pub struct DeclaredExterns {
-    /// One spec per reading of every command family that uses the language.
-    pub specs: Vec<Arc<Spec>>,
-}
-
-impl DeclaredExterns {
-    /// The `extern`s visible in `working_set`. A command family (an extern, its subcommands and
-    /// its sections) is lowered when any of its readings uses the completion language; others
-    /// keep Nushell's own completion of their signatures.
-    pub fn of(working_set: &StateWorkingSet) -> Self {
-        let mut seen = BTreeSet::new();
-        let mut families: HashMap<String, Vec<Signature>> = HashMap::new();
-        let mut scoped: HashMap<TypeAliasId, Vec<Signature>> = HashMap::new();
-        working_set.traverse_commands(|name, decl_id| {
-            if !seen.insert(name.to_vec()) {
-                return;
-            }
-            let decl = working_set.get_decl(decl_id);
-            if !decl.is_known_external() {
-                return;
-            }
-            let signature = decl.signature();
-            let Some(meta) = signature.extern_meta.as_deref() else {
-                return;
-            };
-            match meta.route.first() {
-                // A module's `main` is the command it is used as (`use ps.nu`).
-                Some(RoutePart::Word(word)) => {
-                    let family = match word.item.as_str() {
-                        "main" => String::from_utf8_lossy(name)
-                            .split_whitespace()
-                            .next()
-                            .unwrap_or("main")
-                            .to_owned(),
-                        _ => word.item.clone(),
-                    };
-                    families.entry(family).or_default().push(signature)
-                }
-                Some(RoutePart::Type(alias)) => {
-                    let alias = alias.item;
-                    scoped.entry(alias).or_default().push(signature)
-                }
-                _ => {}
-            }
-        });
-        let mut out = Self::default();
-        let mut names: Vec<&String> = families.keys().collect();
-        names.sort();
-        for name in names {
-            let family = &families[name];
-            let declared = family.iter().any(|signature| {
-                (signature.extern_meta.as_deref())
-                    .is_some_and(|meta| uses_completion_language(working_set, meta))
-            });
-            if !declared {
-                continue;
-            }
-            let specs = lower_family(working_set, name, family, &scoped);
-            out.specs.extend(specs.into_iter().map(Arc::new));
-        }
-        out
-    }
-
-    /// Whether a family of the command `command` is declared.
-    pub fn covers(&self, command: &str) -> bool {
-        (self.specs.iter()).any(|spec| spec.route().first().is_some_and(|w| w == command))
-    }
-}
-
-/// Lower every reading of the `extern` signatures of the command family `head`, with the
-/// sections `scoped` to the types they use. Each route begins with `head`, which a module's
-/// `main` is used as.
+/// Lower every reading of the `KnownExternal` declarations in `family` (for command `head`), if
+/// any reading in the family uses the completion language.
+///
+/// Each route begins with `head`, which a module's `main` is used as. Type-scoped sections are
+/// fetched on demand from `working_set.type_sections`.
 pub fn lower_family(
     working_set: &StateWorkingSet,
     head: &str,
-    family: &[Signature],
-    scoped: &HashMap<TypeAliasId, Vec<Signature>>,
-) -> Vec<Spec> {
+    family: &[(Vec<u8>, DeclId)],
+) -> Vec<Arc<Spec>> {
+    let decls: Vec<&ExternDecl> = family
+        .iter()
+        .filter_map(|(_, id)| working_set.get_decl(*id).as_extern())
+        .collect();
+    if !decls
+        .iter()
+        .any(|decl| uses_completion_language(working_set, decl))
+    {
+        return Vec::new();
+    }
     let mut lowerer = Lowerer {
         head,
         working_set,
         grammar: SeqGrammar::default(),
         rules: HashMap::new(),
         pending: Vec::new(),
-        scoped,
     };
     let mut readings = Vec::new();
-    for signature in family {
-        let Some(meta) = signature.extern_meta.as_deref() else {
-            continue;
-        };
-        for earlier in &meta.readings {
-            if let Some(meta) = earlier.extern_meta.as_deref() {
-                readings.extend(lowerer.readings(meta));
-            }
-        }
-        readings.extend(lowerer.readings(meta));
+    for decl in decls {
+        readings.extend(lowerer.readings(decl));
     }
     lowerer.define_pending();
     let grammar = Arc::new(lowerer.grammar);
@@ -165,7 +93,7 @@ pub fn lower_family(
             for rule in reading.rules {
                 spec.add_rule(rule);
             }
-            spec
+            Arc::new(spec)
         })
         .collect()
 }
@@ -173,18 +101,23 @@ pub fn lower_family(
 /// Whether an `extern` needs the completion language to be completed: it has readings,
 /// sections, route holes or attributes of the language, or its body uses anything beyond a
 /// classic signature (`--long(-s): type@completer`, `name?: type`, `...rest: type`).
-pub fn uses_completion_language(working_set: &StateWorkingSet, meta: &ExternMeta) -> bool {
-    !meta.readings.is_empty()
-        || (meta.route.iter()).any(|part| !matches!(part, RoutePart::Word(_)))
-        || !meta.aliases.is_empty()
-        || meta.prefix
-        || meta.no_terminator
-        || meta.global
-        || meta.expand.is_some()
-        || meta.bundle
-        || !meta.at_most_one.is_empty()
-        || !meta.last_wins.is_empty()
-        || (meta.body.iter()).any(|element| element_uses_language(working_set, element))
+pub fn uses_completion_language(working_set: &StateWorkingSet, decl: &ExternDecl) -> bool {
+    decl.readings.len() > 1
+        || (decl.route.iter()).any(|part| !matches!(part, RoutePart::Word(_)))
+        || !decl.aliases.is_empty()
+        || decl.prefix
+        || decl.no_terminator
+        || decl.global.is_any()
+        || decl.expand.is_some()
+        || decl.bundle
+        || decl.readings.iter().any(|reading| {
+            !reading.rules.is_empty()
+                || !reading.last_wins.is_empty()
+                || reading
+                    .elements
+                    .iter()
+                    .any(|element| element_uses_language(working_set, element))
+        })
 }
 
 /// Whether an element of an `extern` body uses the completion language.
@@ -406,49 +339,61 @@ struct Lowerer<'a> {
     rules: HashMap<TypeAliasId, SeqId>,
     /// Types declared but not yet defined.
     pending: Vec<TypeAliasId>,
-    scoped: &'a HashMap<TypeAliasId, Vec<Signature>>,
 }
 
 impl Lowerer<'_> {
     /// The readings of an extern: one, or one per branch of a group that alternates flags with
     /// positionals (`(--from-file(-f): path | filter: jq-expr)`). A section scoped to a type is
     /// lowered with the type instead.
-    fn readings(&mut self, meta: &ExternMeta) -> Vec<Reading> {
-        if matches!(meta.route.first(), Some(RoutePart::Type(_))) {
+    fn readings(&mut self, decl: &ExternDecl) -> Vec<Reading> {
+        if matches!(decl.route.first(), Some(RoutePart::Type(_))) {
             return Vec::new();
         }
-        (body_variants(&meta.body).iter())
-            .map(|body| self.reading(meta, body))
-            .collect()
+        let mut out = Vec::new();
+        for reading in &decl.readings {
+            for body in body_variants(&reading.elements) {
+                out.push(self.reading(decl, reading, &body));
+            }
+        }
+        out
     }
 
-    /// One reading of an extern, whose body is `body`.
-    fn reading(&mut self, meta: &ExternMeta, body_elements: &[Element]) -> Reading {
-        let expand = meta.expand.as_ref().map(|decl| decl.item);
+    /// One reading of an extern, whose body is `body_elements`.
+    fn reading(
+        &mut self,
+        decl: &ExternDecl,
+        ext_reading: &ExternReading,
+        body_elements: &[Element],
+    ) -> Reading {
+        let expand = decl.expand.as_ref().map(|decl| decl.item);
         let mut reading = Reading {
             route: Vec::new(),
             slots: Vec::new(),
             domains: Vec::new(),
             rules: Vec::new(),
             meta: SpecMeta {
-                aliases: meta.aliases.iter().map(|a| a.item.clone()).collect(),
-                prefix_match: meta.prefix,
-                no_terminator: meta.no_terminator,
-                global: meta.global,
+                aliases: decl.aliases.iter().map(|a| a.item.clone()).collect(),
+                prefix_match: decl.prefix,
+                no_terminator: decl.no_terminator,
+                global: decl.global.is_any(),
                 expand,
-                bundle: meta.bundle,
-                last_wins: meta.last_wins.iter().map(|s| s.item.clone()).collect(),
+                bundle: decl.bundle,
+                last_wins: ext_reading
+                    .last_wins
+                    .iter()
+                    .map(|s| s.item.clone())
+                    .collect(),
                 ..SpecMeta::default()
             },
         };
         let mut scope = Scope::of(body_elements);
-        for part in &meta.route {
+        for part in &decl.route {
             if let RoutePart::Hole(hole) = part {
                 scope.hole(hole);
             }
         }
         let mut body = BodyWalk::default();
-        for part in &meta.route {
+        for part in &decl.route {
             match part {
                 RoutePart::Word(_) if reading.route.is_empty() => {
                     reading.route.push(self.head.to_owned())
@@ -469,13 +414,17 @@ impl Lowerer<'_> {
         self.elements(&mut reading, body_elements, &scope, &mut body, None);
         self.rests(&mut reading, &body.rests, false, &scope);
         self.rests(&mut reading, &body.rests_after_terminator, true, &scope);
-        for group in &meta.at_most_one {
-            let slots: Vec<usize> = (group.item.iter())
-                .filter_map(|spelling| option_slot(&reading.slots, spelling))
-                .collect();
-            let label = format!("@at-most-one [{}]", group.item.join(" "));
-            let rule = Rule::new(RuleKind::AtMostOne, slots).labelled(label);
-            reading.rules.push(rule);
+        for rule in &ext_reading.rules {
+            if rule.span.is_some()
+                && let ExternRuleKind::AtMostOne(flags) = &rule.kind
+            {
+                let slots: Vec<usize> = flags
+                    .iter()
+                    .filter_map(|spelling| option_slot(&reading.slots, spelling))
+                    .collect();
+                let lowered = Rule::new(RuleKind::AtMostOne, slots).labelled(rule.label.clone());
+                reading.rules.push(lowered);
+            }
         }
         reading
     }
@@ -815,8 +764,9 @@ impl Lowerer<'_> {
                     self.hole_atom(None, other, &scope)
                 }
             };
-            if let Some(sections) = self.scoped.get(&id) {
-                body = self.with_scoped_sections(body, sections);
+            let sections = self.working_set.type_sections(id);
+            if !sections.is_empty() {
+                body = self.with_scoped_sections(body, &sections);
             }
             self.grammar.define(self.rules[&id], body);
         }
@@ -826,7 +776,7 @@ impl Lowerer<'_> {
     /// instance may give a section's opening flag (with its value) where the type's repeated
     /// group of flags is, and after it the section's flags along with the group's.
     /// A type of several branches (`[…] | […]`) gets them in each branch.
-    fn with_scoped_sections(&mut self, body: SeqAtom, sections: &[Signature]) -> SeqAtom {
+    fn with_scoped_sections(&mut self, body: SeqAtom, sections: &[DeclId]) -> SeqAtom {
         let items = match body {
             SeqAtom::Alt(branches) => {
                 return SeqAtom::Alt(
@@ -845,11 +795,11 @@ impl Lowerer<'_> {
             return body;
         };
         let mut variants = vec![body.clone()];
-        for section in sections {
-            let Some(meta) = section.extern_meta.as_deref() else {
+        for &section_id in sections {
+            let Some(decl) = self.working_set.get_decl(section_id).as_extern() else {
                 continue;
             };
-            let Some((flag, value)) = meta.route.iter().find_map(|part| match part {
+            let Some((flag, value)) = decl.route.iter().find_map(|part| match part {
                 RoutePart::Flag { flag, value } => Some((flag, value)),
                 _ => None,
             }) else {
@@ -864,20 +814,22 @@ impl Lowerer<'_> {
                 Some(value) => SeqAtom::lit(value.item.clone()),
                 None => SeqAtom::Hole(self.grammar.add_hole(SeqHole::new(None, Lexeme::Free))),
             };
-            let mut alternatives = match &repeated {
-                SeqAtom::Alt(items) => items.clone(),
-                other => vec![other.clone()],
-            };
-            let scope = Scope::of(&meta.body);
-            for element in &meta.body {
-                alternatives.push(self.element_atom(element, &scope));
+            for reading in &decl.readings {
+                let mut alternatives = match &repeated {
+                    SeqAtom::Alt(items) => items.clone(),
+                    other => vec![other.clone()],
+                };
+                let scope = Scope::of(&reading.elements);
+                for element in &reading.elements {
+                    alternatives.push(self.element_atom(element, &scope));
+                }
+                let mut variant = items[..at].to_vec();
+                variant.push(SeqAtom::star(repeated.clone()));
+                variant.push(SeqAtom::Group(vec![opens.clone(), value.clone()]));
+                variant.push(SeqAtom::star(SeqAtom::Alt(alternatives)));
+                variant.extend(items[at + 1..].iter().cloned());
+                variants.push(SeqAtom::Group(variant));
             }
-            let mut variant = items[..at].to_vec();
-            variant.push(SeqAtom::star(repeated.clone()));
-            variant.push(SeqAtom::Group(vec![opens, value]));
-            variant.push(SeqAtom::star(SeqAtom::Alt(alternatives)));
-            variant.extend(items[at + 1..].iter().cloned());
-            variants.push(SeqAtom::Group(variant));
         }
         SeqAtom::Alt(variants)
     }

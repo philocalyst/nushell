@@ -57,6 +57,8 @@ pub enum Expr {
     ImportPattern(Box<ImportPattern>),
     Overlay(Option<ModuleId>),
     Signature(Box<Signature>),
+    /// An `extern` declaration's signature and completion-language AST as written on the call.
+    ExternSignature(Box<crate::ExternDecl>),
     /// The right-hand side of a `type Name = <type>` statement, pointing directly to the alias.
     TypeAlias(TypeAliasId),
     StringInterpolation(Vec<Expression>),
@@ -115,7 +117,7 @@ impl Expr {
             Expr::FullCellPath(_) => "a cell path expression",
             Expr::ImportPattern(_) => "an import pattern",
             Expr::Overlay(_) => "an overlay",
-            Expr::Signature(_) => "a signature",
+            Expr::Signature(_) | Expr::ExternSignature(_) => "a signature",
             Expr::TypeAlias(_) => "a type alias",
             Expr::StringInterpolation(_) => "a string interpolation",
             Expr::GlobInterpolation(_, _) => "a glob interpolation",
@@ -180,6 +182,7 @@ impl Expr {
             | Expr::ImportPattern(_)
             | Expr::Overlay(_)
             | Expr::Signature(_)
+            | Expr::ExternSignature(_)
             | Expr::TypeAlias(_)
             | Expr::Garbage => {
                 // These should be impossible to pipe to,

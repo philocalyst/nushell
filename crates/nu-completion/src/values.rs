@@ -1107,9 +1107,11 @@ mod tests {
     }
 
     impl Catalog for Shelf {
-        fn family(&self, head: &str) -> Vec<&Spec> {
+        fn family(&self, head: &str) -> Vec<Arc<Spec>> {
             (self.specs.iter())
                 .filter(|s| s.route().first().is_some_and(|w| w == head))
+                .cloned()
+                .map(Arc::new)
                 .collect()
         }
         fn provider_signature(&self, decl_id: DeclId) -> Option<Arc<Signature>> {

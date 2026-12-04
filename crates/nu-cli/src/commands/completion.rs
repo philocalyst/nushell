@@ -373,16 +373,29 @@ impl Command for CompletionCheck {
         let mut rows = Vec::new();
         // The externs written in the completion language, each reading lowered.
         let working_set = StateWorkingSet::new(engine_state);
-        for spec in nu_parser::extern_spec::DeclaredExterns::of(&working_set).specs {
-            let summary = format!("slots={}, rules={}", spec.slots().len(), spec.rules().len());
-            rows.push(Value::record(
-                record! {
-                    "name" => Value::string(spec.route().join(" "), span),
-                    "kind" => Value::string("extern", span),
-                    "summary" => Value::string(summary, span),
-                },
-                span,
-            ));
+        let mut heads: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        working_set.traverse_commands(|name, decl_id| {
+            if working_set.get_decl(decl_id).as_extern().is_some()
+                && let Some(head) = std::str::from_utf8(name)
+                    .ok()
+                    .and_then(|s| s.split_whitespace().next())
+            {
+                heads.insert(head.to_owned());
+            }
+        });
+        for head in heads {
+            let family = working_set.user_extern_family(head.as_bytes());
+            for spec in nu_parser::extern_spec::lower_family(&working_set, &head, &family) {
+                let summary = format!("slots={}, rules={}", spec.slots().len(), spec.rules().len());
+                rows.push(Value::record(
+                    record! {
+                        "name" => Value::string(spec.route().join(" "), span),
+                        "kind" => Value::string("extern", span),
+                        "summary" => Value::string(summary, span),
+                    },
+                    span,
+                ));
+            }
         }
         // What completion's sources gave, and how fresh it is.
         for entry in table_cache(engine_state).entries() {

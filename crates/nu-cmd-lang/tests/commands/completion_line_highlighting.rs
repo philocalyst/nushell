@@ -6,21 +6,23 @@ use nu_completion::{
     highlight::{BUDGET, Value},
     script::Quoting,
 };
-use nu_parser::{extern_spec::DeclaredExterns, parse};
-use nu_protocol::{BuiltinTable, DeclId, engine::StateWorkingSet};
+use nu_parser::{extern_spec::lower_family, parse};
+use nu_protocol::{
+    BuiltinTable, DeclId,
+    engine::{EngineState, StateWorkingSet},
+};
 use nu_utils::time::Instant;
 use std::sync::Arc;
 
 /// The lowered externs of some source. Highlighting asks nothing of it but families: anything
 /// else would run a provider, or look at what one gave.
-struct Shelf(Vec<Arc<Spec>>);
+struct Shelf(EngineState);
 
 impl Catalog for Shelf {
-    fn family(&self, head: &str) -> Vec<&Spec> {
-        (self.0.iter())
-            .filter(|spec| spec.route().first().is_some_and(|w| w == head))
-            .map(Arc::as_ref)
-            .collect()
+    fn family(&self, head: &str) -> Vec<Arc<Spec>> {
+        let working_set = StateWorkingSet::new(&self.0);
+        let entries = working_set.extern_family(head.as_bytes());
+        lower_family(&working_set, head, &entries)
     }
     fn world(&self, _: &str) -> Admission {
         panic!("highlighting looked up a world")
@@ -46,7 +48,7 @@ impl Catalog for Shelf {
 
 impl Shelf {
     fn of(source: &str) -> Self {
-        let engine_state = nu_cmd_lang::create_default_context();
+        let mut engine_state = nu_cmd_lang::create_default_context();
         let mut working_set = StateWorkingSet::new(&engine_state);
         let _ = parse(&mut working_set, None, source.as_bytes(), false);
         assert!(
@@ -54,7 +56,9 @@ impl Shelf {
             "{:#?}",
             working_set.parse_errors
         );
-        Self(DeclaredExterns::of(&working_set).specs)
+        let delta = working_set.render();
+        engine_state.merge_delta(delta).expect("merge");
+        Self(engine_state)
     }
 
     /// The highlights of `line`, whose words are split at spaces outside single quotes.

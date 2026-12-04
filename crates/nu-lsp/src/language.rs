@@ -3,7 +3,7 @@
 
 use nu_parser::table_columns;
 use nu_protocol::{
-    Completion, DeclId, Element, ElementKind, ExternMeta, FlagSpec, FlagValue, Hole, Repeat,
+    Completion, DeclId, Element, ElementKind, ExternDecl, FlagSpec, FlagValue, Hole, Repeat,
     RoutePart, Sequence, Span, SpellingPart, SyntaxShape, TableRef, TableSource, TypeAlias,
     TypeAliasId,
     ast::{Block, Expr, Expression, path_at},
@@ -25,7 +25,7 @@ pub(crate) enum Part {
     /// A flag of the extern `parent` that a section's name opens it with.
     RouteFlag { parent: DeclId, spelling: String },
     /// The name of an extern: a route, which says what reading or section it is.
-    Route { meta: Box<ExternMeta>, name: String },
+    Route { decl: Box<ExternDecl>, name: String },
     /// A flag declared in a body.
     Flag {
         flag: Box<FlagSpec>,
@@ -51,17 +51,21 @@ pub(crate) fn part_at(
     let name = working_set.get_decl(call.decl_id).name();
     match name.strip_prefix("export ").unwrap_or(name) {
         "extern" => {
-            let meta = call.positional_iter().find_map(|e| match &e.expr {
-                Expr::Signature(signature) => signature.extern_meta.as_deref(),
+            let decl = call.positional_iter().find_map(|e| match &e.expr {
+                Expr::ExternSignature(decl) => Some(decl.as_ref()),
                 _ => None,
             })?;
             let leaf: &Expression = path.last()?.1;
             match &leaf.expr {
-                Expr::Signature(_) => {
-                    let keys = keys(&meta.body);
-                    meta.body.iter().find_map(|e| element_at(e, at, &keys))
+                Expr::ExternSignature(_) => {
+                    let reading = decl.readings.first()?;
+                    let keys = keys(&reading.elements);
+                    reading
+                        .elements
+                        .iter()
+                        .find_map(|e| element_at(e, at, &keys))
                 }
-                Expr::String(name) => route_at(working_set, meta, name, leaf.span, at),
+                Expr::String(name) => route_at(working_set, decl, name, leaf.span, at),
                 _ => None,
             }
         }
@@ -215,18 +219,18 @@ fn shape_at(
 /// In an extern's name: a flag of the parent, a type named, or the route itself.
 fn route_at(
     working_set: &StateWorkingSet,
-    meta: &ExternMeta,
+    decl: &ExternDecl,
     name: &str,
     span: Span,
     at: usize,
 ) -> Option<(Part, Span)> {
-    let words: Vec<&str> = (meta.route.iter())
+    let words: Vec<&str> = (decl.route.iter())
         .filter_map(|part| match part {
             RoutePart::Word(word) => Some(word.item.as_str()),
             _ => None,
         })
         .collect();
-    for part in &meta.route {
+    for part in &decl.route {
         match part {
             RoutePart::Flag { flag, .. } if flag.span.contains(at) => {
                 let parent = working_set.find_decl(words.join(" ").as_bytes())?;
@@ -245,7 +249,7 @@ fn route_at(
         }
     }
     let route = Part::Route {
-        meta: Box::new(meta.clone()),
+        decl: Box::new(decl.clone()),
         name: name.to_owned(),
     };
     Some((route, span))
@@ -260,8 +264,9 @@ pub(crate) fn hover(working_set: &StateWorkingSet, part: &Part) -> String {
         }
         Part::RouteFlag { parent, spelling } => {
             let parent = working_set.get_decl(*parent);
-            let flag = (parent.signature().extern_meta.as_deref())
-                .and_then(|meta| meta.flag(spelling))
+            let flag = parent
+                .as_extern()
+                .and_then(|ext| ext.flag(spelling))
                 .map(|flag| flag.text())
                 .unwrap_or_else(|| spelling.clone());
             format!(
@@ -269,7 +274,7 @@ pub(crate) fn hover(working_set: &StateWorkingSet, part: &Part) -> String {
                 parent.name()
             )
         }
-        Part::Route { meta, name } => hover_route(working_set, meta, name),
+        Part::Route { decl, name } => hover_route(working_set, decl, name),
         Part::Flag { flag, description } => hover_flag(flag, description),
     }
 }
@@ -413,37 +418,33 @@ fn hover_source(
     out
 }
 
-/// Which of the readings declared under `name` the hovered `meta` is, and how many there are,
-/// counted on the latest declaration of that name (an earlier one doesn't know the later ones).
-fn reading_of(working_set: &StateWorkingSet, meta: &ExternMeta, name: &str) -> (usize, usize) {
-    let Some(latest) = working_set
+/// Which of the readings declared under `name` the hovered `decl` is, and how many there are.
+fn reading_of(working_set: &StateWorkingSet, decl: &ExternDecl, name: &str) -> (usize, usize) {
+    let Some(merged) = working_set
         .find_decl(name.as_bytes())
-        .map(|decl_id| working_set.get_decl(decl_id).signature())
+        .and_then(|decl_id| working_set.get_decl(decl_id).as_extern())
     else {
         return (1, 1);
     };
-    let Some(latest) = latest.extern_meta.as_deref() else {
+    if merged.readings.is_empty() {
         return (1, 1);
-    };
-    let readings: Vec<&ExternMeta> = (latest.readings.iter())
-        .filter_map(|reading| reading.extern_meta.as_deref())
-        .chain([latest])
-        .collect();
-    let index = (readings.iter())
-        .position(|reading| reading.route == meta.route)
-        .unwrap_or(readings.len() - 1);
-    (index + 1, readings.len())
+    }
+    let target_span = decl.readings.first().map(|r| r.span);
+    let index = target_span
+        .and_then(|span| merged.readings.iter().position(|r| r.span == span))
+        .unwrap_or(merged.readings.len() - 1);
+    (index + 1, merged.readings.len())
 }
 
-fn hover_route(working_set: &StateWorkingSet, meta: &ExternMeta, name: &str) -> String {
-    let words: Vec<&str> = (meta.route.iter())
+fn hover_route(working_set: &StateWorkingSet, decl: &ExternDecl, name: &str) -> String {
+    let words: Vec<&str> = (decl.route.iter())
         .filter_map(|part| match part {
             RoutePart::Word(word) => Some(word.item.as_str()),
             _ => None,
         })
         .collect();
     let mut out = format!("```nu\nextern \"{name}\"\n```\n---\n");
-    let flags: Vec<String> = (meta.route.iter())
+    let flags: Vec<String> = (decl.route.iter())
         .filter_map(|part| match part {
             RoutePart::Flag { flag, value } => Some(match value {
                 Some(value) => format!("`{} {}`", flag.item, value.item),
@@ -452,7 +453,7 @@ fn hover_route(working_set: &StateWorkingSet, meta: &ExternMeta, name: &str) -> 
             _ => None,
         })
         .collect();
-    let (reading, readings) = reading_of(working_set, meta, name);
+    let (reading, readings) = reading_of(working_set, decl, name);
     if !flags.is_empty() {
         let _ = write!(
             out,
@@ -460,7 +461,7 @@ fn hover_route(working_set: &StateWorkingSet, meta: &ExternMeta, name: &str) -> 
             words.join(" "),
             flags.join(" and ")
         );
-    } else if let Some(RoutePart::Type(_)) = meta.route.first() {
+    } else if let Some(RoutePart::Type(_)) = decl.route.first() {
         out.push_str("Section of a type, opened inside each of its instances.");
     } else if words.len() > 1 {
         let _ = write!(
@@ -525,15 +526,11 @@ pub(crate) fn definition(working_set: &StateWorkingSet, part: &Part) -> Option<S
             }
             TableRef::Builtin(_) => None,
         },
-        Part::RouteFlag { parent, spelling } => {
-            let signature = working_set.get_decl(*parent).signature();
-            let meta = signature.extern_meta.as_deref()?;
-            (meta.readings.iter())
-                .filter_map(|reading| reading.extern_meta.as_deref())
-                .chain([meta])
-                .find_map(|meta| meta.flag(spelling))
-                .map(|flag| flag.span)
-        }
+        Part::RouteFlag { parent, spelling } => working_set
+            .get_decl(*parent)
+            .as_extern()?
+            .flag(spelling)
+            .map(|flag| flag.span),
         Part::Route { .. } | Part::Flag { .. } => None,
     }
 }

@@ -13,7 +13,6 @@ pub mod ast;
 pub mod casing;
 mod collection_columns;
 mod completion;
-mod completion_spec;
 pub mod config;
 mod datetime;
 pub mod debugger;
@@ -24,6 +23,7 @@ mod errors;
 pub mod eval_base;
 pub mod eval_const;
 mod example;
+mod extern_decl;
 mod id;
 pub mod ir;
 mod last_result;
@@ -48,7 +48,6 @@ pub use alias::*;
 pub use ast::unit::*;
 pub use collection_columns::*;
 pub use completion::*;
-pub use completion_spec::*;
 pub use config::*;
 pub use datetime::{
     DateFormatError, DateParseError, DateTime, HumanTime, ParsedDate, SecondsFormat,
@@ -61,6 +60,7 @@ pub use engine::{
 };
 pub use errors::*;
 pub use example::*;
+pub use extern_decl::*;
 pub use id::*;
 /// The date and time library behind [`DateTime`], re-exported so plugins use the same version.
 pub use jiff;

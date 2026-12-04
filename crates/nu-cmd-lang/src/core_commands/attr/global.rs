@@ -10,7 +10,15 @@ impl Command for AttrGlobal {
 
     fn signature(&self) -> Signature {
         Signature::build("attr global")
-            .input_output_type(Type::Nothing, Type::Bool)
+            .input_output_type(
+                Type::Nothing,
+                Type::one_of([Type::Bool, Type::list(Type::String)]),
+            )
+            .optional(
+                "flags",
+                SyntaxShape::List(Box::new(SyntaxShape::String)),
+                "The flags that inherit to subcommands; omit to mark every flag global.",
+            )
             .category(Category::Core)
     }
 
@@ -19,27 +27,33 @@ impl Command for AttrGlobal {
     }
 
     fn extra_description(&self) -> &str {
-        "With `@global` on `extern kubectl [--namespace(-n): string]`, `kubectl get -n kube-system` reads `-n` as kubectl's, as kubectl, jj and nix do. A subcommand's own option of the same spelling wins."
+        "With `@global [-n --context]` (or bare `@global` for every option) on `extern kubectl [--namespace(-n): string, --context: string]`, `kubectl get -n kube-system` reads `-n` as kubectl's, as kubectl, jj and nix do. A subcommand's own option of the same spelling shadows it."
     }
 
     fn run(
         &self,
-        _engine_state: &EngineState,
-        _stack: &mut Stack,
+        engine_state: &EngineState,
+        stack: &mut Stack,
         call: &Call,
         _input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
-        Ok(Value::bool(true, call.head).into_pipeline_data())
+        let value = call
+            .opt::<Value>(engine_state, stack, 0)?
+            .unwrap_or_else(|| Value::bool(true, call.head));
+        Ok(value.into_pipeline_data())
     }
 
     fn run_const(
         &self,
-        _working_set: &StateWorkingSet,
-        _stack: &mut Stack,
+        working_set: &StateWorkingSet,
+        stack: &mut Stack,
         call: &Call,
         _input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
-        Ok(Value::bool(true, call.head).into_pipeline_data())
+        let value = call
+            .opt_const::<Value>(working_set, stack, 0)?
+            .unwrap_or_else(|| Value::bool(true, call.head));
+        Ok(value.into_pipeline_data())
     }
 
     fn is_const(&self) -> bool {
@@ -47,10 +61,17 @@ impl Command for AttrGlobal {
     }
 
     fn examples(&self) -> Vec<Example<'_>> {
-        vec![Example {
-            description: "Read `--namespace` after `kubectl get` too.",
-            example: "@global\nextern kubectl [--namespace(-n): string]\nextern \"kubectl get\" [resource?: string]",
-            result: None,
-        }]
+        vec![
+            Example {
+                description: "Let `--namespace` and `--context` follow `kubectl` subcommands.",
+                example: "@global [-n --context]\nextern kubectl [--namespace(-n): string, --context: string]\nextern \"kubectl get\" [resource?: string]",
+                result: None,
+            },
+            Example {
+                description: "Mark every flag of `kubectl` global.",
+                example: "@global\nextern kubectl [--namespace(-n): string]\nextern \"kubectl get\" [resource?: string]",
+                result: None,
+            },
+        ]
     }
 }

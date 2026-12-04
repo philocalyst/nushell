@@ -539,14 +539,9 @@ pub fn parse_module_block(
                         match exportable {
                             Exportable::Decl { name, id } => {
                                 if &name == b"main" {
-                                    // Another reading of an `export extern main` takes the
-                                    // earlier ones along (see `ExternMeta::readings`).
-                                    let reading = module.main.is_some_and(|main| {
-                                        working_set.get_decl(main).is_known_external()
-                                            && (working_set.get_decl(id).signature().extern_meta)
-                                                .is_some_and(|meta| !meta.readings.is_empty())
-                                    });
-                                    if module.main.is_some() && !reading {
+                                    // Additional readings of `export extern main` share the same
+                                    // `DeclId`; only a distinct `main` declaration is a duplicate.
+                                    if module.main.is_some_and(|main| main != id) {
                                         let err_span = if !pipe.elements.is_empty() {
                                             if let Expr::Call(call) = &pipe.elements[0].expr.expr {
                                                 call.head

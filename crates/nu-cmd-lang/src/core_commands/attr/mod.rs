@@ -13,6 +13,7 @@ mod last_wins;
 mod no_terminator;
 mod prefix;
 mod refresh;
+mod requires;
 mod search_terms;
 mod structured;
 
@@ -31,5 +32,6 @@ pub use last_wins::AttrLastWins;
 pub use no_terminator::AttrNoTerminator;
 pub use prefix::AttrPrefix;
 pub use refresh::AttrRefresh;
+pub use requires::AttrRequires;
 pub use search_terms::AttrSearchTerms;
 pub use structured::AttrStructured;

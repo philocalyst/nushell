@@ -1,7 +1,7 @@
 use crate::{
-    BlockId, CompareTypes, DeclId, Delegation, DeprecationEntry, Example, ExternMeta, FromValue,
-    IntoValue, Ledger, PipelineData, RefreshPolicy, ShellError, Span, SyntaxShape, TableRef,
-    TableSource, Type, TypeSet, Value, VarId,
+    BlockId, CompareTypes, DeclId, Delegation, DeprecationEntry, Example, FromValue, IntoValue,
+    Ledger, PipelineData, RefreshPolicy, ShellError, Span, SyntaxShape, TableRef, TableSource,
+    Type, TypeSet, Value, VarId,
     engine::{Call, Command, CommandType, EngineState, Stack},
     shell_error::generic::GenericError,
 };
@@ -175,7 +175,7 @@ impl PositionalArg {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommandWideCompleter {
     External,
     Command(DeclId),
@@ -554,13 +554,6 @@ pub struct Signature {
     /// Flag-dependent output type overrides (flag long name -> output type when set).
     #[serde(default)]
     pub flag_outputs: Vec<(String, Type)>,
-    /// What the completion language adds to an `extern`: its route, its body as written, its
-    /// attributes and its other readings.
-    #[serde(default)]
-    pub extern_meta: Option<Box<ExternMeta>>,
-    /// When a provider's rows go stale, from `@refresh` (boxed: few signatures have one).
-    #[serde(default)]
-    pub refresh: Option<Box<RefreshPolicy>>,
 }
 
 impl PartialEq for Signature {
@@ -635,8 +628,6 @@ impl Signature {
             follows: Follows::Declared,
             handed: Handed::None,
             flag_outputs: vec![],
-            extern_meta: None,
-            refresh: None,
         }
     }
 
@@ -1179,12 +1170,14 @@ impl Signature {
         block_id: BlockId,
         attributes: Vec<(String, Value)>,
         examples: Vec<CustomExample>,
+        refresh: Option<RefreshPolicy>,
     ) -> Box<dyn Command> {
         Box::new(BlockCommand {
             signature: self,
             block_id,
             attributes,
             examples,
+            refresh,
         })
     }
 }
@@ -1275,6 +1268,7 @@ struct BlockCommand {
     block_id: BlockId,
     attributes: Vec<(String, Value)>,
     examples: Vec<CustomExample>,
+    refresh: Option<RefreshPolicy>,
 }
 
 impl Command for BlockCommand {
@@ -1313,6 +1307,10 @@ impl Command for BlockCommand {
 
     fn block_id(&self) -> Option<BlockId> {
         Some(self.block_id)
+    }
+
+    fn refresh_policy(&self) -> Option<&RefreshPolicy> {
+        self.refresh.as_ref()
     }
 
     fn attributes(&self) -> Vec<(String, Value)> {

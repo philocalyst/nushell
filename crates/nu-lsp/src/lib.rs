@@ -512,6 +512,7 @@ mod tests {
     ) -> (Connection, Receiver<Result<()>>) {
         let engine_state = nu_cmd_lang::create_default_context();
         let mut engine_state = nu_command::add_shell_command_context(engine_state);
+        nu_cli::register_shipped_wrappers(&mut engine_state);
         engine_state.generate_nu_constant();
         assert!(load_standard_library(&mut engine_state).is_ok());
         let cwd = std::env::current_dir().expect("Could not get current working directory.");
