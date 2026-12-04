@@ -997,3 +997,14 @@ fn readings_route_alike_in_any_order() {
         );
     }
 }
+
+/// A list of words offers its words as written, those Nushell would read as `true`, `false`,
+/// `null` or a number included.
+#[test]
+fn word_lists_offer_their_words_as_written() {
+    let shelf = Shelf::of(
+        r#"extern foo [--a: string@[true false null], --n: string@[1 2.5 'x y'], -I*: path]"#,
+    );
+    assert_eq!(shelf.offered("foo --a ⌶"), ["false", "null", "true"]);
+    assert_eq!(shelf.offered("foo --n ⌶"), ["1", "2.5", "x y"]);
+}

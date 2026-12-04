@@ -23,6 +23,13 @@ impl Reader<'_, '_> {
         self.pos += 1;
         match self.peek() {
             Some(b'[') => {
+                // A list of words offers those words, as written: `@[true false null]`. Records,
+                // variables and subexpressions are Nushell's to evaluate.
+                if let Some(end) = self.closing(self.pos)
+                    && !(self.src[self.pos..end].iter()).any(|b| matches!(b, b'{' | b'(' | b'$'))
+                {
+                    return Some(Completion::List(NuCow::Owned(self.read_word_list())));
+                }
                 let end = self.closing_or_report(self.pos, "]");
                 let bytes = self.src[self.pos..end].to_vec();
                 let span = self.span(self.pos, end);
@@ -237,32 +244,8 @@ impl Reader<'_, '_> {
                     None => break,
                 },
                 Some(b'[') => {
-                    let (list_inner_end, list_end) = self.bracket_bounds(self.pos, "]");
-                    self.pos += 1;
-                    let mut items = vec![];
-                    loop {
-                        self.skip_trivia();
-                        if self.pos >= list_inner_end {
-                            break;
-                        }
-                        match self.peek() {
-                            Some(b'"' | b'\'' | b'`') => match self.read_quoted() {
-                                Some((text, _, _)) => items.push(text),
-                                None => break,
-                            },
-                            _ => {
-                                let item_start = self.pos;
-                                while self.pos < list_inner_end
-                                    && !self.peek().is_some_and(is_separator)
-                                {
-                                    self.pos += 1;
-                                }
-                                items.push(self.text(item_start, self.pos));
-                            }
-                        }
-                    }
-                    self.pos = list_end;
-                    (self.text(start, list_end), Some(items))
+                    let items = self.read_word_list();
+                    (self.text(start, self.pos), Some(items))
                 }
                 _ => {
                     while self.pos < inner_end
@@ -281,6 +264,35 @@ impl Reader<'_, '_> {
         }
         self.pos = end;
         words
+    }
+
+    /// The words of the `[ … ]` at the current position, each bare word as written and each
+    /// quoted one unquoted, and past it.
+    fn read_word_list(&mut self) -> Vec<String> {
+        let (inner_end, end) = self.bracket_bounds(self.pos, "]");
+        self.pos += 1;
+        let mut items = vec![];
+        loop {
+            self.skip_trivia();
+            if self.pos >= inner_end {
+                break;
+            }
+            match self.peek() {
+                Some(b'"' | b'\'' | b'`') => match self.read_quoted() {
+                    Some((text, _, _)) => items.push(text),
+                    None => break,
+                },
+                _ => {
+                    let start = self.pos;
+                    while self.pos < inner_end && !self.peek().is_some_and(is_separator) {
+                        self.pos += 1;
+                    }
+                    items.push(self.text(start, self.pos));
+                }
+            }
+        }
+        self.pos = end;
+        items
     }
 
     /// `(command …)`, `(argv-of …)`, `(script …)`, `(remote …)`, `(labels …)`.
