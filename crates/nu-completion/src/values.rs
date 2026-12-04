@@ -1445,7 +1445,7 @@ impl Router<'_> {
             if column.is_none() && self.catalog.is_custom_envelope(decl_id, &params, &asked) {
                 section.verdict = Verdict::Deferred(Deferred::Custom(decl_id));
             } else {
-                section.verdict = Verdict::Opaque(format!("provider-unavailable:{name}"));
+                section.verdict = Verdict::Empty("unavailable");
             }
             return;
         };
@@ -1497,6 +1497,10 @@ impl Router<'_> {
         narrows: bool,
         skip: &BTreeSet<String>,
     ) {
+        if rows.rows().is_empty() {
+            section.verdict = Verdict::Empty("empty");
+            return;
+        }
         let present = |c: &&str| rows.column(c).is_some();
         let column = match (explicit_column, key) {
             (Some(column), _) => Some(column),

@@ -626,3 +626,64 @@ fn find_exec_opaque_word_stays_in_command_body() {
         );
     }
 }
+
+/// Providers returning an empty table (`[]`, e.g. `tmux-sessions` when tmux is missing or no
+/// server runs) or failing on a missing program must quietly yield an `empty(...)` verdict —
+/// never `opaque(no-column:...)` — while genuine schema mismatches on non-empty tables still do.
+#[test]
+fn empty_and_failing_providers_yield_empty_not_no_column() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sentinel = dir.path().join("cnf-ran");
+    let sentinel_str = sentinel.to_string_lossy().replace('\\', "/");
+
+    let source = format!(
+        r#"
+        $env.config.hooks.command_not_found = {{|cmd|
+            "ran" | save --force "{sentinel_str}"
+            null
+        }}
+        def tmux-sessions []: nothing -> table<session: string, description: string> {{
+            try {{
+                let out = ^definitely_missing_tmux_binary_for_test list-sessions | complete
+                if $out.exit_code != 0 {{ return [] }}
+                $out.stdout | lines | each {{|s| {{session: $s, description: ""}} }}
+            }} catch {{ [] }}
+        }}
+        def failing-sessions []: nothing -> table<session: string> {{
+            ^definitely_missing_tmux_binary_for_test list-sessions | lines | wrap session
+        }}
+        def wrong-schema [] {{ [[other]; [val]] }}
+        type tmux-target-session = [session: string@tmux-sessions.session]
+        extern fake-tmux []
+        extern "fake-tmux attach-session" [
+            -t: tmux-target-session
+            -f: string@failing-sessions.session
+            -w: string@wrong-schema.session
+        ]
+        "#
+    );
+
+    let empty_verdict = run(
+        &source,
+        "completion inspect 'fake-tmux attach-session -t ' | get sections.0.verdict",
+    );
+    assert_eq!(empty_verdict, "empty(empty)");
+    assert!(offered(&source, "fake-tmux attach-session -t ").is_empty());
+
+    let fail_verdict = run(
+        &source,
+        "completion inspect 'fake-tmux attach-session -f ' | get sections.0.verdict",
+    );
+    assert_eq!(fail_verdict, "empty(unavailable)");
+    assert!(offered(&source, "fake-tmux attach-session -f ").is_empty());
+    assert!(
+        !sentinel.exists(),
+        "command_not_found hook must never run during provider evaluation"
+    );
+
+    let mismatch_verdict = run(
+        &source,
+        "completion inspect 'fake-tmux attach-session -w ' | get sections.0.verdict",
+    );
+    assert_eq!(mismatch_verdict, "opaque(no-column:wrong-schema)");
+}
