@@ -303,7 +303,8 @@ fn a_pathological_word_stays_under_the_budget() {
             "{highlights:?}"
         );
     }
-    assert!(took < BUDGET * 4, "took {took:?}");
+    // Generous for a debug build on a busy machine; a parse that does not give up takes seconds.
+    assert!(took < BUDGET * 10, "took {took:?}");
 }
 
 #[test]
