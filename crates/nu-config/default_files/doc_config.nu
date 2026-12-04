@@ -472,8 +472,8 @@ $env.config.completions.external.max_results = 100
 # `commandline complete --input` returns all three at once, for inspecting a completer.
 # A completer never sees text past the cursor.
 #
-# Returns a list of suggestions (a string, or a record of {value, description?, style?, span?,
-# extra?, display_override?, append_whitespace?}) or a record of {options, completions}.
+# Returns a list of suggestions (a string, or a record of {value, description?, style?, preview?,
+# help?, span?, extra?, display_override?, append_whitespace?}) or a record of {options, completions}.
 # External/command-wide completers are not filtered by default; parameter completers are. See
 # `options.filter` and `options.cache` above. `display` is read as `display_override`, as
 # carapace writes it.
@@ -489,8 +489,9 @@ $env.config.completions.external.max_results = 100
 # it has nothing to offer, or what is wrong with what was typed and what was meant (a host
 # misspelt, a path given to ssh that scp would take). A completer that fails says so the same way,
 # and so does a delegated source (see `paths` below) that raises an error with
-# `error make {msg: "..."}`. The message is not shown while editing; `debug complete` and
-# `commandline complete` report it.
+# `error make {msg: "..."}`. The completion panel shows the message where a description would go,
+# and for an empty answer in place of the list; `debug complete` and `commandline complete`
+# report it too.
 #
 # What is wrong with the line is drawn in red where it is, once the cursor has left it: a word
 # from another language in a condition (`=`, `&&`, `<>`), a column the rows do not have, an operand
@@ -523,8 +524,49 @@ $env.config.completions.external.max_results = 100
 # name that reads as meant. Behind the cursor, the status line says what was meant:
 # `ls has no flag --hepl: --help?`.
 #
+# The completion panel is a small frame under the word being completed, one row for each
+# suggestion, its value coloured as the line will colour it once it is taken (from the
+# `shape_*` styles of `color_config`, and `LS_COLORS` for paths). Paths that are all in one
+# directory name it once, in the frame's top edge. A lone suggestion that is already what the
+# line holds is not shown. Nothing is selected until Tab or an arrow selects it; the description
+# of the selected suggestion goes on the hint line, after the status line.
+#
+# Tab takes a lone suggestion, types what several share (with `completions.quick` and
+# `completions.partial` on), and otherwise selects one without changing the line; Enter takes
+# it. A command that takes only a closure, such as `each`, opens one once taken: `each { | }`,
+# the cursor in its body, and `reduce {|it, acc| | }` names its parameters as its examples do.
+#
+# Selecting a suggestion pops its preview out of the frame to the right, and Alt+P unfolds and
+# hides previews. A long preview scrolls with Alt+Up and Alt+Down or the mouse wheel over it;
+# its top edge says how many rows are above. A command previews its examples; one that takes
+# nothing but what is piped into it, such as `first`, `length` or `str upcase`, previews what it
+# gives for the line before it, with its examples folded behind, when that line only reads (see
+# the data a completion reads, below). A directory previews its entries, a file its metadata and
+# its start (a json, toml, yaml, csv, tsv or nuon file as a table), and a variable or environment
+# variable its value.
+#
+# In the normal modes of vi and helix nothing is offered to insert. The panel shows instead what
+# the line gives through the command under the cursor, when it only reads, and the preview of
+# what is under the cursor folded behind it: a command's examples, the most like what is written
+# first, a path's contents, a variable's value. Alt+Up/Alt+Down and the wheel scroll it.
+#
+# A preview's help, the examples that go with what it previews, is a part of its own under a
+# rule that names it, folded until Alt+P unfolds it. Beside the list a preview runs as far down
+# as the list does, or as the screen has room for, so that opening one does not move the line.
+#
+# previewers (record): what previews each kind of suggestion in place of the shell's own preview,
+# by the kind's name as `debug complete` gives it (`file`, `directory`, `command`, `flag`,
+# `value`, `variable`, `cell-path`), or for a command its kind of command (`external`). Each is a
+# closure given {value, display, kind, description, path, width} (`path` absolute for a file or a
+# directory) that returns text, a list of lines, or a value to draw as a table; `null` leaves the
+# shell's preview. A completer's own `preview` comes first.
+#   $env.config.completions.previewers = {
+#     file: {|item| bat --color=always --style=plain --line-range :200 $item.path }
+#   }
+#
 # A suggestion record may carry fields of its own beside those: {value: main, updated: 2hr,
-# remote: origin}. They are kept on the suggestion, but the menus ignore them.
+# remote: origin}. The completion panel draws them as dim columns after the value, one column
+# for each name, in the order the names first appear in the list.
 #
 # The code of a `def` or `extern`'s `@example` attributes may hold `<placeholders>`; completing
 # with the cursor on one completes the argument it stands for, and replaces it whole.

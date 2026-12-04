@@ -2,6 +2,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 mod commands;
+mod completion_panel;
 mod completions;
 mod config_files;
 mod eval_cmds;

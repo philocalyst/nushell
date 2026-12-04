@@ -1,6 +1,8 @@
 mod input;
 mod output;
 
+#[cfg(test)]
+pub(crate) use output::map_value_completions;
 pub(crate) use output::report;
 pub(crate) use output::{Returned, SpanClamp, map_menu_completions};
 

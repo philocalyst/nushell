@@ -1,6 +1,6 @@
 use crate::completions::{
-    ArgValueCompletion, CommandScope, CompletionOptions, HelpAt, HelpFor, SemanticSuggestion, Slot,
-    Source, System, ask, ask_fallback,
+    ArgValueCompletion, CommandScope, CompletionOptions, Details, HelpAt, HelpFor,
+    SemanticSuggestion, Slot, Source, System, ask, ask_fallback,
     base::to_reedline_span,
     cache::{CacheEnv, CacheView, CompletionCache},
     command_completions::{self, executable_files},
@@ -10,9 +10,11 @@ use crate::completions::{
     trace::Trace,
     usage::{HistoryReader, UsageIndex},
 };
+use crate::signature_help::SignatureLabel;
 use crate::syntax_highlight::{LineParseCache, NuHighlighter};
 use nu_completion::RequestKind;
 use nu_parser::{
+    FlatShape,
     cursor::{self as syntax, CursorSite, Frame, SpecPart, Wants},
     flow::{self as piped, Flow, Nest},
     parse, parse_shorter_head_reading,
@@ -28,8 +30,7 @@ use nu_protocol::{
 };
 
 use reedline::{
-    Completer as ReedlineCompleter, CompletionOrigin, CompletionResult, CompletionStatus,
-    Suggestion,
+    Completer as ReedlineCompleter, Completions, Opening, Preview, Reply, Request, Suggestion,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -40,11 +41,26 @@ use std::sync::{Arc, mpsc};
 /// A shared list of suggestions, as the cache keeps it.
 pub(crate) type Suggestions = Arc<[Suggestion]>;
 
-/// What the engine answers a request with: the suggestions, and what a source said of the line,
-/// such as why there is nothing to suggest.
+/// What the engine answers a request with: the suggestions, what the panel and the previews know
+/// of each, and what a source said of the line, such as why there is nothing to suggest.
 pub(crate) struct Answer {
     pub(crate) items: Suggestions,
+    pub(crate) details: Option<Details>,
     pub(crate) message: Option<String>,
+}
+
+impl From<Answer> for Completions {
+    fn from(answer: Answer) -> Self {
+        let completions = Completions::new(answer.items);
+        let completions = match answer.details {
+            Some(details) => completions.with_data(details),
+            None => completions,
+        };
+        match answer.message {
+            Some(message) => completions.with_message(message),
+            None => completions,
+        }
+    }
 }
 use std::{borrow::Cow, ops::ControlFlow};
 use strum::IntoEnumIterator;
@@ -204,6 +220,14 @@ fn leave_out_what_is_written(
         }
         _ => {}
     }
+}
+
+/// Whether the cursor is in a row condition, as far as its words can be read: what comes after
+/// `&&` in one reads to the parser as a command of its own.
+pub(super) fn in_a_condition(block: &Block, working_set: &StateWorkingSet, cursor: usize) -> bool {
+    condition_start(block, working_set, cursor).is_some_and(|start| {
+        condition::read(working_set.get_span_contents(Span::new(start, cursor))).is_some()
+    })
 }
 
 /// Where the row condition the cursor is in starts: the innermost that the cursor is in or that
@@ -685,6 +709,81 @@ fn with_trailing_words<'a>(
     }
 }
 
+/// What is under the cursor at `pos` in `line`, as the one suggestion it would be, for its
+/// preview: a command, a flag or an argument of the call it is in, a variable, or a path that
+/// is there. `None` for anything with nothing to show.
+fn hovered(engine_state: &EngineState, line: &str, pos: usize) -> Option<Completions> {
+    let mut working_set = StateWorkingSet::new(engine_state);
+    let offset = working_set.next_span_start();
+    let block = parse(&mut working_set, None, line.as_bytes(), false);
+    let at = offset + line.floor_char_boundary(pos.min(line.len()));
+    let shapes = nu_parser::flatten_block(&working_set, &block);
+    let (span, shape) = shapes
+        .into_iter()
+        .find(|(span, _)| span.start <= at && at <= span.end)?;
+    let text = String::from_utf8_lossy(working_set.get_span_contents(span)).into_owned();
+    // What the line declares itself is not the engine's yet.
+    let known = |decl_id: DeclId| decl_id.get() < engine_state.num_decls();
+    let call = crate::signature_help::find_active_call(&block, &working_set, at, false)
+        .filter(|active| known(active.call.decl_id));
+    let in_call = |slot: Slot| {
+        call.as_ref().map(|active| {
+            Arc::new(HelpAt {
+                command: HelpFor::Decl(active.call.decl_id),
+                slot,
+            })
+        })
+    };
+    let (value, kind, help_at) = match shape {
+        FlatShape::InternalCall(decl_id) if known(decl_id) => {
+            let command_type = engine_state.get_decl(decl_id).command_type();
+            let name = engine_state.get_decl(decl_id).name().to_owned();
+            (
+                name,
+                SuggestionKind::Command(command_type, Some(decl_id)),
+                None,
+            )
+        }
+        FlatShape::External(_) => (
+            text,
+            SuggestionKind::Command(CommandType::External, None),
+            None,
+        ),
+        FlatShape::Flag => (text, SuggestionKind::Flag, in_call(Slot::Flag)),
+        FlatShape::Variable(_) => (text, SuggestionKind::Variable, None),
+        _ => {
+            let unquoted = text.trim_matches(|c| matches!(c, '\'' | '"' | '`'));
+            let path = engine_state
+                .cwd(None)
+                .ok()
+                .map(|cwd| nu_path::expand_path_with(unquoted, cwd, true));
+            match path {
+                Some(path) if path.is_dir() => {
+                    (unquoted.to_owned(), SuggestionKind::Directory, None)
+                }
+                Some(path) if path.exists() => (unquoted.to_owned(), SuggestionKind::File, None),
+                _ => {
+                    let index = call.as_ref()?.positionals_before(at);
+                    let help_at = in_call(Slot::Positional(index));
+                    (text, SuggestionKind::Value(Type::Any), help_at)
+                }
+            }
+        }
+    };
+    let found = SemanticSuggestion {
+        suggestion: Suggestion {
+            value,
+            span: reedline::Span::new(span.start - offset, span.end - offset),
+            ..Suggestion::default()
+        },
+        kind: Some(kind),
+        help_at,
+        ..SemanticSuggestion::default()
+    };
+    let details = Details::of(std::slice::from_ref(&found))?;
+    Some(Completions::new(vec![found.suggestion]).with_data(details))
+}
+
 /// Whether `item` was found by completing part of the line as a command line of its own.
 fn is_delegated(item: &SemanticSuggestion) -> bool {
     item.source
@@ -710,6 +809,8 @@ pub(crate) struct CompletionQuery {
     /// The placeholder (`<branch>`) the cursor is in, when it is in one: `typed` ends where it
     /// starts, so that it is an empty token of the argument it stands for.
     placeholder: Option<Placeholder>,
+    /// Whether the user asked, as Tab does, rather than the suggestions following the typing.
+    asked: bool,
 }
 
 /// The placeholder (`<branch>`) the cursor at `cursor` is in or at the end of, when the line is
@@ -727,6 +828,8 @@ fn placeholder_at(line: &str, cursor: usize) -> Option<Range<usize>> {
 struct Placeholder {
     /// Where it ends, in the line.
     end: usize,
+    /// How far past `end` the next placeholder of the line ends, if there is one.
+    next_end: Option<usize>,
 }
 
 impl CompletionQuery {
@@ -734,11 +837,16 @@ impl CompletionQuery {
         let floored = line.floor_char_boundary(cursor.min(line.len()));
         if let Some(found) = placeholder_at(line, floored) {
             let rest = &line[found.end..];
+            let next_end = syntax::placeholders(rest).first().map(|next| next.end);
             return Self {
                 typed: Arc::from(&line[..found.start]),
                 after: Arc::from(rest.split('\n').next().unwrap_or_default()),
                 at_end: false,
-                placeholder: Some(Placeholder { end: found.end }),
+                placeholder: Some(Placeholder {
+                    end: found.end,
+                    next_end,
+                }),
+                asked: true,
             };
         }
         let rest = &line[floored..];
@@ -747,6 +855,7 @@ impl CompletionQuery {
             after: Arc::from(rest.split('\n').next().unwrap_or_default()),
             at_end: floored == line.len(),
             placeholder: None,
+            asked: true,
         }
     }
 
@@ -788,6 +897,49 @@ impl CompletionQuery {
         }
     }
 
+    /// Nothing for the suggestions to follow the typing with when the word at the cursor is
+    /// already a whole one: what comes next is a space, and whatever only resembles the word
+    /// would be in the way. Asked for, by Tab, everything is still offered.
+    fn settle_on_a_whole_word(&self, found: &mut Vec<SemanticSuggestion>) {
+        if self.asked {
+            return;
+        }
+        let cursor = self.cursor();
+        let whole = |item: &SemanticSuggestion| {
+            item.fixes.is_none()
+                && self.typed.get(item.suggestion.span.start..cursor)
+                    == Some(item.suggestion.value.as_str())
+        };
+        if found.iter().any(whole) {
+            found.clear();
+        }
+    }
+
+    /// `found` made to open the closure a command or flag that takes only one needs, once taken:
+    /// `each` puts `each { ⌶ }` in the line, the cursor in its body.
+    fn open_closures(&self, found: &mut [SemanticSuggestion], engine_state: &EngineState) {
+        let cursor = self.cursor();
+        for item in found {
+            let suggestion = &item.suggestion;
+            let Some(follows) = suggestion
+                .span
+                .end
+                .checked_sub(cursor)
+                .and_then(|past| self.after.get(past..))
+            else {
+                continue;
+            };
+            let Some((opening, at)) = taking::closure_opening(item, engine_state, follows) else {
+                continue;
+            };
+            let suggestion = &mut item.suggestion;
+            let name = std::mem::take(&mut suggestion.value);
+            suggestion.cursor = Some(suggestion.span.start + name.len() + at);
+            suggestion.value = format!("{name}{opening}");
+            suggestion.display_override.get_or_insert(name);
+        }
+    }
+
     /// `found` made to complete the placeholder the query is at, if it is at one: each
     /// suggestion for the empty token replaces the whole placeholder, and the cursor then goes
     /// to the end of the next one.
@@ -803,6 +955,9 @@ impl CompletionQuery {
             suggestion.span.end = placeholder.end;
             // What follows the placeholder is already spaced from it.
             suggestion.append_whitespace = false;
+            suggestion.cursor = placeholder
+                .next_end
+                .map(|next_end| suggestion.span.start + suggestion.value.len() + next_end);
         }
     }
 }
@@ -1522,15 +1677,48 @@ impl<'engine> CompletionEngine<'engine> {
 
     /// Answer one request.
     fn answer(&self, query: &CompletionQuery) -> Answer {
-        let items: Suggestions = self
-            .finished(query)
+        let found = self.finished(query);
+        let line = format!("{}{}", query.typed(), query.after);
+        let details = Details::of(&found).map(|details| self.with_usages(details, &found, &line));
+        let items: Suggestions = found
             .into_iter()
             .map(|semantic_suggestion| semantic_suggestion.suggestion)
             .collect();
         // What a source said of the line: a reason when there is nothing, or a word beside what
-        // there is (a host misspelt).
+        // there is (a host misspelt). The panel shows it where a description would go.
         let message = self.notice.take_beside(!items.is_empty());
-        Answer { items, message }
+        Answer {
+            items,
+            details,
+            message,
+        }
+    }
+
+    /// `details` with the usage of each command among `found`, for the hint line while it is
+    /// selected. A command declared on the line itself is not the engine's yet, and has none, and
+    /// one already written out on `line` has its usage on the status line already.
+    fn with_usages(
+        &self,
+        mut details: Details,
+        found: &[SemanticSuggestion],
+        line: &str,
+    ) -> Details {
+        for (detail, item) in details.0.iter_mut().zip(found) {
+            let span = item.suggestion.span;
+            let written = line.get(span.start..span.end) == Some(item.suggestion.value.as_str());
+            if let Some(SuggestionKind::Command(_, Some(decl_id))) = detail.kind
+                && decl_id.get() < self.engine_state.num_decls()
+                && !written
+            {
+                // What it takes: its name is on the row and its flags are a `-` away.
+                let signature = self.engine_state.get_decl(decl_id).signature();
+                let label = SignatureLabel::new(&signature);
+                detail.usage = label
+                    .positional_part(0)
+                    .map(|first| label.parts[first..].join(" "));
+            }
+        }
+        details
     }
 
     /// Answer `query` as a request of `kind`, once: the line editor's supersedes its last one.
@@ -1576,10 +1764,40 @@ impl<'engine> CompletionEngine<'engine> {
                     return;
                 }
             }
+            // Answering again would start again the runs of sources that a newer request stopped.
+            if superseded() {
+                return;
+            }
             seen = cache.runs_finished();
             streamed += 1;
             answer = self.answer(query);
         }
+    }
+
+    /// Answer `query` as the line editor is answered: once, with the first answer that has
+    /// something to show, or with the last as the runs of its sources end. A reply to the line
+    /// editor goes once, so rows that stream in after it are there for its next request. `None`
+    /// once `wanted` says the answer is not wanted any more.
+    fn answer_for_editor(
+        &self,
+        query: &CompletionQuery,
+        wanted: impl Fn() -> bool,
+    ) -> Option<Answer> {
+        let mut answered = None;
+        self.answer_streaming(
+            query,
+            RequestKind::Editor,
+            STREAM_SLICE,
+            |answer, more| {
+                if more && answer.items.is_empty() {
+                    return true;
+                }
+                answered = Some(answer);
+                false
+            },
+            || !wanted(),
+        );
+        answered
     }
 
     /// [`Self::dispatch_query`], each suggestion replacing the whole word at the cursor.
@@ -1631,6 +1849,8 @@ impl<'engine> CompletionEngine<'engine> {
     fn finished(&self, query: &CompletionQuery) -> Vec<SemanticSuggestion> {
         let mut found = self.complete_query(query);
         command_completions::fold_renames(&mut found, &StateWorkingSet::new(self.engine_state));
+        query.settle_on_a_whole_word(&mut found);
+        query.open_closures(&mut found, self.engine_state);
         found
     }
 
@@ -3368,29 +3588,90 @@ pub struct NuCompleter {
     /// The highlighter's parse of the line being edited, if it is shared; see
     /// [`Self::share_parse_of`].
     parse_cache: Option<LineParseCache>,
-    /// The background worker, started on the first request it needs.
-    worker: Option<Worker>,
-    /// What was shown last: offered as a stale fallback while a newer answer is on its way.
-    shown: Option<Suggestions>,
-    /// The worker's newest answer to the pending query, not yet handed to the line editor.
-    ready: Option<Answered>,
-    /// An `@interactive` completer's last choices and the query they answer, so the menu's
-    /// repeated requests on that line do not run the picker again.
-    picked: Option<(CompletionQuery, Suggestions)>,
+    /// The background worker's queue, started on the first request it needs.
+    worker: Option<mpsc::Sender<Job>>,
+    /// The queue of the thread that draws previews, started on the first preview asked for, so
+    /// that moving through the suggestions spawns no thread.
+    previews: Option<mpsc::Sender<PreviewJob>>,
+    /// The line and the cursor of the last request, which a click on an example in a preview
+    /// takes the example over.
+    last_request: Option<(String, usize)>,
+    /// The width the last preview was asked for, to lay it out the same for a click.
+    preview_width: u16,
 }
 
-/// An answer the worker gave: the query, its suggestions, and whether more may follow as its
-/// sources' runs end.
-type Answered = (CompletionQuery, Suggestions, bool);
+/// A request the background worker answers.
+struct Job {
+    query: CompletionQuery,
+    reply: Reply<Completions>,
+    /// What the history said when the request was made.
+    usage: Option<Arc<UsageIndex>>,
+}
 
-/// The thread that answers requests in the background, newest first, and the query it was last
-/// given that it has not answered yet.
-struct Worker {
-    requests: mpsc::Sender<(CompletionQuery, Option<Arc<UsageIndex>>)>,
-    /// Each answer, and whether more for the same query may come.
-    answers: mpsc::Receiver<Answered>,
-    /// The query not answered yet, or still being answered as its sources' runs end.
-    pending: Option<CompletionQuery>,
+/// A preview the preview thread draws: of the token under the cursor in a normal mode, or of
+/// the selected suggestion.
+enum PreviewJob {
+    Hover {
+        line: String,
+        pos: usize,
+        width: u16,
+        reply: Reply<Preview>,
+    },
+    Selection {
+        completions: Completions,
+        index: usize,
+        width: u16,
+        place: Option<(String, usize)>,
+        reply: Reply<Preview>,
+    },
+}
+
+impl PreviewJob {
+    fn run(self, engine_state: &EngineState, stack: &Stack) {
+        match self {
+            Self::Hover {
+                line,
+                pos,
+                width,
+                reply,
+            } => {
+                if reply.is_current() {
+                    let hovered = hovered(engine_state, &line, pos);
+                    let preview = super::preview::hover(
+                        engine_state,
+                        stack,
+                        hovered.as_ref(),
+                        width,
+                        &line,
+                        pos,
+                    );
+                    reply.send(preview);
+                }
+            }
+            Self::Selection {
+                completions,
+                index,
+                width,
+                place,
+                reply,
+            } => {
+                if reply.is_current() {
+                    let place = place
+                        .as_ref()
+                        .map(|(line, cursor)| (line.as_str(), *cursor));
+                    let preview = super::preview::preview(
+                        engine_state,
+                        stack,
+                        &completions,
+                        index,
+                        width,
+                        place,
+                    );
+                    reply.send(preview);
+                }
+            }
+        }
+    }
 }
 
 impl NuCompleter {
@@ -3416,9 +3697,9 @@ impl NuCompleter {
             learned: false,
             parse_cache: None,
             worker: None,
-            shown: None,
-            ready: None,
-            picked: None,
+            previews: None,
+            last_request: None,
+            preview_width: 0,
         }
     }
 
@@ -3478,9 +3759,8 @@ impl NuCompleter {
     }
 
     /// A thread that answers the newest of the requests sent to it and drops the rest.
-    fn spawn_worker(&self) -> Option<Worker> {
-        let (requests, request_rx) = mpsc::channel::<(CompletionQuery, Option<Arc<UsageIndex>>)>();
-        let (answer_tx, answers) = mpsc::channel();
+    fn spawn_worker(&self) -> Option<mpsc::Sender<Job>> {
+        let (jobs, job_rx) = mpsc::channel::<Job>();
         let engine_state = Arc::clone(&self.engine_state);
         let stack = Arc::clone(&self.stack);
         let view = self.view.clone();
@@ -3489,70 +3769,63 @@ impl NuCompleter {
             .name("completion worker".into())
             .stack_size(super::EVALUATION_STACK_SIZE)
             .spawn(move || {
-                // A request that came while the last one streamed in.
-                let newer = RefCell::new(None);
-                loop {
-                    let Some(mut request) = newer.take().or_else(|| request_rx.recv().ok()) else {
-                        return;
-                    };
-                    while let Ok(newer) = request_rx.try_recv() {
-                        request = newer;
+                while let Ok(mut job) = job_rx.recv() {
+                    while let Ok(newer) = job_rx.try_recv() {
+                        job = newer;
                     }
-                    let (query, usage) = request;
+                    let Job {
+                        query,
+                        reply,
+                        usage,
+                    } = job;
+                    if !reply.is_current() {
+                        continue;
+                    }
                     let mut engine =
                         CompletionEngine::isolated(&engine_state, Arc::clone(&stack), true)
                             .with_cache(view.clone())
                             .with_parse_cache(parse_cache.clone());
                     engine.usage = usage;
-                    let mut gone = false;
-                    engine.answer_streaming(
-                        &query,
-                        RequestKind::Editor,
-                        STREAM_SLICE,
-                        |answer, more| {
-                            gone = answer_tx.send((query.clone(), answer.items, more)).is_err();
-                            !gone
-                        },
-                        || match request_rx.try_recv() {
-                            Ok(request) => {
-                                *newer.borrow_mut() = Some(request);
-                                true
-                            }
-                            Err(mpsc::TryRecvError::Empty) => false,
-                            Err(mpsc::TryRecvError::Disconnected) => true,
-                        },
-                    );
-                    if gone {
-                        return;
+                    if let Some(answer) = engine.answer_for_editor(&query, || reply.is_current()) {
+                        reply.send(answer.into());
                     }
                 }
             })
             .ok()?;
-        Some(Worker {
-            requests,
-            answers,
-            pending: None,
-        })
+        Some(jobs)
     }
 
-    /// Takes in what the worker has answered, and says whether an answer to its pending query
-    /// came: the last, or one of those that come as its sources' runs end. Answers to queries
-    /// a newer one superseded are dropped.
-    fn drain_answers(&mut self) -> bool {
-        let mut arrived = false;
-        while let Some(worker) = self.worker.as_mut()
-            && let Ok((query, items, more)) = worker.answers.try_recv()
-        {
-            if worker.pending.as_ref() != Some(&query) {
-                continue;
-            }
-            arrived = true;
-            if !more {
-                worker.pending = None;
-            }
-            self.ready = Some((query, items, more));
+    /// The queue of the thread that draws previews, started on the first preview asked for.
+    fn previews(&mut self) -> Option<&mpsc::Sender<PreviewJob>> {
+        if self.previews.is_none() {
+            let (jobs, job_rx) = mpsc::channel::<PreviewJob>();
+            let engine_state = Arc::clone(&self.engine_state);
+            let stack = Arc::clone(&self.stack);
+            std::thread::Builder::new()
+                .name("completion preview".into())
+                .stack_size(super::EVALUATION_STACK_SIZE)
+                .spawn(move || {
+                    for job in job_rx {
+                        // A preview runs code of the user's, such as a previewer closure; one
+                        // that panics leaves the next previews to be drawn.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            job.run(&engine_state, &stack);
+                        }));
+                    }
+                })
+                .ok()?;
+            self.previews = Some(jobs);
         }
-        arrived
+        self.previews.as_ref()
+    }
+
+    /// Hands `job` to the preview thread, starting another if it has gone.
+    fn draw_preview(&mut self, job: PreviewJob) {
+        if let Some(previews) = self.previews()
+            && previews.send(job).is_err()
+        {
+            self.previews = None;
+        }
     }
 
     /// Whether the completer that would run at `pos` is `@interactive`, so
@@ -3564,10 +3837,26 @@ impl NuCompleter {
     }
 
     /// Completes `line` at `pos` on this thread, for tests and callers that
-    /// cannot wait on a reply. Like [`ReedlineCompleter::complete`], it runs an
-    /// `@interactive` completer every time: a cancelled picker must run again.
+    /// cannot wait on a reply. Like an asked [`ReedlineCompleter::complete`], it runs
+    /// an `@interactive` completer every time: a cancelled picker must run again.
     pub fn complete_blocking(&mut self, line: &str, pos: usize) -> Suggestions {
         self.complete_blocking_with_message(line, pos).0
+    }
+
+    /// Completes `line` at `pos` on this thread as the line editor's worker does: a request of
+    /// the line editor's, which stops the runs of sources no later request wants, answered with
+    /// the first answer that has something to show, or with nothing once `wanted` says the
+    /// answer is not wanted any more, as a newer request makes a reply to the line editor.
+    pub fn complete_for_editor(
+        &mut self,
+        line: &str,
+        pos: usize,
+        wanted: impl Fn() -> bool,
+    ) -> Suggestions {
+        let query = CompletionQuery::new(line, pos);
+        (self.engine(true).answer_for_editor(&query, wanted))
+            .map(|answer| answer.items)
+            .unwrap_or_default()
     }
 
     /// [`Self::complete_blocking`], and why there is nothing to suggest when a source said so.
@@ -3600,72 +3889,111 @@ impl NuCompleter {
 // No `with_partial` on the results: reedline derives Tab's shared prefix itself, lining
 // up suggestions that replace different spans.
 impl ReedlineCompleter for NuCompleter {
-    fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
+    fn complete(&mut self, request: Request<'_>, reply: Reply<Completions>) {
+        self.last_request = Some((request.line.to_owned(), request.cursor));
+        // An empty line is the prompt waiting: every command there is would be offered to it
+        // unasked.
+        if !request.asked && request.line.trim().is_empty() {
+            reply.send(Completions::default());
+            return;
+        }
         self.learn_usage_in_background();
-        let query = CompletionQuery::new(line, pos);
-        let origin = CompletionOrigin::new(line, pos);
-        self.drain_answers();
-        if let Some((picked, items)) = &self.picked
-            && *picked == query
-        {
-            return CompletionResult::fresh(items.clone());
-        }
-        // The worker's answer is handed over once: a later request on the same line asks the
-        // worker again, so rows a refresh policy made stale since are not offered as final.
-        if let Some((_, items, more)) = self.ready.take_if(|(ready, ..)| *ready == query) {
-            if more {
-                // Still streaming in: provisional, so a lone partial item is not accepted.
-                self.ready = Some((query, items.clone(), true));
-                return CompletionResult::stale_or_pending(items, origin);
-            }
-            self.shown = Some(items.clone());
-            return CompletionResult::fresh(items);
-        }
+        let mut query = CompletionQuery::new(request.line, request.cursor);
+        query.asked = request.asked;
 
-        // Interactive completers run on the UI thread, which owns the terminal.
+        // Interactive completers run on the UI thread, which owns the terminal, and only when
+        // asked: typing never opens a picker.
         if self.is_interactive_at(query.typed(), query.cursor()) {
-            let items = self
-                .engine(false)
-                .answer_once(&query, RequestKind::Editor)
-                .items;
-            // An empty answer is a cancelled picker; kept, it would answer the next Tab on
-            // this line instead of running the picker again.
-            self.picked = (!items.is_empty()).then(|| (query, items.clone()));
-            self.shown = Some(items.clone());
-            return CompletionResult::fresh(items);
+            if request.asked {
+                let answer = self.engine(false).answer_once(&query, RequestKind::Editor);
+                reply.send(answer.into());
+            }
+            return;
         }
 
         if self.worker.is_none() {
             self.worker = self.spawn_worker();
         }
         let usage = self.cache.usage();
-        let Some(worker) = self.worker.as_mut() else {
+        let Some(worker) = &self.worker else {
             let answer = self.engine(false).answer_once(&query, RequestKind::Editor);
-            return CompletionResult::fresh(answer.items);
+            reply.send(answer.into());
+            return;
         };
-        if worker.pending.as_ref() != Some(&query) {
-            if worker.requests.send((query.clone(), usage)).is_ok() {
-                // An answer not taken is for a line the editor left; coming back asks again.
-                self.ready = None;
-                worker.pending = Some(query);
-            } else {
-                // The worker died; the next request starts another.
-                self.worker = None;
-            }
+        if let Err(mpsc::SendError(job)) = worker.send(Job {
+            query,
+            reply,
+            usage,
+        }) {
+            // The worker died; this request is answered here, and the next starts another.
+            self.worker = None;
+            let answer = self
+                .engine(false)
+                .answer_once(&job.query, RequestKind::Editor);
+            job.reply.send(answer.into());
         }
-        // What was shown last stays until the answer arrives.
-        let fallback = self.shown.clone().unwrap_or_default();
-        CompletionResult::stale_or_pending(fallback, origin)
     }
 
-    fn poll_completion(&mut self) -> CompletionStatus {
-        let arrived = self.drain_answers();
-        match self.worker.as_ref() {
-            // The open menu shows the newest answer, and more may follow.
-            Some(_) if arrived => CompletionStatus::Ready,
-            Some(worker) if worker.pending.is_some() => CompletionStatus::Pending,
-            _ => CompletionStatus::Idle,
+    fn hover(&mut self, line: &str, pos: usize, width: u16, reply: Reply<Preview>) {
+        self.draw_preview(PreviewJob::Hover {
+            line: line.to_owned(),
+            pos,
+            width,
+            reply,
+        });
+    }
+
+    fn preview(
+        &mut self,
+        completions: &Completions,
+        index: usize,
+        width: u16,
+        reply: Reply<Preview>,
+    ) {
+        self.preview_width = width;
+        let place = self.last_request.clone();
+        self.draw_preview(PreviewJob::Selection {
+            completions: completions.clone(),
+            index,
+            width,
+            place,
+            reply,
+        });
+    }
+
+    fn preview_clicked(
+        &mut self,
+        completions: &Completions,
+        index: usize,
+        row: usize,
+    ) -> Option<Suggestion> {
+        let (line, cursor) = self.last_request.as_ref()?;
+        // The same layout as the preview that was drawn, which says which rows hold examples.
+        let (_, examples) = super::preview::preview_with_examples(
+            &self.engine_state,
+            &self.stack,
+            completions,
+            index,
+            self.preview_width,
+            Some((line, *cursor)),
+        );
+        let (_, code) = examples.iter().find(|(rows, _)| rows.contains(&row))?;
+        Some(super::examples::take(code, line, *cursor))
+    }
+
+    /// What the line can only go on with after the space just typed: a closure for `each`,
+    /// `= ` for `let x`, the parameters of a `def`.
+    fn opening(&mut self, line: &str, pos: usize) -> Option<Opening> {
+        if !self
+            .stack
+            .get_config(&self.engine_state)
+            .completions
+            .opening
+        {
+            return None;
         }
+        let (text, cursor) = taking::what_must_follow(&self.engine_state, line, pos)?;
+        Some(Opening { text, cursor })
     }
 }
 

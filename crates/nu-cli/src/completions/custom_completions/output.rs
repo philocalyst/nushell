@@ -195,6 +195,11 @@ returned_record! {
         append_whitespace: Option<bool>,
         /// Character indices matching the typed text.
         match_indices: Option<Vec<usize>>,
+        /// What to show while the suggestion is selected: a value, drawn as a table, or a
+        /// closure that returns one, called only once the suggestion is selected.
+        preview: Option<Value>,
+        /// What shows once the preview is unfolded: a value or a closure, as `preview` is.
+        help: Option<Value>,
     }
 }
 
@@ -588,9 +593,13 @@ impl ReturnedSuggestion {
                     .map(|extra| extra.into_iter().map(Into::into).collect()),
                 append_whitespace,
                 match_indices: self.match_indices,
+                cursor: None,
             },
             kind: Some(kind),
             fields,
+            // `null` says there is nothing to preview.
+            preview: self.preview.filter(|preview| !preview.is_nothing()),
+            help: self.help.filter(|help| !help.is_nothing()),
             chose_spacing,
             ..Default::default()
         }
@@ -787,6 +796,25 @@ mod tests {
         // A bare value has nothing beyond itself either.
         let bare = suggestions(Value::string("main", NuSpan::test_data()));
         assert_eq!(bare[0].fields, None);
+    }
+
+    #[test]
+    fn a_preview_is_kept_for_the_panel_and_is_no_extra_column() {
+        let found = suggestions(Value::test_record(record! {
+            "value" => Value::test_string("main"),
+            "preview" => Value::test_record(record! { "commits" => Value::test_int(3) }),
+        }));
+        assert_eq!(found[0].fields, None);
+        assert!(matches!(found[0].preview, Some(Value::Record { .. })));
+
+        let nothing = suggestions(Value::test_record(record! {
+            "value" => Value::test_string("topic"),
+            "preview" => Value::test_nothing(),
+        }));
+        assert_eq!(
+            nothing[0].preview, None,
+            "null says there is nothing to preview"
+        );
     }
 
     #[test]

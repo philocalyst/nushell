@@ -11,10 +11,12 @@ use nu_protocol::{
     engine::{EngineState, Stack, StateWorkingSet},
 };
 use nu_utils::time::Instant;
-use reedline::Completer;
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -258,24 +260,15 @@ fn watched_file_change_returns_fresh_rows_on_very_next_request() {
     assert_eq!(session.previewed("tool "), ["v2 fresh"]);
     session.write("version", "v3");
     session.write("index", "ccc-merged-again");
-    let mut completer = session.completer();
-    let _ = completer.complete("tool ", "tool ".len());
-    let started = Instant::now();
-    while completer.poll_completion() == reedline::CompletionStatus::Pending {
-        assert!(started.elapsed() < Duration::from_secs(5), "never answered");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let result = completer.complete("tool ", "tool ".len());
-    assert!(
-        !result.is_provisional(),
-        "first worker answer after watched file change should be final, not stale/provisional"
+    let values = session
+        .completer()
+        .complete_for_editor("tool ", "tool ".len(), || true);
+    let values: Vec<&str> = values.iter().map(|s| s.value.as_str()).collect();
+    assert_eq!(
+        values,
+        ["v3"],
+        "the first line-editor answer after a watched file change should be fresh"
     );
-    let values: Vec<&str> = result
-        .suggestions()
-        .iter()
-        .map(|s| s.value.as_str())
-        .collect();
-    assert_eq!(values, ["v3"]);
 }
 
 /// A provider that only reads files is fresh until one of them changes: `open` is traced.
@@ -339,16 +332,23 @@ fn runs_no_request_wants_are_cancelled() {
             done = dir.join("done").display(),
         )
     });
-    let mut completer = session.completer();
-    let _ = completer.complete("tool ", 5);
+    // A reply to the line editor stops being wanted once it asks again.
+    let first_wanted = Arc::new(AtomicBool::new(true));
+    let wanted = Arc::clone(&first_wanted);
+    let mut first = session.completer();
+    let waiting = std::thread::spawn(move || {
+        let wanted = || wanted.load(Ordering::Relaxed);
+        first.complete_for_editor("tool ", 5, wanted).len()
+    });
     std::thread::sleep(Duration::from_millis(300));
     // A new line no longer wants `slow`.
-    let _ = completer.complete("other ", 6);
-    let started = Instant::now();
-    while completer.complete("other ", 6).suggestions().is_empty() {
-        assert!(started.elapsed() < Duration::from_secs(5), "never answered");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    first_wanted.store(false, Ordering::Relaxed);
+    let other = session
+        .completer()
+        .complete_for_editor("other ", 6, || true);
+    let other: Vec<&str> = other.iter().map(|s| s.value.as_str()).collect();
+    assert_eq!(other, ["soon"]);
+    assert_eq!(waiting.join().expect("the first request ends"), 0);
     std::thread::sleep(Duration::from_millis(1500));
     assert!(
         !session.path("done").exists(),
@@ -379,30 +379,10 @@ fn value_completions_go_through_the_cache() {
     assert_eq!(session.freshness("pipeline open data.json"), ["fresh"]);
 }
 
-/// Asks `completer` on `line` the way the line editor does, polling between requests, until
-/// an answer is final; returns it, and whether a provisional one came first.
-fn settled(completer: &mut NuCompleter, line: &str) -> (Vec<String>, bool) {
-    use reedline::CompletionStatus;
-    let started = Instant::now();
-    let mut provisional = false;
-    loop {
-        let result = completer.complete(line, line.len());
-        if !result.is_provisional() {
-            let values = result.suggestions().iter().map(|s| s.value.clone());
-            return (values.collect(), provisional);
-        }
-        provisional = true;
-        while completer.poll_completion() == CompletionStatus::Pending {
-            assert!(started.elapsed() < Duration::from_secs(5), "never answered");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-
-/// One completer serves a whole prompt: an answer still streaming in is provisional, and a
-/// later request on the same line asks again instead of offering what was shown as final.
+/// A line-editor request with nothing to show yet waits for its sources' runs, and a live
+/// source is run again for every request.
 #[test]
-fn one_completer_streams_provisionally_and_asks_again() {
+fn an_editor_request_waits_for_rows_it_has_none_of() {
     let session = Session::new(|dir| {
         let version = dir.join("version");
         std::fs::write(&version, "v1").expect("written");
@@ -416,51 +396,17 @@ fn one_completer_streams_provisionally_and_asks_again() {
         )
     });
     let mut completer = session.completer();
-    // The provider outlasts the foreground budget: the first answers come before its rows.
-    let (first, provisional) = settled(&mut completer, "tool ");
-    assert_eq!(first, ["v1"]);
-    assert!(provisional, "the streaming answer was offered as final");
+    let values = |completer: &mut NuCompleter| -> Vec<String> {
+        (completer.complete_for_editor("tool ", 5, || true).iter())
+            .map(|s| s.value.clone())
+            .collect()
+    };
+    // The provider outlasts the foreground budget: the first answer comes before its rows.
+    assert_eq!(values(&mut completer), ["v1"]);
     session.write("version", "v2");
-    let (second, provisional) = settled(&mut completer, "tool ");
     assert_eq!(
-        second,
+        values(&mut completer),
         ["v2"],
         "a live source was answered from the first request"
     );
-    assert!(provisional);
-}
-
-/// An answer the line editor never took is dropped once it asks for another line: going back
-/// to the first line asks again.
-#[test]
-fn an_answer_not_taken_goes_with_the_next_request() {
-    use reedline::CompletionStatus;
-    let session = Session::new(|dir| {
-        let version = dir.join("version");
-        std::fs::write(&version, "v1").expect("written");
-        format!(
-            "
-            @refresh live
-            def versions [] {{ open r#'{version}'# | lines }}
-            extern tool [version: string@versions.value]
-            ",
-            version = version.display(),
-        )
-    });
-    let mut completer = session.completer();
-    let started = Instant::now();
-    let answered = |completer: &mut NuCompleter, line: &str| {
-        completer.complete(line, line.len());
-        while completer.poll_completion() == CompletionStatus::Pending {
-            assert!(started.elapsed() < Duration::from_secs(5), "never answered");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    };
-    // The answer to `tool ` arrives, but the line changes before it is taken, and changes back
-    // before the answer to the new line arrives.
-    answered(&mut completer, "tool ");
-    session.write("version", "v2");
-    completer.complete("tool v", "tool v".len());
-    let (again, _) = settled(&mut completer, "tool ");
-    assert_eq!(again, ["v2"], "an answer to an earlier request was offered");
 }

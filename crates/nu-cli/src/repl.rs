@@ -7,6 +7,7 @@ use crate::prompt_update::{
 };
 use crate::{
     NuHighlighter, NuValidator, NushellPrompt,
+    completion_panel::NuPanel,
     completions::{CompletionCache, NuCompleter, flush_completion_warnings, history_reader},
     hints::{ExternalHinter, NuHinter},
     prompt_update,
@@ -939,7 +940,7 @@ fn loop_iteration(ctx: LoopContext) -> (bool, Stack, Reedline) {
         ))
         .with_quick_completions(config.completions.quick)
         .with_partial_completions(config.completions.partial)
-        .with_persistent_menus(config.completions.persistent_menus)
+        .with_passive_completions(config.completions.passive)
         .with_ansi_colors(config.use_ansi_coloring.get(engine_state))
         .with_cwd(Some(
             engine_state
@@ -989,7 +990,9 @@ fn loop_iteration(ctx: LoopContext) -> (bool, Stack, Reedline) {
     // As of Nov 2022, "hints" color_config closures only get `null` passed in.
     // No meaningful span — this is a synthetic null value for style computation.
     let hint_style = style_computer.compute("hints", &Value::nothing(Span::unknown()));
+    // The panel is framed in the style of the status line its description is drawn on.
     let status_styles = StatusStyles::from_config(&config, &style_computer);
+    line_editor = line_editor.with_panel(Box::new(NuPanel::new(&config, status_styles.text)));
     line_editor = if config.status_line.enable {
         let repaint = line_editor.repaint_signal();
         line_editor.with_status_line(Box::new(

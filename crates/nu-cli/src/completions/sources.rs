@@ -75,7 +75,13 @@ pub(crate) fn env_vars(ctx: &Context) -> Candidates {
     let span = to_reedline_span(ctx.span, ctx.offset);
 
     for name in ctx.stack.get_env_var_names(ctx.working_set.permanent_state) {
-        let description = config_doc(&name).map(|(first, _)| first);
+        let (description, help) = match config_doc(&name) {
+            Some((first, rest)) => (
+                Some(first),
+                (!rest.is_empty()).then(|| Value::string(rest, Span::unknown())),
+            ),
+            None => (None, None),
+        };
         candidates.push(SemanticSuggestion {
             suggestion: Suggestion {
                 value: name,
@@ -85,6 +91,7 @@ pub(crate) fn env_vars(ctx: &Context) -> Candidates {
                 ..Suggestion::default()
             },
             kind: Some(SuggestionKind::Value(nu_protocol::Type::String)),
+            help,
             ..Default::default()
         });
     }

@@ -322,6 +322,36 @@ pub enum Origin {
     Derived,
 }
 
+/// What the completion panel and its previews know of one suggestion beyond what reedline's
+/// `Suggestion` holds.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Detail {
+    /// What the suggestion is, for the panel's kind tag and for what it previews.
+    pub(crate) kind: Option<SuggestionKind>,
+    /// Which source offered it, such as `environment variable`.
+    pub(crate) source: Option<Cow<'static, str>>,
+    /// The fields a custom completer's record carried beyond the ones the engine reads.
+    pub(crate) fields: Option<Record>,
+    /// What a custom completer said to preview: a value, or a closure to call once the
+    /// suggestion is selected.
+    pub(crate) preview: Option<Value>,
+    /// What a custom completer said to show once the preview is unfolded: a value, or a
+    /// closure called along with the preview's.
+    pub(crate) help: Option<Value>,
+    /// Where in a command it sits, for the help that goes with its preview.
+    pub(crate) help_at: Option<Arc<HelpAt>>,
+    /// The pipeline a command would take its input from, as text: its preview may show the
+    /// command at work on it.
+    pub(crate) input: Option<Arc<str>>,
+    /// A command's usage, as the status line writes it, for the hint line while it is
+    /// selected.
+    pub(crate) usage: Option<String>,
+    /// What was typed that the suggestion corrects; see [`SemanticSuggestion::fixes`].
+    pub(crate) fixes: Option<String>,
+    /// Whether it is known to be as it is now; see [`Origin`].
+    pub(crate) origin: Origin,
+}
+
 /// Where in a command a suggestion is offered, so that its preview can fold under it what the
 /// command's help says of that place: the examples that use the flag, or the parameter.
 #[derive(Debug, PartialEq)]
@@ -352,6 +382,49 @@ pub enum Slot {
     Argument,
 }
 
+/// The [`Detail`] of each suggestion of an answer, in the answer's order. It rides with the
+/// answer as [`Completions::data`](reedline::Completions::data), for the completion panel to
+/// tag and draw as extra columns, and for the previews.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Details(pub(crate) Vec<Detail>);
+
+impl Details {
+    /// The details of `suggestions`, or `None` when there are none.
+    pub(crate) fn of(suggestions: &[SemanticSuggestion]) -> Option<Self> {
+        (!suggestions.is_empty()).then(|| {
+            Self(
+                suggestions
+                    .iter()
+                    .map(|suggestion| Detail {
+                        kind: suggestion.kind.clone(),
+                        source: suggestion.source.clone(),
+                        fields: suggestion.fields.clone(),
+                        preview: suggestion.preview.clone(),
+                        help: suggestion.help.clone(),
+                        help_at: suggestion.help_at.clone(),
+                        input: suggestion.input.clone(),
+                        usage: None,
+                        fixes: suggestion.fixes.clone(),
+                        origin: suggestion.origin,
+                    })
+                    .collect(),
+            )
+        })
+    }
+
+    /// The names of the extra fields, each once, in the order they are first seen.
+    pub(crate) fn columns(&self) -> Vec<&str> {
+        let mut columns: Vec<&str> = Vec::new();
+        let records = self.0.iter().filter_map(|detail| detail.fields.as_ref());
+        for column in records.flat_map(Record::columns) {
+            if !columns.contains(&column.as_str()) {
+                columns.push(column);
+            }
+        }
+        columns
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SemanticSuggestion {
     pub suggestion: Suggestion,
@@ -364,6 +437,10 @@ pub struct SemanticSuggestion {
     /// The fields a custom completer's record carried beyond the ones the engine reads, such as
     /// `{value: main, updated: 2hr}`'s `updated`, in the completer's order.
     pub fields: Option<Record>,
+    /// What a custom completer's record said to preview, such as a value or a closure.
+    pub preview: Option<Value>,
+    /// What a custom completer's record said to show once the preview is unfolded.
+    pub help: Option<Value>,
     /// Where in a command the suggestion is offered; set for the arguments of a call.
     pub help_at: Option<Arc<HelpAt>>,
     /// The pipeline a command would take its input from, as text, when it can be read.
@@ -396,6 +473,7 @@ impl SemanticSuggestion {
                 match_indices: suggestion.match_indices,
                 style,
                 span,
+                cursor: None,
             },
             kind: suggestion.kind,
             ..Default::default()
@@ -536,6 +614,13 @@ impl SemanticSuggestion {
                 (
                     "append_whitespace".to_owned(),
                     Value::bool(self.suggestion.append_whitespace, span),
+                ),
+                (
+                    "cursor".to_owned(),
+                    self.suggestion
+                        .cursor
+                        .and_then(|at| i64::try_from(at).ok())
+                        .map_or_else(|| Value::nothing(span), |at| Value::int(at, span)),
                 ),
                 (
                     "kind".to_owned(),
