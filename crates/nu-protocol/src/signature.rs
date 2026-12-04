@@ -1250,6 +1250,10 @@ pub struct CustomExample {
     pub example: String,
     pub description: String,
     pub result: Option<Value>,
+    /// The flags and parameters the example is about, as `@example --for` names them: the help
+    /// shown where one of them is typed is this example.
+    #[nu_value(rename = "for")]
+    pub about: Option<Vec<String>>,
 }
 
 impl CustomExample {
@@ -1321,6 +1325,12 @@ impl Command for BlockCommand {
         self.examples
             .iter()
             .map(CustomExample::to_example)
+            .collect()
+    }
+
+    fn examples_about(&self) -> Vec<Vec<String>> {
+        (self.examples.iter())
+            .map(|example| example.about.clone().unwrap_or_default())
             .collect()
     }
 
