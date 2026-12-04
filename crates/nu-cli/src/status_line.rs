@@ -626,6 +626,8 @@ impl NuStatusLine {
         };
         let mut said: Vec<(Vec<Segments>, String, Option<String>)> = Vec::new();
         for reading in &help.readings {
+            // How the slot stands, said after its shape: how many there are to choose from.
+            let mut state = None;
             let (mut parts, description) = match &reading.active {
                 ActiveSlot::Positional(active) => (
                     vec![typed(slot(active), &active.shape)],
@@ -672,12 +674,8 @@ impl NuStatusLine {
                     (parts, description.clone())
                 }
                 ActiveSlot::Subcommand { choices } if !choices.is_empty() => {
-                    let count = format!("· {} to choose from", choices.len());
-                    let parts = vec![
-                        typed("<subcommand>".to_owned(), ""),
-                        vec![(self.styles.text, count)],
-                    ];
-                    (parts, None)
+                    state = Some(format!("· {} to choose from", choices.len()));
+                    (vec![typed("<subcommand>".to_owned(), "")], None)
                 }
                 // Nothing is left to write in order, only options: say how many, and leave
                 // naming them to the completions.
@@ -691,11 +689,8 @@ impl NuStatusLine {
                     if options.is_empty() {
                         continue;
                     }
-                    let parts = vec![
-                        vec![(self.styles.text, "[options]".to_owned())],
-                        vec![(self.styles.text, format!("· {}", options.len()))],
-                    ];
-                    (parts, None)
+                    state = Some(format!("· {}", options.len()));
+                    (vec![vec![(self.styles.text, "[options]".to_owned())]], None)
                 }
                 _ => continue,
             };
@@ -706,9 +701,16 @@ impl NuStatusLine {
                 .filter(|description| !description.is_empty())
                 .or_else(|| Some(reading.description.clone()));
             let key = plain_parts(&parts);
-            if !said.iter().any(|(_, earlier, _)| *earlier == key) {
-                said.push((parts, key, description));
+            parts.extend(state.map(|state| vec![(self.styles.text, state)]));
+            // A reading that reads as the start of another says nothing the longer one doesn't.
+            let extends = |longer: &str, shorter: &str| {
+                longer == shorter || longer.starts_with(&format!("{shorter} "))
+            };
+            if said.iter().any(|(_, earlier, _)| extends(earlier, &key)) {
+                continue;
             }
+            said.retain(|(_, earlier, _)| !extends(&key, earlier));
+            said.push((parts, key, description));
         }
         let Some((mut parts, _, description)) = said.first().cloned() else {
             return vec![];
@@ -2639,6 +2641,9 @@ mod tests {
         extern single [
             item: string  # The item
         ]
+        # Take one or two
+        extern pair [one: string]
+        extern pair [one: string two: string]
         extern runner [
             -exec: string@(command --until [";" "+"])  # Run a command; end with `;` or `+`
         ]
@@ -2688,6 +2693,10 @@ mod tests {
     #[case::past_all_readings_without_flags_never_falls_back_to_external_arg(
         "single one two ",
         "✗ `two` is one more word than `single` takes"
+    )]
+    #[case::a_reading_that_starts_another_is_said_once(
+        "pair ",
+        "<one: string> <two>   Take one or two"
     )]
     #[case::the_subcommand_slot_not_its_choices("git ", "<subcommand> · 1 to choose from")]
     #[case::the_command_of_a_body(
