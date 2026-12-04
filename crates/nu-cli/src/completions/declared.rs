@@ -20,7 +20,11 @@ use nu_protocol::{
     ir,
 };
 
-use super::{data, tables};
+use super::{
+    cache::{CacheView, PathEntries},
+    command_completions::is_executable_command,
+    data, tables,
+};
 
 /// The commands that run another command (`sudo`, `env`, `timeout`, …), as externs written in
 /// the completion language.
@@ -78,6 +82,8 @@ pub(crate) struct NuCatalog<'a> {
     stack: &'a Stack,
     /// The commandline up to the cursor, which a provider that declares `buffer` is handed.
     buffer: &'a str,
+    /// Optional completion cache for `PATH` directory scans.
+    cache: Option<&'a CacheView>,
     /// The signature of the environment providers run in, worked out once it is needed.
     env: OnceLock<u64>,
 }
@@ -113,8 +119,14 @@ impl<'a> NuCatalog<'a> {
             working_set,
             stack,
             buffer: "",
+            cache: None,
             env: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn with_cache(mut self, cache: &'a CacheView) -> Self {
+        self.cache = Some(cache);
+        self
     }
 
     /// The directory a provider asked with `asked` runs in: the one the call names (`git -C
@@ -446,6 +458,66 @@ impl Catalog for NuCatalog<'_> {
         }
         crate::completions::system::list(table, self.engine_state, self.stack)
     }
+
+    fn commands(
+        &self,
+        world: &World,
+        typed: &str,
+        fits: &dyn Fn(&str, &str) -> bool,
+    ) -> Option<Vec<(String, Option<String>)>> {
+        if *world != World::Local {
+            return None;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        // Visible single-word known externs first so matching commands carry their descriptions.
+        self.working_set.traverse_commands(|name_bytes, decl_id| {
+            let decl = self.working_set.get_decl(decl_id);
+            if !decl.is_known_external()
+                || decl.signature().category == nu_protocol::Category::Removed
+            {
+                return;
+            }
+            let Ok(name) = std::str::from_utf8(name_bytes) else {
+                return;
+            };
+            if name.contains(' ') || !fits(typed, name) || !seen.insert(name.to_owned()) {
+                return;
+            }
+            let desc = (!decl.description().is_empty()).then(|| decl.description().to_owned());
+            out.push((name.to_owned(), desc));
+        });
+
+        let max_results = self
+            .stack
+            .get_config(self.engine_state)
+            .completions
+            .external
+            .max_results as usize;
+        let dirs: Vec<PathBuf> =
+            nu_engine::env::path_str(self.engine_state, self.stack, Span::unknown())
+                .map(|path| std::env::split_paths(&path).collect())
+                .unwrap_or_default();
+        let files = match self.cache {
+            Some(cache) => cache.path_entries(&dirs, None),
+            None => Arc::new(PathEntries::scan(&dirs)),
+        };
+        let mut path_count = 0usize;
+        for (file_name, file_path) in files.iter() {
+            if path_count >= max_results
+                || seen.contains(file_name)
+                || !fits(typed, file_name)
+                || !is_executable_command(&file_path)
+            {
+                continue;
+            }
+            seen.insert(file_name.to_owned());
+            path_count += 1;
+            out.push((file_name.to_owned(), None));
+        }
+        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Some(out)
+    }
 }
 
 /// What a provider is asked, as a custom completer is handed it, for the parameters `token`,
@@ -741,6 +813,7 @@ pub(crate) fn answer_atoms_in_world(
     working_set: &StateWorkingSet,
     stack: &Stack,
     buffer: &str,
+    cache: &CacheView,
     world: &World,
     atoms: &[Atom<'_>],
     hole: usize,
@@ -748,7 +821,9 @@ pub(crate) fn answer_atoms_in_world(
     fits: &dyn Fn(&str, &str) -> bool,
 ) -> Option<(Answer, bool)> {
     let head_name = atoms.first().and_then(|a| a.text)?;
-    let catalog = NuCatalog::new(engine_state, working_set, stack).with_buffer(buffer);
+    let catalog = NuCatalog::new(engine_state, working_set, stack)
+        .with_buffer(buffer)
+        .with_cache(cache);
     if !catalog.has_command(head_name) {
         return None;
     }
@@ -761,13 +836,14 @@ pub(crate) fn answer_atoms_in_world(
     Some((answer, is_user))
 }
 
-/// True if `answer` delegates a command tail via `Deferred::CommandLine`.
+/// True if `answer` delegates a command tail (either deferred or resolved at its head word).
 pub(crate) fn has_delegation(answer: &Answer) -> bool {
     answer.sections.iter().any(|sec| {
-        matches!(
-            sec.verdict,
-            nu_completion::Verdict::Deferred(nu_completion::Deferred::CommandLine { .. })
-        )
+        sec.delegated
+            || matches!(
+                sec.verdict,
+                nu_completion::Verdict::Deferred(nu_completion::Deferred::CommandLine { .. })
+            )
     })
 }
 
@@ -929,14 +1005,16 @@ pub(crate) fn suggestions_from_answer(
                         },
                         kind,
                         source: Some(Cow::Borrowed("declared")),
-                        help_at: Some(Arc::new(HelpAt {
-                            command: HelpFor::External(program.to_owned()),
-                            slot: if matches!(offer.kind, Part::OptionName) {
-                                Slot::Flag
-                            } else {
-                                Slot::Argument
-                            },
-                        })),
+                        help_at: (!sec.delegated).then(|| {
+                            Arc::new(HelpAt {
+                                command: HelpFor::External(program.to_owned()),
+                                slot: if matches!(offer.kind, Part::OptionName) {
+                                    Slot::Flag
+                                } else {
+                                    Slot::Argument
+                                },
+                            })
+                        }),
                         ..Default::default()
                     };
                     if offer.pre_filtered
@@ -969,9 +1047,20 @@ pub(crate) fn suggestions_from_answer(
         }
         out.extend(candidates.suggestions(context));
     }
+    let mut offered_env_assignments = false;
+    for sec in &answer.sections {
+        if !offered_env_assignments
+            && sec.delegated
+            && sec.owner.key.first().map(String::as_str) == Some("env")
+        {
+            offered_env_assignments = true;
+            out.extend(ask([Source::System(System::EnvAssignments)], context));
+        }
+    }
     for (from_atom, byte_start, is_env) in deferred_command_lines {
         // `env` takes `NAME=value` assignments right where the wrapped command may start.
-        if is_env && from_atom == hole {
+        if !offered_env_assignments && is_env && from_atom == hole {
+            offered_env_assignments = true;
             out.extend(ask([Source::System(System::EnvAssignments)], context));
         }
         if let Some(delegated) =

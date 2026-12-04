@@ -89,6 +89,18 @@ pub trait Catalog {
         None
     }
 
+    /// Commands available to run in `world` (`PATH` executables and visible known externs) that
+    /// match `fits(typed, name)`, for resolving the first word of `string@command` / command-line
+    /// delegations. Returning `None` leaves the slot as `Verdict::Deferred(Deferred::CommandLine)`.
+    fn commands(
+        &self,
+        _world: &World,
+        _typed: &str,
+        _fits: &dyn Fn(&str, &str) -> bool,
+    ) -> Option<Vec<(String, Option<String>)>> {
+        None
+    }
+
     /// The signature of a provider declaration, used for its name and parameter metadata.
     fn provider_signature(&self, _decl_id: DeclId) -> Option<Arc<Signature>> {
         None
@@ -340,6 +352,9 @@ pub struct Section {
     pub notes: Vec<Note>,
     pub offers: Vec<Offer>,
     pub verdict: Verdict,
+    /// True when this section resolved the head word of a delegated command line
+    /// (`string@command` / `string@(command ...)`).
+    pub delegated: bool,
 }
 
 impl Section {
@@ -356,6 +371,7 @@ impl Section {
             notes: Vec::new(),
             offers: Vec::new(),
             verdict,
+            delegated: false,
         }
     }
 
@@ -571,7 +587,8 @@ impl<'a> Router<'a> {
         let mut sections = Vec::new();
         self.route_call(atoms, 0, hole, typed_in_hole, fits, 0, &mut sections);
         let has_primary = sections.iter().any(|sec| {
-            matches!(sec.verdict, Verdict::Deferred(_))
+            sec.delegated
+                || matches!(sec.verdict, Verdict::Deferred(_))
                 || sec.offers.iter().any(|o| !o.fallback_literal)
         });
         if has_primary {
@@ -1280,29 +1297,17 @@ impl<'a> Router<'a> {
                         words[i].is_some_and(|w| terms.iter().any(|t| t.ends(w, &words[start..i])))
                     });
                     let start = ended.map_or(start, |end| end + 1);
-                    let mut inner = Vec::new();
-                    self.route_call(
+                    self.answer_delegated_command(
+                        key,
+                        Part::Positional,
                         atoms,
                         start,
                         hole,
                         typed_in_hole,
                         fits,
-                        depth + 1,
-                        &mut inner,
+                        depth,
+                        sections,
                     );
-                    if inner.is_empty() {
-                        sections.push(Section::new(
-                            key,
-                            Part::Positional,
-                            Some(atoms[hole].span.clone()),
-                            Verdict::Deferred(Deferred::CommandLine {
-                                from_atom: start,
-                                byte_start: atoms[start].span.start,
-                            }),
-                        ));
-                    } else {
-                        sections.extend(inner);
-                    }
                 }
                 Some(Completion::Delegation(Delegation::Remote { destination })) => {
                     let target_world = match destination
@@ -1411,29 +1416,17 @@ impl<'a> Router<'a> {
             .find(|&i| !is_body(i))
             .unwrap_or(atoms.len());
         let key = view.option_key(slot);
-        let mut inner = Vec::new();
-        self.route_call(
+        self.answer_delegated_command(
+            key.clone(),
+            Part::Value,
             &atoms[..end],
             start,
             hole,
             typed_in_hole,
             fits,
-            depth + 1,
-            &mut inner,
+            depth,
+            sections,
         );
-        if inner.is_empty() {
-            sections.push(Section::new(
-                key.clone(),
-                Part::Value,
-                Some(atoms[hole].span.clone()),
-                Verdict::Deferred(Deferred::CommandLine {
-                    from_atom: start,
-                    byte_start: atoms[start].span.start,
-                }),
-            ));
-        } else {
-            sections.extend(inner);
-        }
         if hole > start {
             let value = words[hole].unwrap_or("");
             let typed = &value[..value.floor_char_boundary(typed_in_hole.min(value.len()))];
@@ -1534,6 +1527,21 @@ impl<'a> Router<'a> {
             catalog: self.catalog,
             world: target_world,
         };
+        if shole == 0 {
+            let value = inner_atoms[0].text.unwrap_or("");
+            let typed = &value[..value.floor_char_boundary(inner_typed.min(value.len()))];
+            let mut sec = Section::new(
+                key.clone(),
+                Part::Positional,
+                Some(inner_atoms[0].span.clone()),
+                Verdict::Offered,
+            );
+            if sub_router.offer_command_head(&mut sec, &inner_atoms[0], 0..value.len(), typed, fits)
+            {
+                sections.push(sec);
+                return;
+            }
+        }
         let before = sections.len();
         sub_router.route_call(
             &inner_atoms,
@@ -1554,6 +1562,92 @@ impl<'a> Router<'a> {
                     byte_start: atoms[start].span.start,
                 }),
             ));
+        }
+    }
+
+    /// Resolve the first word of a delegated command line (`hole == start`) via `Catalog::commands`.
+    /// Returns `false` when the catalog leaves command-head resolution deferred or when `typed` is
+    /// path-like (`./script`, `/bin/ls`).
+    pub(crate) fn offer_command_head(
+        &self,
+        section: &mut Section,
+        atom: &Atom<'_>,
+        range: Range<usize>,
+        typed: &str,
+        fits: &dyn Fn(&str, &str) -> bool,
+    ) -> bool {
+        if typed.starts_with(['.', '~', '/']) || typed.contains(std::path::is_separator) {
+            return false;
+        }
+        let Some(commands) = self.catalog.commands(self.world, typed, fits) else {
+            return false;
+        };
+        section.delegated = true;
+        let mut seen = BTreeSet::new();
+        for (name, desc) in commands {
+            if fits(typed, &name) && seen.insert(name.clone()) {
+                push_offer(section, atom, &range, &name, desc, Part::Dispatch);
+            }
+        }
+        section.verdict = if section.offers.is_empty() {
+            Verdict::Empty("no-match")
+        } else {
+            Verdict::Offered
+        };
+        true
+    }
+
+    /// Route a delegated command slice `atoms[start..]` with cursor at `hole`, resolving its first
+    /// word via [`Self::offer_command_head`] when `hole == start`.
+    #[allow(clippy::too_many_arguments)]
+    fn answer_delegated_command(
+        &self,
+        key: Vec<String>,
+        part: Part,
+        atoms: &[Atom<'_>],
+        start: usize,
+        hole: usize,
+        typed_in_hole: usize,
+        fits: &dyn Fn(&str, &str) -> bool,
+        depth: usize,
+        sections: &mut Vec<Section>,
+    ) {
+        if hole == start {
+            let value = atoms[hole].text.unwrap_or("");
+            let typed = &value[..value.floor_char_boundary(typed_in_hole.min(value.len()))];
+            let mut sec = Section::new(
+                key.clone(),
+                part.clone(),
+                Some(atoms[hole].span.clone()),
+                Verdict::Offered,
+            );
+            if self.offer_command_head(&mut sec, &atoms[hole], 0..value.len(), typed, fits) {
+                sections.push(sec);
+                return;
+            }
+        }
+        let mut inner = Vec::new();
+        self.route_call(
+            atoms,
+            start,
+            hole,
+            typed_in_hole,
+            fits,
+            depth + 1,
+            &mut inner,
+        );
+        if inner.is_empty() {
+            sections.push(Section::new(
+                key,
+                part,
+                Some(atoms[hole].span.clone()),
+                Verdict::Deferred(Deferred::CommandLine {
+                    from_atom: start,
+                    byte_start: atoms[start].span.start,
+                }),
+            ));
+        } else {
+            sections.extend(inner);
         }
     }
 }

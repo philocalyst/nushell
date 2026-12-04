@@ -1073,6 +1073,7 @@ impl Router<'_> {
                 if is_exact_only {
                     hole_typed_ranges.push((before_len + offset, typed.to_owned()));
                 } else if !sec.offers.is_empty()
+                    || sec.delegated
                     || matches!(
                         sec.verdict,
                         Verdict::Deferred(
@@ -1275,6 +1276,10 @@ impl Router<'_> {
                             cx.fits,
                             sections,
                         );
+                        return;
+                    }
+                    if self.offer_command_head(&mut section, atom, range.clone(), typed, cx.fits) {
+                        sections.push(section);
                         return;
                     }
                     let byte_start = match command_from == cx.hole {

@@ -84,7 +84,7 @@ pub(crate) fn executable_files(context: &Context) -> Arc<PathEntries> {
     context.cache.path_entries(&directories, context.trace)
 }
 
-fn is_executable_command(path: impl AsRef<std::path::Path>) -> bool {
+pub(crate) fn is_executable_command(path: impl AsRef<std::path::Path>) -> bool {
     let path = path.as_ref();
 
     is_executable::is_executable(path)

@@ -122,7 +122,7 @@ impl PathEntries {
     }
 
     /// Reads the directories that can be read.
-    fn scan(dirs: &[PathBuf]) -> Self {
+    pub(crate) fn scan(dirs: &[PathBuf]) -> Self {
         let mut scan = Self::default();
         for dir in dirs {
             let Ok(read) = fs::read_dir(dir) else {

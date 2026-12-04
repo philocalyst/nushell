@@ -2124,6 +2124,7 @@ impl<'engine> CompletionEngine<'engine> {
             context.working_set,
             context.stack,
             context.buffer,
+            context.cache,
             &world,
             atoms,
             hole,

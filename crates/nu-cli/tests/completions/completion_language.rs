@@ -687,3 +687,77 @@ fn empty_and_failing_providers_yield_empty_not_no_column() {
     );
     assert_eq!(mismatch_verdict, "opaque(no-column:wrong-schema)");
 }
+
+/// Command-line delegation (`string@command` / `string@(command --until ...)`) at its first word
+/// must resolve and offer commands (executables on `PATH` + visible known externs) in both
+/// `completion inspect` and `NuCompleter`, not sit unresolved as `deferred(command-line@N)` with
+/// zero offers. Also confirms a single admitted literal (e.g. `{}`) is offered as the sole offer.
+#[test]
+fn command_delegation_first_word_offers_commands_and_known_externs() {
+    let (_dir, mut engine, mut stack) =
+        super::support::new_program_engine(&["alpha-bin", "beta-bin"]);
+    let source = format!("{FIND}\n# A custom declared external tool\nextern zed-tool [--flag]\n");
+    assert!(merge_input(source.as_bytes(), &mut engine, &mut stack).is_ok());
+
+    let eval_str = |engine: &EngineState, stack: &mut Stack, cmd: &str| -> String {
+        let mut engine = engine.clone();
+        let mut ws = StateWorkingSet::new(&engine);
+        let block = parse(&mut ws, None, cmd.as_bytes(), false);
+        assert!(ws.parse_errors.is_empty(), "{:?}", ws.parse_errors);
+        engine.merge_delta(ws.render()).expect("merge");
+        eval_block::<WithoutDebug>(&engine, stack, &block, PipelineData::empty())
+            .expect("eval")
+            .body
+            .into_value(Span::unknown())
+            .expect("val")
+            .coerce_into_string()
+            .expect("str")
+    };
+
+    let verdict = eval_str(
+        &engine,
+        &mut stack,
+        "completion inspect 'find . -name x -exec ' | get sections.0.verdict",
+    );
+    assert_eq!(verdict, "offered");
+
+    let inspected = eval_str(
+        &engine,
+        &mut stack,
+        "completion inspect 'find . -name x -exec ' | get offers.value | str join ','",
+    );
+    let inspected_vals: Vec<&str> = inspected.split(',').collect();
+    let alpha = format!("alpha-bin{}", std::env::consts::EXE_SUFFIX);
+    assert!(
+        inspected_vals.contains(&alpha.as_str()),
+        "PATH executable missing from completion inspect: {inspected_vals:?}"
+    );
+    assert!(
+        inspected_vals.contains(&"zed-tool"),
+        "known extern missing from completion inspect: {inspected_vals:?}"
+    );
+
+    let mut completer = NuCompleter::new(Arc::new(engine), Arc::new(stack));
+    let editor_vals: Vec<String> = completer
+        .complete_blocking("find . -name x -exec ", "find . -name x -exec ".len())
+        .iter()
+        .map(|s| s.value.clone())
+        .collect();
+    assert!(
+        editor_vals.contains(&alpha) && editor_vals.contains(&"zed-tool".to_owned()),
+        "line editor should offer PATH + known externs: {editor_vals:?}"
+    );
+
+    let narrowed: Vec<String> = completer
+        .complete_blocking("find . -name x -exec zed", "find . -name x -exec zed".len())
+        .iter()
+        .map(|s| s.value.clone())
+        .collect();
+    assert_eq!(narrowed, ["zed-tool"]);
+
+    // When a grammar admits only a single literal at a position, it is offered as the sole offer.
+    let single_lit = r#"
+        extern single-lit [a: string@[foo] "{}" b: string@[bar]]
+    "#;
+    assert_eq!(offered(single_lit, "single-lit foo "), ["'{}'"]);
+}
