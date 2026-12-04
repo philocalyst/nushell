@@ -34,8 +34,7 @@ use nu_completion::{
 use nu_protocol::{
     BuiltinCompletion, BuiltinTable, Completion, DeclId, Delegation, Element, ElementKind,
     ExternMeta, FlagSpec, FlagValue, Hole, Repeat, RoutePart, Sequence, SequenceBuiltin, Signature,
-    Span, SpellingPart, SyntaxShape, TableRef, TypeAliasId, TypeExpr, TypeKind, Value,
-    engine::StateWorkingSet,
+    Span, SpellingPart, SyntaxShape, TableRef, TypeAliasId, Value, engine::StateWorkingSet,
 };
 use nu_utils::NuCow;
 use std::{
@@ -191,7 +190,7 @@ pub fn uses_completion_language(working_set: &StateWorkingSet, meta: &ExternMeta
 /// Whether an element of an `extern` body uses the completion language.
 pub(crate) fn element_uses_language(working_set: &StateWorkingSet, element: &Element) -> bool {
     match &element.kind {
-        ElementKind::Hole(hole) => type_uses_language(working_set, &hole.ty),
+        ElementKind::Hole(hole) => shape_uses_language(working_set, &hole.shape),
         ElementKind::Flag(flag) => {
             let text = flag.leading_text();
             let classic = match text.strip_prefix("--") {
@@ -205,7 +204,7 @@ pub(crate) fn element_uses_language(working_set: &StateWorkingSet, element: &Ele
                 || flag.repeatable.is_some()
                 || match &flag.value {
                     FlagValue::Switch => false,
-                    FlagValue::Value(ty) => type_uses_language(working_set, ty),
+                    FlagValue::Value(ty) => shape_uses_language(working_set, &ty.item),
                     FlagValue::Glued { .. } | FlagValue::Variadic(_) | FlagValue::Words(_) => true,
                 }
         }
@@ -216,25 +215,36 @@ pub(crate) fn element_uses_language(working_set: &StateWorkingSet, element: &Ele
     }
 }
 
-fn type_uses_language(working_set: &StateWorkingSet, ty: &TypeExpr) -> bool {
-    let language_source = |completion: Option<&Completion>| {
-        matches!(
-            completion,
-            Some(Completion::Table(_) | Completion::Delegation(_) | Completion::Ledger(_))
-        )
-    };
-    match &ty.kind {
-        TypeKind::Shape(_) => language_source(ty.completion.as_ref()),
-        TypeKind::Alias(id) => {
-            let alias = working_set.get_type_alias(*id);
-            alias.sequence.is_some()
-                || language_source(ty.completion.as_ref().or(alias.completion.as_ref()))
+fn shape_uses_language(working_set: &StateWorkingSet, shape: &SyntaxShape) -> bool {
+    let mut seen = Vec::new();
+    shape_uses_language_inner(working_set, shape, &mut seen)
+}
+
+fn shape_uses_language_inner(
+    working_set: &StateWorkingSet,
+    shape: &SyntaxShape,
+    seen: &mut Vec<TypeAliasId>,
+) -> bool {
+    match shape {
+        SyntaxShape::WithCompletion(inner, completion) => {
+            matches!(
+                completion.item,
+                Completion::Table(_) | Completion::Delegation(_) | Completion::Ledger(_)
+            ) || shape_uses_language_inner(working_set, inner, seen)
         }
-        TypeKind::Builtin(_)
-        | TypeKind::Command(_)
-        | TypeKind::List(_)
-        | TypeKind::Record(_)
-        | TypeKind::Sequence(_) => true,
+        SyntaxShape::TypeRef(id) => {
+            if seen.contains(id) {
+                return true;
+            }
+            seen.push(*id);
+            shape_uses_language_inner(working_set, &working_set.get_type_alias(*id).shape, seen)
+        }
+        SyntaxShape::Sequence(_) | SyntaxShape::SequenceBuiltin(_) | SyntaxShape::ExternArgv(_) => {
+            true
+        }
+        SyntaxShape::List(inner) => !matches!(inner.as_ref(), SyntaxShape::Any),
+        SyntaxShape::Record(fields) => !fields.is_empty(),
+        _ => false,
     }
 }
 
@@ -344,7 +354,7 @@ impl Scope {
         if let Some(key) = hole.join_key() {
             self.add(key);
         }
-        self.ty(&hole.ty);
+        self.shape(&hole.shape);
     }
 
     fn flag(&mut self, flag: &FlagSpec) {
@@ -358,26 +368,26 @@ impl Scope {
             // The value is an unnamed hole: it also binds by its source's column
             // (`-u: list<string@procs.user>` holds users).
             FlagValue::Value(ty) | FlagValue::Variadic(ty) => {
-                if let Some(column) = ty.column() {
+                if let Some(column) = ty.item.table_column() {
                     self.add(column);
                 }
-                self.ty(ty);
+                self.shape(&ty.item);
             }
             FlagValue::Words(holes) => holes.iter().for_each(|hole| self.hole(hole)),
             FlagValue::Switch | FlagValue::Glued { .. } => {}
         }
     }
 
-    fn ty(&mut self, ty: &TypeExpr) {
-        match &ty.kind {
-            TypeKind::List(inner) => self.ty(inner),
-            TypeKind::Record(fields) => {
-                for field in fields {
-                    self.add(&field.key.item);
-                    self.ty(&field.ty);
+    fn shape(&mut self, shape: &SyntaxShape) {
+        match shape {
+            SyntaxShape::WithCompletion(inner, _) | SyntaxShape::List(inner) => self.shape(inner),
+            SyntaxShape::Record(fields) => {
+                for (key, field_shape) in fields {
+                    self.add(key);
+                    self.shape(field_shape);
                 }
             }
-            TypeKind::Sequence(sequence) => {
+            SyntaxShape::Sequence(sequence) => {
                 for key in Self::of_sequence(sequence).keys {
                     self.add(&key);
                 }
@@ -560,19 +570,19 @@ impl Lowerer<'_> {
                     Some(_) => Arity::OptionalAttached,
                     None => Arity::Value,
                 };
-                domain = self.slot_domain(ty, None, Some(&key), scope);
-                slot.cwd = self.names_cwd(ty);
+                domain = self.slot_domain(&ty.item, None, Some(&key), scope);
+                slot.cwd = self.names_cwd(&ty.item);
             }
             FlagValue::Variadic(ty) => {
                 slot.arity = Arity::Value;
                 slot.values = Values::UntilOption;
-                domain = self.slot_domain(ty, None, Some(&key), scope);
+                domain = self.slot_domain(&ty.item, None, Some(&key), scope);
             }
             FlagValue::Words(holes) => {
                 slot.arity = Arity::Value;
                 slot.values = Values::Words(holes.len());
                 let atoms = (holes.iter())
-                    .map(|hole| self.word_hole(hole_name(hole), &hole.ty, scope))
+                    .map(|hole| self.word_hole(hole_name(hole), &hole.shape, scope))
                     .collect();
                 let id = self.grammar.anonymous(SeqAtom::Group(atoms));
                 domain = Some(Domain::Sequence {
@@ -608,7 +618,7 @@ impl Lowerer<'_> {
         let parts = (flag.spelling.iter())
             .map(|part| match part {
                 SpellingPart::Text(text) => SeqAtom::lit(text.item.clone()),
-                SpellingPart::Hole(hole) => self.hole_atom(hole_name(hole), &hole.ty, scope),
+                SpellingPart::Hole(hole) => self.hole_atom(hole_name(hole), &hole.shape, scope),
             })
             .collect();
         SeqAtom::Group(parts)
@@ -629,10 +639,10 @@ impl Lowerer<'_> {
             true => SlotKind::Optional,
             false => SlotKind::Required,
         };
-        let domain = self.word_domain(&hole.ty, Some(&name), scope);
+        let domain = self.word_domain(&hole.shape, Some(&name), scope);
         let slot = Slot {
             post_terminator: after_terminator,
-            cwd: self.names_cwd(&hole.ty),
+            cwd: self.names_cwd(&hole.shape),
             ..Slot::valued(name, kind)
         };
         reading.push(slot, domain)
@@ -659,7 +669,7 @@ impl Lowerer<'_> {
         if !description.is_empty() {
             slot.description = Some(description.clone());
         }
-        let domain = if rests.len() > 1 || self.is_sequence(&first.ty) {
+        let domain = if rests.len() > 1 || self.is_sequence(&first.shape) {
             let atoms = (rests.iter())
                 .map(|(hole, _)| self.rest_atom(hole, scope))
                 .collect();
@@ -669,8 +679,8 @@ impl Lowerer<'_> {
                 granularity: Granularity::Words,
             })
         } else {
-            (self.word_domain(&first.ty, Some(&name), scope))
-                .map(|domain| remote(domain, &first.ty, reading))
+            (self.word_domain(&first.shape, Some(&name), scope))
+                .map(|domain| remote(domain, &first.shape, reading))
         };
         reading.push(slot, domain);
     }
@@ -680,71 +690,94 @@ impl Lowerer<'_> {
     /// one word each. An inline sequence without flags or rests is the characters of each
     /// word (`...env: [name: string@env "=" text]` reads `A=1 B=2`).
     fn rest_atom(&mut self, hole: &Hole, scope: &Scope) -> SeqAtom {
-        if let TypeKind::Alias(id) = &hole.ty.kind
+        let inner = hole.shape.strip_completion();
+        if let SyntaxShape::TypeRef(id) = inner
             && let Some(rule) = self.alias_rule(*id)
         {
             return SeqAtom::star(SeqAtom::TypeRef(rule));
         }
-        match &hole.ty.kind {
-            TypeKind::Sequence(sequence) if reads_one_word(sequence) => {
-                SeqAtom::star(self.word_hole(hole_name(hole), &hole.ty, scope))
+        match inner {
+            SyntaxShape::Sequence(sequence) if reads_one_word(sequence) => {
+                SeqAtom::star(self.word_hole(hole_name(hole), &hole.shape, scope))
             }
-            TypeKind::Sequence(sequence) => SeqAtom::star(self.sequence_atom(sequence, scope)),
-            _ => SeqAtom::star(self.word_hole(hole_name(hole), &hole.ty, scope)),
+            SyntaxShape::Sequence(sequence) => SeqAtom::star(self.sequence_atom(sequence, scope)),
+            _ => SeqAtom::star(self.word_hole(hole_name(hole), &hole.shape, scope)),
         }
     }
 
-    /// Whether `ty` reads a sequence (the characters of a word, or the words of a rest).
-    fn is_sequence(&self, ty: &TypeExpr) -> bool {
-        match &ty.kind {
-            TypeKind::Alias(id) => self.working_set.get_type_alias(*id).sequence.is_some(),
-            TypeKind::Sequence(_) | TypeKind::Record(_) => true,
-            TypeKind::List(inner) => !matches!(inner.kind, TypeKind::Command(_)),
-            TypeKind::Shape(_) | TypeKind::Builtin(_) | TypeKind::Command(_) => false,
+    /// Whether `shape` reads a sequence (the characters of a word, or the words of a rest).
+    fn is_sequence(&self, shape: &SyntaxShape) -> bool {
+        let mut seen = Vec::new();
+        self.is_sequence_inner(shape, &mut seen)
+    }
+
+    fn is_sequence_inner(&self, shape: &SyntaxShape, seen: &mut Vec<TypeAliasId>) -> bool {
+        match shape.strip_completion() {
+            SyntaxShape::TypeRef(id) => {
+                if seen.contains(id) {
+                    return true;
+                }
+                seen.push(*id);
+                self.is_sequence_inner(&self.working_set.get_type_alias(*id).shape, seen)
+            }
+            SyntaxShape::Sequence(_) => true,
+            SyntaxShape::Record(fields) => !fields.is_empty(),
+            SyntaxShape::List(inner) => {
+                !matches!(inner.strip_completion(), SyntaxShape::ExternArgv(_))
+                    && !matches!(inner.as_ref(), SyntaxShape::Any)
+            }
+            _ => false,
         }
     }
 
-    /// What a word slot of type `ty` offers: its sequence read as characters, or its source.
+    /// What a word slot of type `shape` offers: its sequence read as characters, or its source.
     /// `key` is what the slot binds by; a positional's name also names the items of its list
     /// (`hosts: list<string>`), a flag's does not (`-u: list<string@procs.user>` holds users).
-    fn word_domain(&mut self, ty: &TypeExpr, key: Option<&str>, scope: &Scope) -> Option<Domain> {
-        self.slot_domain(ty, key, key, scope)
+    fn word_domain(
+        &mut self,
+        shape: &SyntaxShape,
+        key: Option<&str>,
+        scope: &Scope,
+    ) -> Option<Domain> {
+        self.slot_domain(shape, key, key, scope)
     }
 
     fn slot_domain(
         &mut self,
-        ty: &TypeExpr,
+        shape: &SyntaxShape,
         name: Option<&str>,
         key: Option<&str>,
         scope: &Scope,
     ) -> Option<Domain> {
-        match &ty.kind {
-            TypeKind::List(inner) if let TypeKind::Command(command) = &inner.kind => {
+        match shape.strip_completion() {
+            SyntaxShape::List(inner)
+                if let SyntaxShape::ExternArgv(command) = inner.strip_completion() =>
+            {
                 Some(Domain::ArgvOf {
                     command: command.clone(),
                     split: ",".into(),
                 })
             }
-            TypeKind::Builtin(_) => Some(Domain::Text),
-            _ if self.is_sequence(ty) => {
-                let id = self.rule_of(ty, name, scope);
+            SyntaxShape::SequenceBuiltin(_) => Some(Domain::Text),
+            _ if self.is_sequence(shape) => {
+                let id = self.rule_of(shape, name, scope);
                 Some(Domain::Sequence {
                     id,
                     granularity: Granularity::Chars,
                 })
             }
-            _ => self.source(ty, key, scope),
+            _ => self.source(shape, key, scope),
         }
     }
 
     /// The rule a sequence-reading type is lowered to.
-    fn rule_of(&mut self, ty: &TypeExpr, name: Option<&str>, scope: &Scope) -> SeqId {
-        if let TypeKind::Alias(id) = &ty.kind
+    fn rule_of(&mut self, shape: &SyntaxShape, name: Option<&str>, scope: &Scope) -> SeqId {
+        if let SyntaxShape::TypeRef(id) = shape.strip_completion()
             && let Some(rule) = self.alias_rule(*id)
         {
             return rule;
         }
-        let atom = self.hole_atom(name, ty, scope);
+        let atom = self.hole_atom(name, shape, scope);
         self.grammar.anonymous(atom)
     }
 
@@ -754,7 +787,9 @@ impl Lowerer<'_> {
             return Some(*rule);
         }
         let alias = self.working_set.get_type_alias(id);
-        alias.sequence.as_ref()?;
+        if !self.is_sequence(&alias.shape) {
+            return None;
+        }
         let name = match self.grammar.find(&alias.name) {
             Some(_) => format!("{}#{}", alias.name, id.get()),
             None => alias.name.clone(),
@@ -768,12 +803,18 @@ impl Lowerer<'_> {
     /// Define every type declared, and those their bodies reach.
     fn define_pending(&mut self) {
         while let Some(id) = self.pending.pop() {
-            let alias = self.working_set.get_type_alias(id);
-            let Some(sequence) = alias.sequence.clone() else {
-                continue;
+            let shape = self.working_set.get_type_alias(id).shape.clone();
+            let mut body = match &shape {
+                SyntaxShape::Sequence(sequence) => {
+                    let scope = Scope::of_sequence(sequence);
+                    self.sequence_atom(sequence, &scope)
+                }
+                other => {
+                    let mut scope = Scope::default();
+                    scope.shape(other);
+                    self.hole_atom(None, other, &scope)
+                }
             };
-            let scope = Scope::of_sequence(&sequence);
-            let mut body = self.sequence_atom(&sequence, &scope);
             if let Some(sections) = self.scoped.get(&id) {
                 body = self.with_scoped_sections(body, sections);
             }
@@ -878,9 +919,9 @@ impl Lowerer<'_> {
         match &element.kind {
             ElementKind::Literal(text) => SeqAtom::lit(text.clone()),
             ElementKind::Hole(hole) if hole.rest => {
-                SeqAtom::star(self.word_hole(hole_name(hole), &hole.ty, scope))
+                SeqAtom::star(self.word_hole(hole_name(hole), &hole.shape, scope))
             }
-            ElementKind::Hole(hole) => self.hole_atom(hole_name(hole), &hole.ty, scope),
+            ElementKind::Hole(hole) => self.hole_atom(hole_name(hole), &hole.shape, scope),
             ElementKind::Flag(flag) => self.flag_atom(flag, &element.description, scope),
             ElementKind::Group(group) => {
                 let inner = self.sequence_atom(&group.body, scope);
@@ -907,10 +948,12 @@ impl Lowerer<'_> {
             FlagValue::Switch | FlagValue::Glued { .. } => {}
             // `-exec: string@(command --until [";" "+"])`: a command and its arguments, every
             // word of them the command's, up to one of the words that end it.
-            FlagValue::Value(TypeExpr {
-                completion: Some(Completion::Delegation(Delegation::Command { until, lazy, .. })),
-                ..
-            }) if !until.is_empty() => {
+            FlagValue::Value(ty)
+                if let Some(Completion::Delegation(Delegation::Command {
+                    until, lazy, ..
+                })) = ty.item.completion().map(|c| &c.item)
+                    && !until.is_empty() =>
+            {
                 let command = SeqHole::new(Some(&key), Lexeme::Free).offering(Domain::Command {
                     until: Vec::new(),
                     lazy: *lazy,
@@ -925,15 +968,15 @@ impl Lowerer<'_> {
                 after.push(SeqAtom::Alt(ends));
             }
             FlagValue::Value(ty) => {
-                let atom = self.word_hole(Some(&key), ty, scope);
+                let atom = self.word_hole(Some(&key), &ty.item, scope);
                 value = Some(self.hole_id(atom));
             }
             FlagValue::Variadic(ty) => {
-                after.push(SeqAtom::star(self.word_hole(Some(&key), ty, scope)));
+                after.push(SeqAtom::star(self.word_hole(Some(&key), &ty.item, scope)));
             }
             FlagValue::Words(holes) => {
                 for hole in holes {
-                    after.push(self.word_hole(hole_name(hole), &hole.ty, scope));
+                    after.push(self.word_hole(hole_name(hole), &hole.shape, scope));
                 }
             }
         }
@@ -967,11 +1010,11 @@ impl Lowerer<'_> {
     }
 
     /// A hole that is one word among words: a sequence type's word is read by its rule.
-    fn word_hole(&mut self, name: Option<&str>, ty: &TypeExpr, scope: &Scope) -> SeqAtom {
-        if !self.is_sequence(ty) {
-            return self.hole_atom(name, ty, scope);
+    fn word_hole(&mut self, name: Option<&str>, shape: &SyntaxShape, scope: &Scope) -> SeqAtom {
+        if !self.is_sequence(shape) {
+            return self.hole_atom(name, shape, scope);
         }
-        let rule = self.rule_of(ty, name, scope);
+        let rule = self.rule_of(shape, name, scope);
         SeqAtom::Hole(self.grammar.add_hole(SeqHole::new(name, Lexeme::Seq(rule))))
     }
 
@@ -995,38 +1038,40 @@ impl Lowerer<'_> {
         SeqAtom::Hole(self.grammar.add_hole(SeqHole::new(name, Lexeme::Seq(rule))))
     }
 
-    /// A hole of type `ty` inside a sequence.
-    fn hole_atom(&mut self, name: Option<&str>, ty: &TypeExpr, scope: &Scope) -> SeqAtom {
-        match &ty.kind {
-            TypeKind::Builtin(builtin) => match (name, builtin) {
+    /// A hole of type `shape` inside a sequence.
+    fn hole_atom(&mut self, name: Option<&str>, shape: &SyntaxShape, scope: &Scope) -> SeqAtom {
+        match shape.strip_completion() {
+            SyntaxShape::SequenceBuiltin(builtin) => match (name, builtin) {
                 (None, SequenceBuiltin::Ws) => SeqAtom::Ws,
                 (None, SequenceBuiltin::Text) => SeqAtom::Text,
                 (_, SequenceBuiltin::Quoted) => self.named(name, SeqAtom::Quoted),
                 (Some(_), _) => {
                     let mut hole = SeqHole::new(name, Lexeme::Free);
-                    hole.domain = self.source(ty, name, scope);
+                    hole.domain = self.source(shape, name, scope);
                     SeqAtom::Hole(self.grammar.add_hole(hole))
                 }
             },
-            TypeKind::Alias(id) if let Some(rule) = self.alias_rule(*id) => match name {
+            SyntaxShape::TypeRef(id) if let Some(rule) = self.alias_rule(*id) => match name {
                 Some(_) => {
                     SeqAtom::Hole(self.grammar.add_hole(SeqHole::new(name, Lexeme::Seq(rule))))
                 }
                 None => SeqAtom::TypeRef(rule),
             },
-            TypeKind::Sequence(sequence) => {
+            SyntaxShape::Sequence(sequence) => {
                 let atom = self.sequence_atom(sequence, scope);
                 self.named(name, atom)
             }
             // `list<ld>`: the comma-separated words are `ld`'s command line.
-            TypeKind::List(inner) if let TypeKind::Command(command) = &inner.kind => {
+            SyntaxShape::List(inner)
+                if let SyntaxShape::ExternArgv(command) = inner.strip_completion() =>
+            {
                 self.argv_of(name, command)
             }
-            TypeKind::Command(command) => self.argv_of(name, command),
+            SyntaxShape::ExternArgv(command) => self.argv_of(name, command),
             // `a,b,c`: each item binds by the list's name, or its source's column. An item of a
             // sequence type is a hole read by its rule, so that its holes join within the item
             // (`bob@staging,alice@⌶` offers alice's hosts).
-            TypeKind::List(inner) => {
+            SyntaxShape::List(inner) if !matches!(inner.as_ref(), SyntaxShape::Any) => {
                 let item = match self.is_sequence(inner) {
                     true => {
                         let rule = self.rule_of(inner, name, scope);
@@ -1039,19 +1084,18 @@ impl Lowerer<'_> {
                 SeqAtom::Group(vec![item, SeqAtom::star(more)])
             }
             // `k=v`: one of the fields, its value binding by its key.
-            TypeKind::Record(fields) => {
+            SyntaxShape::Record(fields) if !fields.is_empty() => {
                 let pairs = (fields.iter())
-                    .map(|field| {
-                        let key = &field.key.item;
-                        let value = self.hole_atom(Some(key), &field.ty, scope);
+                    .map(|(key, field_shape)| {
+                        let value = self.hole_atom(Some(key), field_shape, scope);
                         SeqAtom::Group(vec![SeqAtom::lit(format!("{key}=")), value])
                     })
                     .collect();
                 self.named(name, SeqAtom::Alt(pairs))
             }
-            TypeKind::Shape(_) | TypeKind::Alias(_) => {
-                let (shape, completion) = self.shape_and_completion(ty);
-                let lexeme = match (&completion, &shape) {
+            _ => {
+                let (base_shape, completion) = self.shape_and_completion(shape);
+                let lexeme = match (&completion, &base_shape) {
                     (Some(Completion::List(words)), _) => Lexeme::OneOf(list_words(words)),
                     (_, SyntaxShape::Int) => Lexeme::Int,
                     (_, SyntaxShape::Boolean) => Lexeme::OneOf(vec!["true".into(), "false".into()]),
@@ -1059,7 +1103,7 @@ impl Lowerer<'_> {
                 };
                 let mut hole = SeqHole::new(name, lexeme);
                 if !matches!(completion, Some(Completion::List(_))) {
-                    hole.domain = self.source(ty, name, scope);
+                    hole.domain = self.source(shape, name, scope);
                 }
                 SeqAtom::Hole(self.grammar.add_hole(hole))
             }
@@ -1076,26 +1120,38 @@ impl Lowerer<'_> {
     }
 
     /// The shape and completion of an ordinary type: its own, or those of the alias it names.
-    fn shape_and_completion(&self, ty: &TypeExpr) -> (SyntaxShape, Option<Completion>) {
-        match &ty.kind {
-            TypeKind::Alias(id) => {
-                let alias = self.working_set.get_type_alias(*id);
-                let completion = ty.completion.clone().or_else(|| alias.completion.clone());
-                (alias.shape.clone(), completion)
+    fn shape_and_completion(&self, shape: &SyntaxShape) -> (SyntaxShape, Option<Completion>) {
+        let mut current = shape;
+        let mut completion: Option<Completion> = None;
+        let mut seen = Vec::new();
+        loop {
+            match current {
+                SyntaxShape::WithCompletion(inner, comp) => {
+                    if completion.is_none() {
+                        completion = Some(comp.item.clone());
+                    }
+                    current = inner;
+                }
+                SyntaxShape::TypeRef(id) => {
+                    if seen.contains(id) {
+                        return (SyntaxShape::String, completion);
+                    }
+                    seen.push(*id);
+                    current = &self.working_set.get_type_alias(*id).shape;
+                }
+                other => return (other.clone(), completion),
             }
-            TypeKind::Shape(shape) => (shape.clone(), ty.completion.clone()),
-            _ => (SyntaxShape::String, ty.completion.clone()),
         }
     }
 
     /// What an ordinary type offers: its `@source`, else what its shape implies (paths,
     /// directories, booleans).
-    fn source(&mut self, ty: &TypeExpr, key: Option<&str>, scope: &Scope) -> Option<Domain> {
-        let (shape, completion) = self.shape_and_completion(ty);
+    fn source(&mut self, shape: &SyntaxShape, key: Option<&str>, scope: &Scope) -> Option<Domain> {
+        let (base_shape, completion) = self.shape_and_completion(shape);
         if let Some(completion) = completion {
             return self.completion_domain(&completion, key, scope);
         }
-        match shape {
+        match base_shape {
             SyntaxShape::Filepath | SyntaxShape::GlobPattern => Some(Domain::Path),
             SyntaxShape::Directory => Some(Domain::Dir),
             SyntaxShape::Boolean => Some(Domain::Words(vec![
@@ -1208,11 +1264,11 @@ impl Lowerer<'_> {
             .collect()
     }
 
-    /// Whether a value of `ty` names the directory the rest of the call works in
+    /// Whether a value of `shape` names the directory the rest of the call works in
     /// (`-C: directory@cwd`).
-    fn names_cwd(&self, ty: &TypeExpr) -> bool {
+    fn names_cwd(&self, shape: &SyntaxShape) -> bool {
         matches!(
-            self.shape_and_completion(ty).1,
+            self.shape_and_completion(shape).1,
             Some(Completion::Table(source)) if matches!(source.table, TableRef::Builtin(BuiltinTable::Cwd))
         )
     }
@@ -1225,8 +1281,8 @@ impl Lowerer<'_> {
 
 /// `...command: string@(remote destination)`: the command runs in the world the slot named
 /// `destination` points to.
-fn remote(domain: Domain, ty: &TypeExpr, reading: &Reading) -> Domain {
-    match (&ty.completion, domain) {
+fn remote(domain: Domain, shape: &SyntaxShape, reading: &Reading) -> Domain {
+    match (shape.completion().map(|c| &c.item), domain) {
         (
             Some(Completion::Delegation(Delegation::Remote {
                 destination: Some(destination),

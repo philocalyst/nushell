@@ -11,8 +11,6 @@ use std::fmt::{Display, Formatter, Result};
 
 mod sequence;
 
-pub use sequence::written_type;
-
 #[derive(Debug, Eq, PartialEq, Ord, Clone, PartialOrd)]
 pub enum FlatShape {
     Binary,
@@ -631,24 +629,21 @@ fn flatten_expression_into(
         }
         Expr::Keyword(kw) => {
             output.push((kw.span, FlatShape::Keyword));
-            // The right-hand side of a `type` written in the completion language.
-            let written = matches!(kw.expr.expr, Expr::String(_))
-                .then(|| sequence::written_type(working_set, kw.expr.span))
-                .flatten();
-            match written {
-                Some(written) => output.extend(sequence::type_definition(
-                    working_set,
-                    &written,
-                    kw.expr.span,
-                )),
-                None => flatten_expression_into(working_set, &kw.expr, output),
-            }
+            flatten_expression_into(working_set, &kw.expr, output);
         }
         Expr::Operator(_) => output.push((expr.span, FlatShape::Operator)),
         Expr::Signature(signature) => match &signature.extern_meta {
             Some(meta) => output.extend(sequence::extern_body(working_set, meta, expr.span)),
             None => output.push((expr.span, FlatShape::Signature)),
         },
+        Expr::TypeAlias(id) => {
+            let shape = &working_set.get_type_alias(*id).shape;
+            if shape.has_completion_syntax() {
+                output.extend(sequence::type_definition(working_set, shape, expr.span));
+            } else {
+                output.push((expr.span, FlatShape::String));
+            }
+        }
         Expr::String(_) => output.push((expr.span, FlatShape::String)),
         Expr::RawString(_) => output.push((expr.span, FlatShape::RawString)),
         Expr::Table(table) => {

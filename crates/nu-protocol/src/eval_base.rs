@@ -362,6 +362,7 @@ pub trait Eval {
             | Expr::AssignmentPattern(_) // and by assignments
             | Expr::ImportPattern(_)
             | Expr::Signature(_)
+            | Expr::TypeAlias(_)
             | Expr::Operator(_)
             | Expr::Garbage => Self::unreachable(state, expr),
         }

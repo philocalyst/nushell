@@ -4,7 +4,7 @@ use nu_parser::parse;
 use nu_protocol::{
     BuiltinTable, Completion, Delegation, Element, ElementKind, ExternMeta, FlagSpec, FlagValue,
     Hole, LedgerOp, ParseError, RefreshPolicy, Repeat, RoutePart, Sequence, SequenceBuiltin,
-    Signature, Span, SpellingPart, SyntaxShape, TableRef, TypeExpr, TypeKind,
+    Signature, Span, SpellingPart, SyntaxShape, TableRef,
     engine::{EngineState, StateWorkingSet},
 };
 use std::time::Duration;
@@ -65,18 +65,23 @@ fn alias_sequence(engine_state: &EngineState, name: &str) -> Sequence {
     let id = engine_state
         .find_type_alias(name.as_bytes(), &[])
         .unwrap_or_else(|| panic!("no type `{name}`"));
-    let alias = engine_state.get_type_alias(id);
-    alias
-        .sequence
-        .as_deref()
-        .cloned()
-        .expect("a sequence alias")
+    match &engine_state.get_type_alias(id).shape {
+        SyntaxShape::Sequence(seq) => (**seq).clone(),
+        other => panic!("expected a sequence alias for `{name}`, got {other:?}"),
+    }
 }
 
-fn alias_name(engine_state: &EngineState, ty: &TypeExpr) -> String {
-    match ty.kind {
-        TypeKind::Alias(id) => engine_state.get_type_alias(id).name.clone(),
-        ref other => panic!("expected an alias, got {other:?}"),
+fn alias_shape(engine_state: &EngineState, name: &str) -> SyntaxShape {
+    let id = engine_state
+        .find_type_alias(name.as_bytes(), &[])
+        .unwrap_or_else(|| panic!("no type `{name}`"));
+    engine_state.get_type_alias(id).shape.clone()
+}
+
+fn alias_name(engine_state: &EngineState, shape: &SyntaxShape) -> String {
+    match shape.strip_completion() {
+        SyntaxShape::TypeRef(id) => engine_state.get_type_alias(*id).name.clone(),
+        other => panic!("expected an alias, got {other:?}"),
     }
 }
 
@@ -140,39 +145,46 @@ fn ssh_reads_its_destination_through_a_type() {
     let body = &meta(&ssh).body;
 
     let destination = hole(&body[0]);
-    assert_eq!(alias_name(&engine_state, &destination.ty), "ssh-target");
+    assert_eq!(alias_name(&engine_state, &destination.shape), "ssh-target");
     assert_eq!(ssh.required_positional[0].shape, SyntaxShape::String);
 
     let jump = flag(&body[1]);
     assert_eq!(jump.text(), "-J");
-    let FlagValue::Value(TypeExpr {
-        kind: TypeKind::List(inner),
-        ..
-    }) = &jump.value
-    else {
+    let FlagValue::Value(jump_ty) = &jump.value else {
         panic!("expected list<ssh-target>, got {:?}", jump.value);
+    };
+    let SyntaxShape::List(inner) = &jump_ty.item else {
+        panic!("expected list<ssh-target>, got {:?}", jump_ty.item);
     };
     assert_eq!(alias_name(&engine_state, inner), "ssh-target");
 
     let options = flag(&body[2]);
     assert!(options.repeatable.is_some());
-    let FlagValue::Value(TypeExpr {
-        kind: TypeKind::Record(fields),
-        ..
-    }) = &options.value
-    else {
+    let FlagValue::Value(opt_ty) = &options.value else {
         panic!("expected a record");
     };
-    let keys: Vec<_> = fields.iter().map(|field| field.key.item.as_str()).collect();
+    let SyntaxShape::Record(fields) = &opt_ty.item else {
+        panic!("expected a record, got {:?}", opt_ty.item);
+    };
+    let keys: Vec<_> = fields.iter().map(|(key, _)| key.as_str()).collect();
     assert_eq!(keys, ["ControlMaster", "Compression", "IdentityFile"]);
-    assert!(matches!(fields[0].ty.completion, Some(Completion::List(_))));
+    assert!(matches!(
+        fields
+            .iter()
+            .next()
+            .expect("field")
+            .1
+            .completion()
+            .map(|c| &c.item),
+        Some(Completion::List(_))
+    ));
 
     assert!(flag(&body[3]).repeatable.is_some());
     assert!(matches!(flag(&body[5]).value, FlagValue::Switch));
     let command = hole(&body[6]);
     assert!(command.rest);
     assert!(matches!(
-        &command.ty.completion,
+        command.shape.completion().map(|c| &c.item),
         Some(Completion::Delegation(Delegation::Remote { destination: Some(name) })) if name.item == "destination"
     ));
 
@@ -192,12 +204,10 @@ fn ssh_reads_its_destination_through_a_type() {
     let user_hole = hole(&user.body.branches[0].elements[0]);
     let name = user_hole.name.as_ref().expect("named");
     assert_eq!(text(&engine_state, name.span), "user");
-    assert_eq!(text(&engine_state, user_hole.ty.span), "string");
-    assert_eq!(
-        text(&engine_state, user_hole.ty.completion_span.expect("source")),
-        "@ssh-hosts.user"
-    );
-    let Some(Completion::Table(source)) = &user_hole.ty.completion else {
+    assert_eq!(text(&engine_state, user_hole.shape_span), "string");
+    let completion = user_hole.shape.completion().expect("source");
+    assert_eq!(text(&engine_state, completion.span), "@ssh-hosts.user");
+    let Completion::Table(source) = &completion.item else {
         panic!("expected a table source");
     };
     assert!(matches!(source.table, TableRef::Provider(_)));
@@ -221,7 +231,7 @@ fn unnamed_hole_joins_by_its_column() {
     let FlagValue::Value(ty) = &flag(&meta(&ps).body[0]).value else {
         panic!("expected a value");
     };
-    assert_eq!(ty.column(), Some("user"));
+    assert_eq!(ty.item.table_column(), Some("user"));
 }
 
 #[test]
@@ -243,24 +253,27 @@ fn types_refer_to_each_other_in_any_order() {
     assert_eq!(group.repeat, Repeat::ZeroOrMore);
     assert_eq!(group.body.branches.len(), 2);
     assert!(matches!(
-        hole(&group.body.branches[0].elements[0]).ty.kind,
-        TypeKind::Builtin(SequenceBuiltin::Text)
+        hole(&group.body.branches[0].elements[0]).shape,
+        SyntaxShape::SequenceBuiltin(SequenceBuiltin::Text)
     ));
     let expr = &group.body.branches[1].elements[1];
-    assert_eq!(alias_name(&engine_state, &hole(expr).ty), "tmux-expr");
+    assert_eq!(alias_name(&engine_state, &hole(expr).shape), "tmux-expr");
 
     let expr = alias_sequence(&engine_state, "tmux-expr");
     assert_eq!(expr.branches.len(), 3);
     assert!(matches!(
-        hole(&expr.branches[0].elements[0]).ty.completion,
+        hole(&expr.branches[0].elements[0])
+            .shape
+            .completion()
+            .map(|c| &c.item),
         Some(Completion::Command(_))
     ));
     assert_eq!(
-        alias_name(&engine_state, &hole(&expr.branches[1].elements[1]).ty),
+        alias_name(&engine_state, &hole(&expr.branches[1].elements[1]).shape),
         "tmux-expr"
     );
     assert_eq!(
-        alias_name(&engine_state, &hole(&expr.branches[1].elements[3]).ty),
+        alias_name(&engine_state, &hole(&expr.branches[1].elements[3]).shape),
         "tmux-format"
     );
 }
@@ -281,18 +294,15 @@ fn types_hold_flags_and_delegations() {
     assert_eq!(name.text(), "-name");
     assert!(matches!(
         &name.value,
-        FlagValue::Value(TypeExpr {
-            kind: TypeKind::Shape(SyntaxShape::GlobPattern),
-            ..
-        })
+        FlagValue::Value(ty) if ty.item == SyntaxShape::GlobPattern
     ));
     let exec = flag(&term.branches[5].elements[0]);
     let FlagValue::Value(ty) = &exec.value else {
         panic!("expected a value");
     };
     assert_eq!(
-        ty.completion,
-        Some(Completion::Delegation(Delegation::Command {
+        ty.item.completion().map(|c| &c.item),
+        Some(&Completion::Delegation(Delegation::Command {
             until: vec![";".into(), "+".into()],
             repeat: false,
             lazy: false,
@@ -401,7 +411,7 @@ fn groups_carry_their_cardinality() {
     let body = &meta(&switch).body;
     let branch = hole(&body[0]);
     assert!(branch.optional);
-    let Some(Completion::Table(source)) = &branch.ty.completion else {
+    let Some(Completion::Table(source)) = branch.shape.completion().map(|c| &c.item) else {
         panic!("expected a table");
     };
     assert_eq!(source.fixed[0].column.item, "kind");
@@ -450,7 +460,7 @@ fn sources_of_every_kind() {
     );
     let cc = signature(&engine_state, "cc");
     let completion = |index: usize| match &flag(&meta(&cc).body[index]).value {
-        FlagValue::Value(ty) => ty.completion.clone(),
+        FlagValue::Value(ty) => ty.item.completion().map(|c| c.item.clone()),
         other => panic!("expected a value, got {other:?}"),
     };
     let Some(Completion::Table(codecs)) = completion(0) else {
@@ -495,10 +505,10 @@ fn sources_of_every_kind() {
         Some(Completion::Table(table)) if table.table == TableRef::Builtin(BuiltinTable::None)
     ));
     let wl = flag(&meta(&cc).body[10]);
-    let TypeKind::List(inner) = &wl.value_hole().expect("a glued list").ty.kind else {
+    let SyntaxShape::List(inner) = &wl.value_hole().expect("a glued list").shape else {
         panic!("expected list<ld>");
     };
-    assert_eq!(inner.kind, TypeKind::Command("ld".into()));
+    assert_eq!(**inner, SyntaxShape::ExternArgv("ld".into()));
 }
 
 #[test]
@@ -591,7 +601,7 @@ fn a_route_hole_may_fix_columns() {
     let RoutePart::Hole(branch) = &meta(&checkout).route[2] else {
         panic!("expected a hole");
     };
-    let Some(Completion::Table(source)) = &branch.ty.completion else {
+    let Some(Completion::Table(source)) = branch.shape.completion().map(|c| &c.item) else {
         panic!("expected a table source");
     };
     assert_eq!(source.fixed[0].column.item, "kind");
@@ -898,8 +908,8 @@ fn a_spelling_hole_is_the_value_unless_it_has_a_type() {
     let include = flag(&body[0]);
     assert_eq!(include.value, FlagValue::Glued { hole: 1 });
     let dir = include.value_hole().expect("the value's hole");
-    assert_eq!(dir.ty.kind, TypeKind::Shape(SyntaxShape::Directory));
-    assert_eq!(text(&engine_state, dir.ty.span), "directory");
+    assert_eq!(dir.shape, SyntaxShape::Directory);
+    assert_eq!(text(&engine_state, dir.shape_span), "directory");
 
     let codec = flag(&body[1]);
     assert!(codec.repeatable.is_some());
@@ -907,12 +917,15 @@ fn a_spelling_hole_is_the_value_unless_it_has_a_type() {
     let SpellingPart::Hole(stream) = &codec.spelling[1] else {
         panic!("expected a hole");
     };
-    assert_eq!(text(&engine_state, stream.ty.span), "string");
-    assert!(matches!(stream.ty.completion, Some(Completion::List(_))));
+    assert_eq!(text(&engine_state, stream.shape_span), "string");
+    assert!(matches!(
+        stream.shape.completion().map(|c| &c.item),
+        Some(Completion::List(_))
+    ));
     let FlagValue::Value(value) = &codec.value else {
         panic!("expected a next-word value, got {:?}", codec.value);
     };
-    assert_eq!(value.column(), Some("codec"));
+    assert_eq!(value.item.table_column(), Some("codec"));
     // (`parse_ok`: `stream` in the spelling binds the provider's `--stream`.)
 
     let reported = errors("extern x [-I<dir>]");
@@ -948,18 +961,17 @@ fn list_and_record_types_keep_their_shape_for_def() {
         extern ssh [-J: hops, -H: my_hosts]
         "#,
     );
-    let hops = alias_sequence(&engine_state, "hops");
-    let TypeKind::List(inner) = &hole(&hops.branches[0].elements[0]).ty.kind else {
+    let SyntaxShape::List(inner) = alias_shape(&engine_state, "hops") else {
         panic!("expected list<ssh-target>");
     };
-    assert_eq!(alias_name(&engine_state, inner), "ssh-target");
-    alias_sequence(&engine_state, "my_hosts");
+    assert_eq!(alias_name(&engine_state, &inner), "ssh-target");
+    assert!(alias_shape(&engine_state, "my_hosts").has_completion_syntax());
     let quoted = engine_state
         .find_type_alias(b"quoted", &[])
         .map(|id| engine_state.get_type_alias(id))
         .expect("quoted");
     assert!(
-        quoted.sequence.is_none(),
+        !quoted.shape.has_completion_syntax(),
         "`@` and `|` in quotes don't count"
     );
 
@@ -1030,15 +1042,18 @@ fn sources_and_commands_may_be_defined_later() {
     let engine_state = parse_ok(source);
     let cc = signature(&engine_state, "cc");
     let wl = flag(&meta(&cc).body[0]);
-    let TypeKind::List(inner) = &wl.value_hole().expect("glued").ty.kind else {
+    let SyntaxShape::List(inner) = &wl.value_hole().expect("glued").shape else {
         panic!("expected list<ld>");
     };
-    assert_eq!(inner.kind, TypeKind::Command("ld".into()));
+    assert_eq!(**inner, SyntaxShape::ExternArgv("ld".into()));
     assert!(meta(&signature(&engine_state, "git")).expand.is_some());
     let FlagValue::Value(provider) = &flag(&meta(&cc).body[2]).value else {
         panic!("expected a value");
     };
-    assert!(matches!(&provider.completion, Some(Completion::Table(_))));
+    assert!(matches!(
+        provider.item.completion().map(|c| &c.item),
+        Some(Completion::Table(_))
+    ));
 
     // The same in a module, with its exports.
     let module = format!(
@@ -1086,14 +1101,13 @@ fn types_declared_below_are_sequences_already() {
         panic!("expected a type-scoped section: {:?}", meta(&section).route);
     };
     assert_eq!(engine_state.get_type_alias(scope.item).name, "ff-output");
-    let hops = alias_sequence(&engine_state, "hops");
-    let ElementKind::Hole(hole) = &hops.branches[0].elements[0].kind else {
-        panic!("expected a hole");
+    let SyntaxShape::List(inner) = alias_shape(&engine_state, "hops") else {
+        panic!(
+            "expected a list, got {:?}",
+            alias_shape(&engine_state, "hops")
+        );
     };
-    let TypeKind::List(inner) = &hole.ty.kind else {
-        panic!("expected a list, got {:?}", hole.ty.kind);
-    };
-    assert_eq!(alias_name(&engine_state, inner), "ssh-target");
+    assert_eq!(alias_name(&engine_state, &inner), "ssh-target");
 }
 
 /// A line being written ends inside brackets: they are reported unclosed, and what they hold is
@@ -1120,7 +1134,11 @@ fn unclosed_brackets_are_read_to_the_end() {
         "{errors:#?}"
     );
     let signature = signature(&engine_state, "tool");
-    let Some(Completion::Table(table)) = &hole(&meta(&signature).body[0]).ty.completion else {
+    let Some(Completion::Table(table)) = hole(&meta(&signature).body[0])
+        .shape
+        .completion()
+        .map(|c| &c.item)
+    else {
         panic!("expected a table source");
     };
     assert_eq!(table.fixed[0].value.item, "b");

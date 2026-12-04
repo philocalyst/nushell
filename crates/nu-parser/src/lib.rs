@@ -32,7 +32,6 @@ mod type_check;
 pub use deparse::escape_for_script_arg;
 pub use flatten::{
     FlatShape, flatten_block, flatten_expression, flatten_pipeline, flatten_pipeline_element,
-    written_type,
 };
 pub use known_external::{KnownExternal, StructuredOutput};
 pub use lex::{
@@ -41,8 +40,7 @@ pub use lex::{
 pub use lite_parser::{LiteBlock, LiteCommand, lite_parse};
 pub use nu_protocol::parser_path::*;
 pub use parse_keywords::*;
-pub use parse_sequence::{table_columns, table_named};
-pub use parse_shape_specs::BUILTIN_TYPE_NAMES;
+pub use parse_shape_specs::{BUILTIN_TYPE_NAMES, table_columns, table_named};
 
 pub use parser::{
     DURATION_UNIT_GROUPS, is_math_expression_like, parse, parse_block, parse_expression,

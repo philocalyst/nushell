@@ -681,6 +681,8 @@ pub fn parse_module_block(
         }
     }
 
+    crate::parse_shape_specs::check_block_types(working_set);
+
     working_set.bracket_tables.truncate(bracket_tables);
     working_set.exit_scope();
 

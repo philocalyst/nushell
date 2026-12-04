@@ -1,11 +1,9 @@
 use crate::{
-    lex::lex_signature,
     lite_parser::LiteCommand,
     parse_helpers::garbage_pipeline,
     parse_keywords::find_keyword_decl,
     parse_pipelines::redirecting_builtin_error,
-    parse_sequence::{is_sequence_type, parse_type_definition},
-    parse_shape_specs::{BUILTIN_TYPE_NAMES, parse_shape_name},
+    parse_shape_specs::{BUILTIN_TYPE_NAMES, parse_type_alias_rhs},
     parser::{ArgumentParsingLevel, CallKind, ParsedInternalCall, parse_internal_call},
 };
 
@@ -162,72 +160,22 @@ pub fn parse_type_alias(
         return (garbage_pipeline(working_set, spans), None);
     }
 
-    let mut definition = None;
     let (type_span, shape) = if type_spans.is_empty() {
         working_set.error(ParseError::MissingType(equals_span));
         (Span::point(equals_span.end), SyntaxShape::Any)
-    } else if is_sequence_type(
-        working_set,
-        working_set.get_span_contents(Span::concat(type_spans)),
-    ) {
-        let type_span = Span::concat(type_spans);
-        let parsed = parse_type_definition(working_set, type_span);
-        let shape = parsed.shape.clone();
-        definition = Some(parsed);
-        (type_span, shape)
     } else {
-        // A generic type such as `record<a: int, b: string>` is split into several spans at its
-        // spaces. Join them and read them again as one type, as a `let` annotation does.
         let type_span = Span::concat(type_spans);
-        let type_bytes = working_set.get_span_contents(type_span).to_vec();
-        let (tokens, error) = lex_signature(&type_bytes, type_span.start, &[], b",", true);
-
-        let parsed = match (error, tokens.as_slice()) {
-            (Some(error), _) => {
-                working_set.error(error);
-                None
-            }
-            (None, [token]) => {
-                let bytes = working_set.get_span_contents(token.span).to_vec();
-                let starting_error_count = working_set.parse_errors.len();
-                let parsed = parse_shape_name(working_set, &bytes, token.span);
-                (working_set.parse_errors.len() == starting_error_count).then_some(parsed)
-            }
-            (None, [_, extra, ..]) => {
-                working_set.error(ParseError::ExtraTokens(Span::new(
-                    extra.span.start,
-                    type_span.end,
-                )));
-                None
-            }
-            (None, []) => {
-                working_set.error(ParseError::MissingType(type_span));
-                None
-            }
-        };
-        (type_span, parsed.unwrap_or(SyntaxShape::Any))
+        let shape = parse_type_alias_rhs(working_set, type_span).unwrap_or(SyntaxShape::Any);
+        (type_span, shape)
     };
 
     let statement_span = Span::concat(lite_command.command_parts());
     let alias_name = String::from_utf8_lossy(&name).into_owned();
-    let alias = match definition {
-        Some(definition) => definition.alias(alias_name, call_span),
-        None => TypeAlias::new(alias_name, shape, call_span),
-    };
-    let predeclared = working_set
-        .find_type_alias(&name)
-        .filter(|id| id.get() >= working_set.permanent().num_type_aliases())
-        .filter(|id| working_set.get_type_alias(*id).span == statement_span);
-    let type_alias_id = match predeclared {
-        Some(id) => {
-            *working_set.get_type_alias_mut(id) = alias;
-            id
-        }
-        None => working_set.add_type_alias(alias),
-    };
+    let alias = TypeAlias::new(alias_name, shape, call_span);
+    let type_alias_id = working_set.finish_type_alias(name.clone(), statement_span, alias);
 
-    // Nothing reads these arguments at run time; they are there for `ast`, highlighting and
-    // `--help`, which show the statement as written.
+    // Nothing reads these arguments at run time; they are there for `ast`, highlighting, LSP
+    // and `--help`, which read the alias directly via `Expr::TypeAlias`.
     let mut call = Call::new(head);
     call.decl_id = decl_id;
     call.add_positional(Expression::new(
@@ -236,11 +184,9 @@ pub fn parse_type_alias(
         name_span,
         Type::String,
     ));
-    let type_text = Expression::new(
+    let type_expr = Expression::new(
         working_set,
-        Expr::String(
-            String::from_utf8_lossy(working_set.get_span_contents(type_span)).into_owned(),
-        ),
+        Expr::TypeAlias(type_alias_id),
         type_span,
         Type::String,
     );
@@ -249,7 +195,7 @@ pub fn parse_type_alias(
         Expr::Keyword(Box::new(Keyword {
             keyword: b"=".as_slice().into(),
             span: equals_span,
-            expr: type_text,
+            expr: type_expr,
         })),
         equals_span.merge(type_span),
         Type::String,

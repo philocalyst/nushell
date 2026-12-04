@@ -4,9 +4,7 @@ use lsp_textdocument::FullTextDocument;
 use lsp_types::{SemanticToken, SemanticTokenType, SemanticTokens, SemanticTokensParams};
 use nu_cli::highlight_declared_calls;
 use nu_completion::{Role, highlight::Value};
-use nu_parser::{
-    FlatShape, extern_spec::uses_completion_language, flatten_expression, written_type,
-};
+use nu_parser::{FlatShape, extern_spec::uses_completion_language, flatten_expression};
 use nu_protocol::{
     Span,
     ast::{Block, Call, Expr, Expression, Traverse},
@@ -102,10 +100,13 @@ fn language_call(working_set: &StateWorkingSet, call: &Call) -> Option<Option<Sp
         "type" => call
             .positional_iter()
             .any(|e| match &e.expr {
-                Expr::Keyword(keyword) => {
-                    matches!(keyword.expr.expr, Expr::String(_))
-                        && written_type(working_set, keyword.expr.span).is_some()
-                }
+                Expr::Keyword(keyword) => match &keyword.expr.expr {
+                    Expr::TypeAlias(id) => working_set
+                        .get_type_alias(*id)
+                        .shape
+                        .has_completion_syntax(),
+                    _ => false,
+                },
                 _ => false,
             })
             .then_some(None),

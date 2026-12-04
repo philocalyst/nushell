@@ -4,7 +4,7 @@
 use super::{Candidates, Context, SemanticSuggestion, to_reedline_span};
 use nu_parser::{BUILTIN_TYPE_NAMES, cursor::SpecPart, table_columns, table_named};
 use nu_protocol::{
-    BuiltinTable, SuggestionKind, TableRef, TypeAliasId, Value, engine::CommandType,
+    BuiltinTable, SuggestionKind, SyntaxShape, TableRef, TypeAliasId, Value, engine::CommandType,
 };
 use reedline::Suggestion;
 
@@ -240,9 +240,9 @@ impl<'c> Offer<'c> {
             let id = TypeAliasId::new(id);
             let alias = working_set.get_type_alias(id);
             if working_set.find_type_alias(alias.name.as_bytes()) == Some(id) {
-                let description = match alias.sequence {
-                    Some(_) => "sequence type",
-                    None => "type alias",
+                let description = match &alias.shape {
+                    SyntaxShape::Sequence(_) => "sequence type",
+                    _ => "type alias",
                 };
                 self.push(
                     alias.name.clone(),

@@ -5,7 +5,8 @@ use super::{
     MatchPattern, Operator, Range, Table, ValueWithUnit,
 };
 use crate::{
-    BlockId, ModuleId, OutDest, Signature, Span, VarId, ast::ImportPattern, engine::StateWorkingSet,
+    BlockId, ModuleId, OutDest, Signature, Span, TypeAliasId, VarId, ast::ImportPattern,
+    engine::StateWorkingSet,
 };
 
 /// An [`Expression`] AST node
@@ -56,6 +57,8 @@ pub enum Expr {
     ImportPattern(Box<ImportPattern>),
     Overlay(Option<ModuleId>),
     Signature(Box<Signature>),
+    /// The right-hand side of a `type Name = <type>` statement, pointing directly to the alias.
+    TypeAlias(TypeAliasId),
     StringInterpolation(Vec<Expression>),
     /// The boolean is `true` if the string is quoted.
     GlobInterpolation(Vec<Expression>, bool),
@@ -113,6 +116,7 @@ impl Expr {
             Expr::ImportPattern(_) => "an import pattern",
             Expr::Overlay(_) => "an overlay",
             Expr::Signature(_) => "a signature",
+            Expr::TypeAlias(_) => "a type alias",
             Expr::StringInterpolation(_) => "a string interpolation",
             Expr::GlobInterpolation(_, _) => "a glob interpolation",
             Expr::Nothing => "a nothing",
@@ -176,6 +180,7 @@ impl Expr {
             | Expr::ImportPattern(_)
             | Expr::Overlay(_)
             | Expr::Signature(_)
+            | Expr::TypeAlias(_)
             | Expr::Garbage => {
                 // These should be impossible to pipe to,
                 // but even it is, the pipeline output is not used in any way.

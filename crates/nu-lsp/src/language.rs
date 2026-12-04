@@ -1,11 +1,11 @@
 //! The completion language in the language server: what an `extern` or a `type` written in it
 //! holds at a position, what hovering it says, and where its definition is.
 
-use nu_parser::{table_columns, written_type};
+use nu_parser::table_columns;
 use nu_protocol::{
     Completion, DeclId, Element, ElementKind, ExternMeta, FlagSpec, FlagValue, Hole, Repeat,
-    RoutePart, Sequence, Span, SpellingPart, TableRef, TableSource, TypeAliasId, TypeExpr,
-    TypeKind,
+    RoutePart, Sequence, Span, SpellingPart, SyntaxShape, TableRef, TableSource, TypeAlias,
+    TypeAliasId,
     ast::{Block, Expr, Expression, path_at},
     engine::StateWorkingSet,
 };
@@ -75,14 +75,13 @@ pub(crate) fn part_at(
                 Expr::Keyword(keyword) if keyword.keyword.as_ref() == b"=" => Some(&keyword.expr),
                 _ => None,
             })?;
-            let written = written_type(working_set, rhs.span)?;
-            let elements: Vec<Element> = written
-                .branches
-                .iter()
-                .flat_map(|b| b.elements.clone())
-                .collect();
-            let keys = keys(&elements);
-            sequence_at(&written, at, &keys)
+            let Expr::TypeAlias(id) = rhs.expr else {
+                return None;
+            };
+            let alias = working_set.get_type_alias(id);
+            let mut ks = Vec::new();
+            shape_keys(&alias.shape, &mut ks);
+            shape_at(&alias.shape, rhs.span, at, &ks, None)
         }
         _ => None,
     }
@@ -100,6 +99,27 @@ fn keys(elements: &[Element]) -> Vec<String> {
         });
     }
     keys
+}
+
+fn shape_keys(shape: &SyntaxShape, out: &mut Vec<String>) {
+    match shape {
+        SyntaxShape::Sequence(sequence) => {
+            let elements: Vec<Element> = sequence
+                .branches
+                .iter()
+                .flat_map(|b| b.elements.iter().cloned())
+                .collect();
+            out.extend(keys(&elements));
+        }
+        SyntaxShape::WithCompletion(inner, _) | SyntaxShape::List(inner) => shape_keys(inner, out),
+        SyntaxShape::Record(fields) => {
+            for (key, field_shape) in fields {
+                out.push(key.clone());
+                shape_keys(field_shape, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn sequence_at(sequence: &Sequence, at: usize, keys: &[String]) -> Option<(Part, Span)> {
@@ -122,7 +142,7 @@ fn element_at(element: &Element, at: usize, keys: &[String]) -> Option<(Part, Sp
             });
             let value = match &flag.value {
                 FlagValue::Value(ty) | FlagValue::Variadic(ty) => {
-                    type_at(ty, at, keys, Some(&flag.name()))
+                    shape_at(&ty.item, ty.span, at, keys, Some(&flag.name()))
                 }
                 FlagValue::Words(holes) => holes.iter().find_map(|hole| hole_at(hole, at, keys)),
                 FlagValue::Switch | FlagValue::Glued { .. } => None,
@@ -146,36 +166,48 @@ fn element_at(element: &Element, at: usize, keys: &[String]) -> Option<(Part, Sp
 }
 
 fn hole_at(hole: &Hole, at: usize, keys: &[String]) -> Option<(Part, Span)> {
-    type_at(&hole.ty, at, keys, hole.join_key())
+    shape_at(&hole.shape, hole.shape_span, at, keys, hole.join_key())
 }
 
-fn type_at(ty: &TypeExpr, at: usize, keys: &[String], own: Option<&str>) -> Option<(Part, Span)> {
-    if let (Some(completion), Some(span)) = (&ty.completion, ty.completion_span)
-        && span.contains(at)
-    {
-        let source = match completion {
-            Completion::Table(source) => source.clone(),
-            // A bare `@provider`: its rows, no column named.
-            Completion::Command(decl_id) => Box::new(TableSource {
-                table: TableRef::Provider(*decl_id),
-                table_span: Span::new(span.start + 1, span.end),
-                column: None,
-                fixed: Vec::new(),
-            }),
-            _ => return None,
-        };
-        let span = source.table_span;
-        let keys = keys.to_vec();
-        let own = own.map(str::to_owned);
-        return Some((Part::Source { source, keys, own }, span));
-    }
-    match &ty.kind {
-        TypeKind::Alias(id) if ty.span.contains(at) => Some((Part::Type(*id), ty.span)),
-        TypeKind::List(inner) => type_at(inner, at, keys, own),
-        TypeKind::Record(fields) => {
-            (fields.iter()).find_map(|field| type_at(&field.ty, at, keys, Some(&field.key.item)))
+fn shape_at(
+    shape: &SyntaxShape,
+    span: Span,
+    at: usize,
+    keys: &[String],
+    own: Option<&str>,
+) -> Option<(Part, Span)> {
+    match shape {
+        SyntaxShape::WithCompletion(inner, completion) => {
+            if completion.span.contains(at) {
+                let source = match &completion.item {
+                    Completion::Table(source) => source.clone(),
+                    // A bare `@provider`: its rows, no column named.
+                    Completion::Command(decl_id) => Box::new(TableSource {
+                        table: TableRef::Provider(*decl_id),
+                        table_span: Span::new(completion.span.start + 1, completion.span.end),
+                        column: None,
+                        fixed: Vec::new(),
+                    }),
+                    _ => return None,
+                };
+                let table_span = source.table_span;
+                return Some((
+                    Part::Source {
+                        source,
+                        keys: keys.to_vec(),
+                        own: own.map(str::to_owned),
+                    },
+                    table_span,
+                ));
+            }
+            shape_at(inner, span, at, keys, own)
         }
-        TypeKind::Sequence(sequence) => sequence_at(sequence, at, keys),
+        SyntaxShape::TypeRef(id) if span.contains(at) => Some((Part::Type(*id), span)),
+        SyntaxShape::List(inner) => shape_at(inner, span, at, keys, own),
+        SyntaxShape::Record(fields) => fields
+            .iter()
+            .find_map(|(key, field_shape)| shape_at(field_shape, span, at, keys, Some(key))),
+        SyntaxShape::Sequence(sequence) => sequence_at(sequence, at, keys),
         _ => None,
     }
 }
@@ -242,34 +274,39 @@ pub(crate) fn hover(working_set: &StateWorkingSet, part: &Part) -> String {
     }
 }
 
+fn alias_rhs_text(working_set: &StateWorkingSet, alias: &TypeAlias) -> String {
+    if let SyntaxShape::Sequence(sequence) = &alias.shape {
+        return String::from_utf8_lossy(working_set.get_span_contents(sequence.span)).into_owned();
+    }
+    let stmt = String::from_utf8_lossy(working_set.get_span_contents(alias.span));
+    stmt.split_once('=')
+        .map(|(_, rhs)| rhs.trim().to_owned())
+        .unwrap_or_else(|| alias.shape.to_string())
+}
+
 fn hover_type(working_set: &StateWorkingSet, id: TypeAliasId) -> String {
     let alias = working_set.get_type_alias(id);
-    let written = alias.written.as_ref().map(|written| {
-        String::from_utf8_lossy(working_set.get_span_contents(written.span)).into_owned()
-    });
     let mut out = format!(
         "```nu\ntype {} = {}\n```\n",
         alias.name,
-        written.unwrap_or_else(|| alias.shape.to_string())
+        alias_rhs_text(working_set, alias)
     );
-    let Some(sequence) = &alias.sequence else {
+    let SyntaxShape::Sequence(sequence) = &alias.shape else {
         return out;
     };
     // The types it reads, each expanded once.
     let mut named = Vec::new();
     sequence.visit(&mut |element| {
         if let ElementKind::Hole(hole) = &element.kind {
-            aliases_in(&hole.ty, &mut named);
+            aliases_in(&hole.shape, &mut named);
         }
     });
     named.retain(|other| *other != id);
     named.dedup();
     for other in named {
         let other = working_set.get_type_alias(other);
-        if let Some(written) = &other.written {
-            let text = String::from_utf8_lossy(working_set.get_span_contents(written.span));
-            let _ = writeln!(out, "where `{}` = `{text}`\n", other.name);
-        }
+        let text = alias_rhs_text(working_set, other);
+        let _ = writeln!(out, "where `{}` = `{text}`\n", other.name);
     }
     let order = if unordered(sequence) {
         "any order: a repeated group of alternatives"
@@ -286,14 +323,14 @@ fn hover_type(working_set: &StateWorkingSet, id: TypeAliasId) -> String {
 }
 
 /// The aliases a type names, directly.
-fn aliases_in(ty: &TypeExpr, out: &mut Vec<TypeAliasId>) {
-    match &ty.kind {
-        TypeKind::Alias(id) => out.push(*id),
-        TypeKind::List(inner) => aliases_in(inner, out),
-        TypeKind::Record(fields) => fields.iter().for_each(|f| aliases_in(&f.ty, out)),
-        TypeKind::Sequence(sequence) => sequence.visit(&mut |element| {
+fn aliases_in(shape: &SyntaxShape, out: &mut Vec<TypeAliasId>) {
+    match shape {
+        SyntaxShape::TypeRef(id) => out.push(*id),
+        SyntaxShape::WithCompletion(inner, _) | SyntaxShape::List(inner) => aliases_in(inner, out),
+        SyntaxShape::Record(fields) => fields.iter().for_each(|(_, s)| aliases_in(s, out)),
+        SyntaxShape::Sequence(sequence) => sequence.visit(&mut |element| {
             if let ElementKind::Hole(hole) = &element.kind {
-                aliases_in(&hole.ty, out);
+                aliases_in(&hole.shape, out);
             }
         }),
         _ => {}

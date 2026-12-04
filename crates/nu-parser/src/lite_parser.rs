@@ -195,42 +195,6 @@ impl LiteBlock {
     }
 }
 
-/// Put the alternatives of a `type` statement back together: `type expr = [a] | [b]` is one
-/// statement, but `|` (also at the start of a continuation line) splits it into a pipeline.
-fn join_type_alternatives(block: &mut LiteBlock, working_set: &StateWorkingSet) {
-    for pipeline in &mut block.block {
-        let [first, rest @ ..] = pipeline.commands.as_mut_slice() else {
-            continue;
-        };
-        let parts = first.command_parts();
-        let words: Vec<&[u8]> = parts
-            .iter()
-            .take(4)
-            .map(|span| working_set.get_span_contents(*span))
-            .collect();
-        let is_type_statement = matches!(
-            words.as_slice(),
-            [b"type", _, b"=", ..] | [b"export", b"type", _, b"=", ..]
-        );
-        if rest.is_empty()
-            || !is_type_statement
-            || first.redirection.is_some()
-            || rest.iter().any(|command| command.redirection.is_some())
-        {
-            continue;
-        }
-        // A command's `pipe` is the `|` after it.
-        let mut joined = mem::take(first);
-        let mut pipe = joined.pipe.take();
-        for command in rest {
-            joined.parts.extend(pipe.take());
-            joined.parts.append(&mut command.parts);
-            pipe = command.pipe.take();
-        }
-        pipeline.commands = vec![joined];
-    }
-}
-
 fn last_non_comment_token(tokens: &[Token], cur_idx: usize) -> Option<TokenContents> {
     let mut expect = TokenContents::Comment;
     for token in tokens.iter().take(cur_idx).rev() {
@@ -541,7 +505,6 @@ pub fn lite_parse(
 
     pipeline.push(&mut command);
     block.push(&mut pipeline);
-    join_type_alternatives(&mut block, working_set);
 
     if last_non_comment_token(tokens, tokens.len()) == Some(TokenContents::Pipe) {
         (

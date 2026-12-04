@@ -112,7 +112,9 @@ impl CustomTypeNames {
     fn add_shape(&mut self, shape: &SyntaxShape) {
         match shape {
             SyntaxShape::Custom(name) => self.add_name(name),
-            SyntaxShape::List(item) | SyntaxShape::Keyword(_, item) => self.add_shape(item),
+            SyntaxShape::List(item)
+            | SyntaxShape::Keyword(_, item)
+            | SyntaxShape::WithCompletion(item, _) => self.add_shape(item),
             SyntaxShape::OneOf(shapes) | SyntaxShape::Closure(Some(shapes)) => {
                 shapes.iter().for_each(|shape| self.add_shape(shape))
             }
@@ -535,22 +537,34 @@ impl<'a> StateWorkingSet<'a> {
         type_alias_id
     }
 
-    /// Record that the block being parsed has a `type` statement for `name` at `span`.
+    /// Reserve a [`TypeAliasId`] for a `type` statement in the block being parsed before its
+    /// statement runs, without exposing it in the overlay yet.
     ///
-    /// The record lasts as long as the scope frame and is only used to report a use before the
-    /// definition (see [`Self::find_type_predecls`]).
-    pub fn add_type_predecl(&mut self, name: Vec<u8>, span: Span) {
+    /// Sequence types may resolve it via [`Self::find_type_predecls`]; [`Self::finish_type_alias`]
+    /// fills in its final shape and exposes it in the overlay when the statement is parsed.
+    pub fn add_type_predecl(&mut self, name: Vec<u8>, span: Span) -> TypeAliasId {
+        let alias = TypeAlias::new(
+            String::from_utf8_lossy(&name).into_owned(),
+            SyntaxShape::Any,
+            span,
+        );
+        self.delta.type_aliases.push(alias);
+        let id = TypeAliasId::new(self.num_type_aliases() - 1);
         self.delta
             .last_scope_frame_mut()
             .type_predecls
             .entry(name)
             .or_default()
-            .push(span);
+            .push((id, span));
+        id
     }
 
-    /// Spans of the `type` statements recorded for `name` by [`Self::add_type_predecl`] in every
-    /// enclosing scope, innermost first.
-    pub fn find_type_predecls<'b>(&'b self, name: &'b [u8]) -> impl Iterator<Item = Span> + 'b {
+    /// Predeclared `type` statements for `name` that have not yet finished parsing, innermost
+    /// scope first.
+    pub fn find_type_predecls<'b>(
+        &'b self,
+        name: &'b [u8],
+    ) -> impl Iterator<Item = (TypeAliasId, Span)> + 'b {
         self.delta
             .scope
             .iter()
@@ -558,6 +572,101 @@ impl<'a> StateWorkingSet<'a> {
             .filter_map(move |scope_frame| scope_frame.type_predecls.get(name))
             .flatten()
             .copied()
+    }
+
+    /// Whether `id` is a predeclared type alias whose statement has not yet finished parsing.
+    pub fn is_type_predeclared(&self, id: TypeAliasId) -> bool {
+        self.delta.scope.iter().rev().any(|frame| {
+            frame
+                .type_predecls
+                .values()
+                .any(|entries| entries.iter().any(|(predecl, _)| *predecl == id))
+        })
+    }
+
+    /// Record a non-sequence reference to predeclared alias `id`, to be verified when the scope
+    /// frame that predeclared `id` finishes parsing.
+    pub fn record_forward_type_ref(&mut self, id: TypeAliasId, use_span: Span, def_span: Span) {
+        let entry = super::ForwardTypeRef {
+            id,
+            use_span,
+            def_span,
+        };
+        if let Some(frame) = self.delta.scope.iter_mut().rev().find(|frame| {
+            frame
+                .type_predecls
+                .values()
+                .any(|entries| entries.iter().any(|(predecl, _)| *predecl == id))
+        }) {
+            frame.forward_type_refs.push(entry);
+        } else {
+            self.delta
+                .last_scope_frame_mut()
+                .forward_type_refs
+                .push(entry);
+        }
+    }
+
+    /// Record a route flag on a predeclared type alias (`extern "ff-output -f mp4"` above
+    /// `type ff-output`), to be checked once the block's types have their final shapes.
+    pub fn record_deferred_type_route(&mut self, id: TypeAliasId, flag: crate::Spanned<String>) {
+        if let Some(frame) = self.delta.scope.iter_mut().rev().find(|frame| {
+            frame
+                .type_predecls
+                .values()
+                .any(|entries| entries.iter().any(|(predecl, _)| *predecl == id))
+        }) {
+            frame.deferred_type_routes.push((id, flag));
+        } else {
+            self.delta
+                .last_scope_frame_mut()
+                .deferred_type_routes
+                .push((id, flag));
+        }
+    }
+
+    /// Fill in a predeclared `type` alias (matching `name` and `statement_span` in the current
+    /// scope frame) and expose it in the active overlay, or define a new alias if none was
+    /// predeclared.
+    pub fn finish_type_alias(
+        &mut self,
+        name: Vec<u8>,
+        statement_span: Span,
+        alias: TypeAlias,
+    ) -> TypeAliasId {
+        let predeclared = self
+            .delta
+            .last_scope_frame_mut()
+            .type_predecls
+            .get_mut(&name)
+            .and_then(|entries| {
+                let pos = entries
+                    .iter()
+                    .position(|(_, span)| *span == statement_span)?;
+                Some(entries.remove(pos).0)
+            });
+        match predeclared {
+            Some(id) => {
+                *self.get_type_alias_mut(id) = alias;
+                self.last_overlay_mut().type_aliases.insert(name, id);
+                id
+            }
+            None => self.add_type_alias(alias),
+        }
+    }
+
+    /// Drain the pending post-block type checks recorded on the current scope frame.
+    pub fn take_block_type_checks(
+        &mut self,
+    ) -> (
+        Vec<super::ForwardTypeRef>,
+        Vec<(TypeAliasId, crate::Spanned<String>)>,
+    ) {
+        let frame = self.delta.last_scope_frame_mut();
+        (
+            std::mem::take(&mut frame.forward_type_refs),
+            std::mem::take(&mut frame.deferred_type_routes),
+        )
     }
 
     pub fn get_module_comments(&self, module_id: ModuleId) -> Option<&[Span]> {

@@ -1,5 +1,4 @@
-use crate::{Completion, Sequence, Span, SyntaxShape};
-use std::sync::Arc;
+use crate::{Span, SyntaxShape};
 
 /// A named type annotation defined with `type Name = <type>`.
 ///
@@ -12,14 +11,11 @@ use std::sync::Arc;
 /// would lose `path`, `directory` and `external_arg`, which `to_type` turns into `string` and
 /// `any`.
 ///
-/// Only the expansion is stored where the alias is used, so the alias name never reaches a
-/// [`Signature`](crate::Signature), a [`Type`](crate::Type) or the plugin protocol.
-///
 /// An alias written in the completion language (`type ssh-target = [user: string "@" host]`,
-/// `type expr = [a] | [b]`, `type pid = int@procs.pid`) also keeps what it reads as a
-/// [`Sequence`], or the source of its completions. A sequence alias is declared before the
-/// statements of its block are parsed, so sequences may refer to each other in any order and
-/// recursively; the parts of an `extern` or `type` that name it refer to it by id.
+/// `type expr = [a] | [b]`, `type pid = int@procs.pid`) stores that structure directly in
+/// [`TypeAlias::shape`] using [`SyntaxShape::Sequence`], [`SyntaxShape::WithCompletion`], and
+/// [`SyntaxShape::TypeRef`]. Every `type` in a block is predeclared by id so sequences may refer
+/// to each other in any order and recursively.
 #[derive(Debug, Clone)]
 pub struct TypeAlias {
     pub name: String,
@@ -27,26 +23,15 @@ pub struct TypeAlias {
     pub shape: SyntaxShape,
     /// The whole `type` statement.
     pub span: Span,
-    /// What a sequence alias reads, with all its spans.
-    pub sequence: Option<Arc<Sequence>>,
-    /// The `@source` written after a single type on the right (`type pid = int@procs.pid`).
-    pub completion: Option<Completion>,
-    /// The right-hand side of an alias written in the completion language, as written, with
-    /// the span of every part: the [`sequence`](Self::sequence) of a sequence alias, or the one
-    /// hole `T@source`. Editors read it (highlighting, hover, go-to-definition).
-    pub written: Option<Arc<Sequence>>,
 }
 
 impl TypeAlias {
-    /// An alias for an ordinary type.
+    /// Define a type alias.
     pub fn new(name: impl Into<String>, shape: SyntaxShape, span: Span) -> Self {
         Self {
             name: name.into(),
             shape,
             span,
-            sequence: None,
-            completion: None,
-            written: None,
         }
     }
 }

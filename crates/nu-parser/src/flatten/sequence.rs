@@ -22,9 +22,8 @@
 use super::FlatShape;
 use nu_protocol::{
     Completion, Element, ElementKind, ExternMeta, FlagSpec, FlagValue, Hole, RoutePart, Sequence,
-    Span, SpellingPart, TableRef, TypeAliasId, TypeExpr, TypeKind, engine::StateWorkingSet,
+    Span, SpellingPart, SyntaxShape, TableRef, engine::StateWorkingSet,
 };
-use std::sync::Arc;
 
 /// The parts of an `extern`'s body, the signature at `span`, sorted and covering all of it.
 pub(super) fn extern_body(
@@ -42,11 +41,11 @@ pub(super) fn extern_body(
 /// The parts of the right-hand side of a `type`, at `span`, sorted and covering all of it.
 pub(super) fn type_definition(
     working_set: &StateWorkingSet,
-    sequence: &Sequence,
+    shape: &SyntaxShape,
     span: Span,
 ) -> Vec<(Span, FlatShape)> {
     let mut parts = Parts::new(working_set);
-    parts.sequence(sequence);
+    parts.shape(shape);
     parts.covering(span, FlatShape::Signature)
 }
 
@@ -96,26 +95,11 @@ pub(super) fn is_route_of(meta: &ExternMeta, span: Span) -> bool {
             RoutePart::Word(word) => word.span.start,
             RoutePart::Type(name) => name.span.start,
             RoutePart::Flag { flag, .. } => flag.span.start,
-            RoutePart::Hole(hole) => hole.ty.span.start,
+            RoutePart::Hole(hole) => hole.shape_span.start,
             RoutePart::Terminator(span) => span.start,
         };
         span.start <= start && start < span.end
     })
-}
-
-/// What the `type` whose right-hand side is written at `span` reads, if it is written in the
-/// completion language.
-pub fn written_type(working_set: &StateWorkingSet, span: Span) -> Option<Arc<Sequence>> {
-    (0..working_set.num_type_aliases())
-        .rev()
-        .filter_map(|id| {
-            working_set
-                .get_type_alias(TypeAliasId::new(id))
-                .written
-                .as_ref()
-        })
-        .find(|written| written.span.start == span.start && written.span.end <= span.end)
-        .cloned()
 }
 
 /// Recolor the flattened arguments of an extern's attributes: the flags `@at-most-one` and
@@ -140,13 +124,15 @@ pub(super) fn attributes(meta: &ExternMeta, flattened: &mut [(Span, FlatShape)])
 
 /// Where a hole's written text ends: past its type and source.
 fn hole_end(hole: &Hole) -> usize {
-    let ty = &hole.ty;
     let ends = [
         hole.name.as_ref().map(|name| name.span.end),
-        Some(ty.span.end),
-        ty.completion_span.map(|span| span.end),
+        Some(hole.shape_span.end),
+        hole.shape.completion().map(|c| c.span.end),
     ];
-    ends.into_iter().flatten().max().unwrap_or(ty.span.end)
+    ends.into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(hole.shape_span.end)
 }
 
 /// The parts found so far, in any order.
@@ -266,7 +252,7 @@ impl<'a> Parts<'a> {
     }
 
     fn hole(&mut self, hole: &Hole) {
-        self.type_expr(&hole.ty);
+        self.shape(&hole.shape);
     }
 
     fn flag(&mut self, flag: &FlagSpec) {
@@ -294,7 +280,7 @@ impl<'a> Parts<'a> {
         }
         match &flag.value {
             FlagValue::Switch | FlagValue::Glued { .. } => {}
-            FlagValue::Value(ty) | FlagValue::Variadic(ty) => self.type_expr(ty),
+            FlagValue::Value(shape) | FlagValue::Variadic(shape) => self.shape(&shape.item),
             FlagValue::Words(holes) => {
                 for hole in holes {
                     self.hole(hole);
@@ -303,22 +289,25 @@ impl<'a> Parts<'a> {
         }
     }
 
-    fn type_expr(&mut self, ty: &TypeExpr) {
-        match &ty.kind {
-            TypeKind::Sequence(sequence) => self.sequence(sequence),
-            TypeKind::List(inner) => self.type_expr(inner),
-            TypeKind::Record(fields) => {
-                for field in fields {
-                    self.type_expr(&field.ty);
+    fn shape(&mut self, shape: &SyntaxShape) {
+        match shape {
+            SyntaxShape::Sequence(sequence) => self.sequence(sequence),
+            SyntaxShape::List(inner) | SyntaxShape::Keyword(_, inner) => self.shape(inner),
+            SyntaxShape::Record(fields) | SyntaxShape::Table(fields) => {
+                for (_, field_shape) in fields.iter() {
+                    self.shape(field_shape);
                 }
             }
-            TypeKind::Shape(_)
-            | TypeKind::Builtin(_)
-            | TypeKind::Alias(_)
-            | TypeKind::Command(_) => {}
-        }
-        if let (Some(completion), Some(span)) = (&ty.completion, ty.completion_span) {
-            self.source(completion, span);
+            SyntaxShape::OneOf(shapes) | SyntaxShape::Closure(Some(shapes)) => {
+                for inner in shapes {
+                    self.shape(inner);
+                }
+            }
+            SyntaxShape::WithCompletion(inner, completion) => {
+                self.shape(inner);
+                self.source(&completion.item, completion.span);
+            }
+            _ => {}
         }
     }
 

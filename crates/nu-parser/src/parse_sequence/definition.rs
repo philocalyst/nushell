@@ -1,18 +1,18 @@
-//! Entry points: extern bodies and their projection into a signature, `type` definitions
-//! and routes.
+//! Entry points: extern bodies (with projection into a signature) and route names.
 
-use super::{Level, check::check_declaration, is_name_byte, reader::Reader};
-use nu_protocol::{
-    Branch, Completion, Element, ElementKind, ExternMeta, Flag, FlagSpec, FlagValue, Group, Hole,
-    ParseError, PositionalArg, Repeat, RoutePart, Sequence, SequenceBuiltin, Signature, Span,
-    Spanned, SyntaxShape, TypeAlias, TypeExpr, TypeKind, engine::StateWorkingSet,
+use super::Level;
+use crate::parse_shape_specs::{
+    Reader, resolve_for_signature, resolves_to_sequence, shape_completion,
 };
-use std::sync::Arc;
+use nu_protocol::{
+    Element, ElementKind, ExternMeta, Flag, FlagSpec, FlagValue, Hole, ParseError, PositionalArg,
+    RoutePart, Signature, Span, Spanned, SyntaxShape, engine::StateWorkingSet,
+};
 
 /// The shape Nushell gives an extern's word of this type: an ordinary type's, and `string` for
 /// everything the completion language reads inside a word (sequences, `list<T>`, `record<…>`).
-pub(crate) fn word_shape(working_set: &StateWorkingSet, ty: &TypeExpr) -> SyntaxShape {
-    match nushell_shape(working_set, ty) {
+pub(crate) fn word_shape(working_set: &StateWorkingSet, shape: &SyntaxShape) -> SyntaxShape {
+    match resolve_for_signature(working_set, shape) {
         // In an extern's word, `list<T>` and `record<…>` are `a,b` and `k=v`: one string.
         SyntaxShape::List(_) | SyntaxShape::Record(_) | SyntaxShape::Table(_) => {
             SyntaxShape::String
@@ -21,43 +21,13 @@ pub(crate) fn word_shape(working_set: &StateWorkingSet, ty: &TypeExpr) -> Syntax
     }
 }
 
-/// The shape a value of this type has in Nushell, as a `def` parameter of an alias of it reads
-/// it: `list<T>` and `record<…>` keep their structure, and text read by a sequence is a string.
-fn nushell_shape(working_set: &StateWorkingSet, ty: &TypeExpr) -> SyntaxShape {
-    match &ty.kind {
-        TypeKind::Shape(shape) => shape.clone(),
-        TypeKind::Alias(id) => working_set.get_type_alias(*id).shape.clone(),
-        TypeKind::List(inner) => SyntaxShape::List(Box::new(nushell_shape(working_set, inner))),
-        TypeKind::Record(fields) => SyntaxShape::Record(
-            fields
-                .iter()
-                .map(|field| {
-                    (
-                        field.key.item.clone(),
-                        nushell_shape(working_set, &field.ty),
-                    )
-                })
-                .collect(),
-        ),
-        TypeKind::Builtin(_) | TypeKind::Command(_) | TypeKind::Sequence(_) => SyntaxShape::String,
-    }
-}
-
-/// The completion of a type: its own `@source`, or that of the alias it names.
-fn type_completion(working_set: &StateWorkingSet, ty: &TypeExpr) -> Option<Completion> {
-    ty.completion.clone().or_else(|| match &ty.kind {
-        TypeKind::Alias(id) => working_set.get_type_alias(*id).completion.clone(),
-        _ => None,
-    })
-}
-
 /// Parse an `extern` body, the text between its brackets.
 ///
 /// The returned signature has the parameters Nushell needs to call the program: each named
 /// positional, and each flag with a classic spelling (`--long(-s)`, `--long`, `-s`, and both
 /// halves of `--[no-]long`). Other spellings reach the program as they are written. The whole
 /// body, with every spelling and group, is in the signature's [`ExternMeta`]; it is checked as
-/// a whole by [`check_declaration`] once the extern's route is known.
+/// a whole by [`super::check_declaration`] once the extern's route is known.
 pub(crate) fn parse_extern_signature(
     working_set: &mut StateWorkingSet,
     span: Span,
@@ -120,8 +90,8 @@ fn project_positional(
     let positional = PositionalArg {
         name: name.item.clone(),
         desc: element.description.clone(),
-        shape: word_shape(working_set, &hole.ty),
-        completion: type_completion(working_set, &hole.ty),
+        shape: word_shape(working_set, &hole.shape),
+        completion: shape_completion(working_set, &hole.shape),
         var_id: None,
         default_value: None,
     };
@@ -157,9 +127,9 @@ fn project_flag(
     }
     let (arg, completion) = match &flag.value {
         FlagValue::Switch => (None, None),
-        FlagValue::Value(ty) => (
-            Some(word_shape(working_set, ty)),
-            type_completion(working_set, ty),
+        FlagValue::Value(shape) => (
+            Some(word_shape(working_set, &shape.item)),
+            shape_completion(working_set, &shape.item),
         ),
         FlagValue::Glued { .. } | FlagValue::Variadic(_) | FlagValue::Words(_) => return,
     };
@@ -185,225 +155,10 @@ fn project_flag(
     }
 }
 
-/// Whether the right-hand side of a `type` is written in the completion language: a sequence,
-/// alternatives, a type with an `@source`, or a type naming a sequence (`list<ssh-target>`,
-/// `ws`). Quoted text doesn't count.
-pub(crate) fn is_sequence_type(working_set: &StateWorkingSet, bytes: &[u8]) -> bool {
-    let code = without_quotes(bytes);
-    let mut names = vec![];
-    let mut at = 0;
-    while at < code.len() {
-        let start = at;
-        while at < code.len() && is_name_byte(code[at]) {
-            at += 1;
-        }
-        // A record's field key (`record<text: string>`) names no type.
-        let is_key = code[at..].trim_ascii_start().starts_with(b":");
-        if at > start && !is_key {
-            names.push(&code[start..at]);
-        }
-        at += 1;
-    }
-    let names_a_sequence = names.into_iter().any(|name| {
-        SequenceBuiltin::from_name(name).is_some()
-            || working_set
-                .find_type_alias(name)
-                .is_some_and(|id| working_set.get_type_alias(id).sequence.is_some())
-    });
-    code.trim_ascii_start().starts_with(b"[")
-        || has_top_level(&code, b'|')
-        || code.contains(&b'@')
-        || names_a_sequence
-}
-
-/// `bytes` with the contents of quoted strings blanked out.
-fn without_quotes(bytes: &[u8]) -> Vec<u8> {
-    let mut quote = None;
-    bytes
-        .iter()
-        .map(|&byte| match quote {
-            Some(q) if byte == q => {
-                quote = None;
-                byte
-            }
-            Some(_) => b' ',
-            None => {
-                if matches!(byte, b'"' | b'\'' | b'`') {
-                    quote = Some(byte);
-                }
-                byte
-            }
-        })
-        .collect()
-}
-
-/// Whether `byte` occurs in `bytes` outside quotes and brackets.
-fn has_top_level(bytes: &[u8], wanted: u8) -> bool {
-    let mut depth = 0usize;
-    let mut quote = None;
-    for &byte in bytes {
-        match (quote, byte) {
-            (Some(q), _) if byte == q => quote = None,
-            (Some(_), _) => {}
-            (None, b'"' | b'\'' | b'`') => quote = Some(byte),
-            (None, b'(' | b'[' | b'<') => depth += 1,
-            (None, b')' | b']' | b'>') => depth = depth.saturating_sub(1),
-            (None, _) if byte == wanted && depth == 0 => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-/// The alias a `type` written in the completion language is declared as before its statement
-/// is parsed, so that the statements of its block can name it in any order: its shape, and
-/// its sequence and source as far as the types declared so far let it be read (a section
-/// scoped to it, or a sequence naming it, sees it as a sequence). Its statement replaces it.
-pub(crate) fn predeclared_type(
-    working_set: &mut StateWorkingSet,
-    name: String,
-    rhs: Span,
-    statement: Span,
-) -> TypeAlias {
-    // Its errors are reported where the statement is parsed.
-    let errors = working_set.parse_errors.len();
-    let definition = parse_type_definition(working_set, rhs);
-    working_set.parse_errors.truncate(errors);
-    definition.alias(name, statement)
-}
-
-/// What the right-hand side of a `type` written in the completion language defines.
-pub(crate) struct TypeDefinition {
-    pub shape: SyntaxShape,
-    pub sequence: Option<Arc<Sequence>>,
-    pub completion: Option<Completion>,
-    /// The right-hand side as written.
-    pub written: Arc<Sequence>,
-}
-
-impl TypeDefinition {
-    /// The alias `name` this defines, declared by the statement at `span`.
-    pub fn alias(self, name: impl Into<String>, span: Span) -> TypeAlias {
-        let mut alias = TypeAlias::new(name, self.shape, span);
-        alias.sequence = self.sequence;
-        alias.completion = self.completion;
-        alias.written = Some(self.written);
-        alias
-    }
-}
-
-/// Parse the right-hand side of a `type` written in the completion language: alternatives
-/// separated by `|`, each a bracketed sequence or a single type with an optional `@source`.
-///
-/// A single ordinary type with a source (`int@procs.pid`) is an alias of that type that also
-/// carries the source; anything else is a sequence. Nushell reads a sequence as a string, but
-/// `list<…>` and `record<…>` (`list<ssh-target>`) keep their shape for `def` parameters.
-pub(crate) fn parse_type_definition(
-    working_set: &mut StateWorkingSet,
-    span: Span,
-) -> TypeDefinition {
-    let mut reader = Reader::new(working_set, span);
-    let start = reader.pos;
-    let mut branches = vec![];
-    loop {
-        reader.skip_trivia();
-        let branch_start = reader.pos;
-        let branch = if reader.peek() == Some(b'[') {
-            let mut inner = reader.parse_bracketed();
-            if inner.branches.len() == 1 {
-                let mut branch = inner.branches.remove(0);
-                branch.span = reader.span(branch_start, reader.pos);
-                branch
-            } else {
-                let span = inner.span;
-                Branch {
-                    elements: vec![Element {
-                        kind: ElementKind::Group(Box::new(Group {
-                            body: inner,
-                            repeat: Repeat::Once,
-                            repeat_span: None,
-                        })),
-                        span,
-                        description: String::new(),
-                    }],
-                    span,
-                }
-            }
-        } else {
-            let ty = reader.parse_type_expr();
-            let span = reader.span(branch_start, reader.pos);
-            Branch {
-                elements: vec![Element {
-                    kind: ElementKind::Hole(Hole {
-                        name: None,
-                        optional: false,
-                        rest: false,
-                        ty,
-                    }),
-                    span,
-                    description: String::new(),
-                }],
-                span,
-            }
-        };
-        branches.push(branch);
-        reader.skip_trivia();
-        match reader.peek() {
-            Some(b'|') => reader.pos += 1,
-            None => break,
-            Some(_) => {
-                let extra = reader.span(reader.pos, reader.src.len());
-                reader.working_set.error(ParseError::ExtraTokens(extra));
-                break;
-            }
-        }
-    }
-    let sequence = Sequence {
-        branches,
-        span: reader.span(start, reader.pos),
-    };
-    drop(reader);
-
-    if let [branch] = sequence.branches.as_slice()
-        && let [element] = branch.elements.as_slice()
-        && let ElementKind::Hole(Hole { name: None, ty, .. }) = &element.kind
-        && matches!(ty.kind, TypeKind::Shape(_) | TypeKind::Alias(_))
-    {
-        return TypeDefinition {
-            shape: nushell_shape(working_set, ty),
-            completion: type_completion(working_set, ty),
-            sequence: None,
-            written: Arc::new(sequence),
-        };
-    }
-    let shape = match sequence.branches.as_slice() {
-        [branch] => match branch.elements.as_slice() {
-            [element] => match &element.kind {
-                ElementKind::Hole(Hole { name: None, ty, .. }) => nushell_shape(working_set, ty),
-                _ => SyntaxShape::String,
-            },
-            _ => SyntaxShape::String,
-        },
-        _ => SyntaxShape::String,
-    };
-    let elements: Vec<Element> = sequence
-        .branches
-        .iter()
-        .flat_map(|branch| branch.elements.iter().cloned())
-        .collect();
-    check_declaration(working_set, &elements, None);
-    let sequence = Arc::new(sequence);
-    TypeDefinition {
-        shape,
-        sequence: Some(Arc::clone(&sequence)),
-        completion: None,
-        written: sequence,
-    }
-}
-
 /// Parse an `extern`'s name as a route: command and subcommand words, then flags of the parent
 /// with an optional literal value, `<name: TYPE>` holes, and `--`. A first word that names a
-/// sequence `type` scopes the section to that type.
+/// sequence `type` (or a predeclared `type` not shadowed by a command) scopes the section to that
+/// type.
 ///
 /// `span` is the span of the name as written, quotes included.
 pub(crate) fn parse_route(working_set: &mut StateWorkingSet, span: Span) -> Vec<RoutePart> {
@@ -469,8 +224,7 @@ pub(crate) fn parse_route(working_set: &mut StateWorkingSet, span: Span) -> Vec<
         {
             *value = Some(word);
         } else if route.is_empty()
-            && let Some(id) = reader.working_set.find_type_alias(word.item.as_bytes())
-            && reader.working_set.get_type_alias(id).sequence.is_some()
+            && let Some(id) = find_route_type(reader.working_set, word.item.as_bytes())
         {
             route.push(RoutePart::Type(Spanned {
                 item: id,
@@ -481,4 +235,20 @@ pub(crate) fn parse_route(working_set: &mut StateWorkingSet, span: Span) -> Vec<
         }
     }
     route
+}
+
+/// If the first word of a route names a sequence `type` (or a predeclared `type` in the same
+/// block when no command of that name exists), return its [`TypeAliasId`].
+fn find_route_type(working_set: &StateWorkingSet, name: &[u8]) -> Option<nu_protocol::TypeAliasId> {
+    if let Some(id) = working_set.find_type_alias(name)
+        && resolves_to_sequence(working_set, &working_set.get_type_alias(id).shape)
+    {
+        return Some(id);
+    }
+    if working_set.find_decl(name).is_none()
+        && let Some((id, _)) = working_set.find_type_predecls(name).next()
+    {
+        return Some(id);
+    }
+    None
 }

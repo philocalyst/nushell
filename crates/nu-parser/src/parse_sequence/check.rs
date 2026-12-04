@@ -1,14 +1,11 @@
 //! Checking a declaration as a whole.
 
-use super::{
-    definition::word_shape,
-    source::{source_name, table_columns},
-};
+use super::definition::word_shape;
+use crate::parse_shape_specs::{source_name, table_columns};
 use nu_protocol::{
     CompareTypes, Completion, DeclId, Delegation, Element, ElementKind, ExternMeta, Flag, FlagSpec,
     FlagValue, Hole, ParseError, RoutePart, Sequence, SequenceBuiltin, Signature, Span, Spanned,
-    SpellingPart, TableRef, TableSource, Type, TypeAliasId, TypeExpr, TypeKind,
-    engine::StateWorkingSet,
+    SpellingPart, SyntaxShape, TableRef, TableSource, Type, TypeAliasId, engine::StateWorkingSet,
 };
 
 /// The names and type of the holes, flags and sources of one declaration (an `extern` body or a
@@ -40,23 +37,25 @@ impl<'e> Declaration<'e> {
             match &element.kind {
                 ElementKind::Hole(hole) => {
                     self.holes.push(hole);
-                    self.add_type(&hole.ty);
+                    self.add_shape(&hole.shape);
                 }
                 ElementKind::Flag(flag) => {
                     self.flags.push(flag);
                     for part in &flag.spelling {
                         if let SpellingPart::Hole(hole) = part {
                             self.holes.push(hole);
-                            self.add_type(&hole.ty);
+                            self.add_shape(&hole.shape);
                         }
                     }
                     match &flag.value {
                         FlagValue::Switch | FlagValue::Glued { .. } => {}
-                        FlagValue::Value(ty) | FlagValue::Variadic(ty) => self.add_type(ty),
+                        FlagValue::Value(shape) | FlagValue::Variadic(shape) => {
+                            self.add_shape(&shape.item)
+                        }
                         FlagValue::Words(holes) => {
                             for hole in holes {
                                 self.holes.push(hole);
-                                self.add_type(&hole.ty);
+                                self.add_shape(&hole.shape);
                             }
                         }
                     }
@@ -74,34 +73,35 @@ impl<'e> Declaration<'e> {
         }
     }
 
-    fn add_type(&mut self, ty: &'e TypeExpr) {
-        match &ty.completion {
-            Some(Completion::Table(source)) => self
-                .sources
-                .push((source, ty.completion_span.unwrap_or(ty.span))),
-            Some(Completion::Delegation(Delegation::Remote {
-                destination: Some(destination),
-            })) => self.remotes.push(destination),
-            Some(Completion::Command(decl_id)) => self
-                .providers
-                .push((*decl_id, ty.completion_span.unwrap_or(ty.span))),
-            _ => {}
-        }
-        if let TypeKind::Alias(id) = &ty.kind {
-            self.aliases.push(*id);
-        }
-        match &ty.kind {
-            TypeKind::List(inner) => self.add_type(inner),
-            TypeKind::Record(fields) => {
-                for field in fields {
-                    self.add_type(&field.ty);
+    fn add_shape(&mut self, shape: &'e SyntaxShape) {
+        match shape {
+            SyntaxShape::WithCompletion(inner, completion) => {
+                match &completion.item {
+                    Completion::Table(source) => self.sources.push((source, completion.span)),
+                    Completion::Delegation(Delegation::Remote {
+                        destination: Some(destination),
+                    }) => self.remotes.push(destination),
+                    Completion::Command(decl_id) => {
+                        self.providers.push((*decl_id, completion.span))
+                    }
+                    _ => {}
+                }
+                self.add_shape(inner);
+            }
+            SyntaxShape::TypeRef(id) => self.aliases.push(*id),
+            SyntaxShape::List(inner) | SyntaxShape::Keyword(_, inner) => self.add_shape(inner),
+            SyntaxShape::Record(fields) | SyntaxShape::Table(fields) => {
+                for (_, field_shape) in fields.iter() {
+                    self.add_shape(field_shape);
                 }
             }
-            TypeKind::Sequence(sequence) => self.add_sequence(sequence),
-            TypeKind::Shape(_)
-            | TypeKind::Builtin(_)
-            | TypeKind::Alias(_)
-            | TypeKind::Command(_) => {}
+            SyntaxShape::OneOf(shapes) | SyntaxShape::Closure(Some(shapes)) => {
+                for inner in shapes {
+                    self.add_shape(inner);
+                }
+            }
+            SyntaxShape::Sequence(sequence) => self.add_sequence(sequence),
+            _ => {}
         }
     }
 
@@ -115,10 +115,10 @@ impl<'e> Declaration<'e> {
 
 /// The type a hole's value has, for comparing it with a column it joins: the element type of a
 /// `list<T>`, the shape of an ordinary type, `string` for text.
-fn hole_type(working_set: &StateWorkingSet, ty: &TypeExpr) -> Type {
-    match &ty.kind {
-        TypeKind::List(inner) => hole_type(working_set, inner),
-        _ => word_shape(working_set, ty).to_type(),
+fn hole_type(working_set: &StateWorkingSet, shape: &SyntaxShape) -> Type {
+    match shape.strip_completion() {
+        SyntaxShape::List(inner) => hole_type(working_set, inner),
+        other => word_shape(working_set, other).to_type(),
     }
 }
 
@@ -229,13 +229,11 @@ pub(crate) fn check_declaration(
             let is_text = |element: &Element| {
                 matches!(
                     &element.kind,
-                    ElementKind::Hole(Hole {
-                        ty: TypeExpr {
-                            kind: TypeKind::Builtin(SequenceBuiltin::Text),
-                            ..
-                        },
-                        ..
-                    })
+                    ElementKind::Hole(Hole { shape, .. })
+                        if matches!(
+                            shape.strip_completion(),
+                            SyntaxShape::SequenceBuiltin(SequenceBuiltin::Text)
+                        )
                 )
             };
             if is_text(&pair[0]) && is_text(&pair[1]) {
@@ -256,7 +254,7 @@ pub(crate) fn check_declaration(
             let Some(hole) = declaration.hole(column) else {
                 continue;
             };
-            let hole_ty = hole_type(working_set, &hole.ty);
+            let hole_ty = hole_type(working_set, &hole.shape);
             let agree = matches!(column_type, Type::Any)
                 || matches!(hole_ty, Type::Any)
                 || column_type.is_assignable_to(&hole_ty)
@@ -268,7 +266,7 @@ pub(crate) fn check_declaration(
                     column_type: column_type.to_string(),
                     hole_type: hole_ty.to_string(),
                     span: *span,
-                    hole: hole.name.as_ref().map_or(hole.ty.span, |name| name.span),
+                    hole: hole.name.as_ref().map_or(hole.shape_span, |name| name.span),
                 });
             }
         }
@@ -312,31 +310,28 @@ pub(crate) fn check_declaration(
             if !seen.insert(id) {
                 continue;
             }
-            let Some(sequence) = working_set.get_type_alias(id).sequence.clone() else {
-                continue;
-            };
-            for branch in &sequence.branches {
-                let inner = Declaration::of(&branch.elements);
-                bound.extend(inner.flags.iter().flat_map(|flag| spec_names(flag)));
-                bound.extend(
-                    (inner.holes.iter())
-                        .filter_map(|hole| hole.join_key())
-                        .map(str::to_string),
-                );
-                providers.extend((inner.sources.iter()).filter_map(
-                    |(source, _)| match source.table {
-                        TableRef::Provider(decl_id) => Some((decl_id, sequence.span)),
-                        _ => None,
-                    },
-                ));
-                providers.extend(
-                    inner
-                        .providers
-                        .iter()
-                        .map(|(decl_id, _)| (*decl_id, sequence.span)),
-                );
-                reached.extend(inner.aliases.iter().copied());
-            }
+            let shape = working_set.get_type_alias(id).shape.clone();
+            let mut inner = Declaration::default();
+            inner.add_shape(&shape);
+            bound.extend(inner.flags.iter().flat_map(|flag| spec_names(flag)));
+            bound.extend(
+                (inner.holes.iter())
+                    .filter_map(|hole| hole.join_key())
+                    .map(str::to_string),
+            );
+            providers.extend((inner.sources.iter()).filter_map(
+                |(source, span)| match source.table {
+                    TableRef::Provider(decl_id) => Some((decl_id, *span)),
+                    _ => None,
+                },
+            ));
+            providers.extend(
+                inner
+                    .providers
+                    .iter()
+                    .map(|(decl_id, span)| (*decl_id, *span)),
+            );
+            reached.extend(inner.aliases.iter().copied());
         }
         for (decl_id, span) in providers {
             let decl = working_set.get_decl(decl_id);
@@ -375,23 +370,31 @@ pub(crate) fn check_route_flags(working_set: &mut StateWorkingSet, route: &[Rout
     let mut parent_words = vec![];
     let mut parent_type = None;
     let mut errors = vec![];
+    let mut deferred = vec![];
     for part in route {
         match part {
             RoutePart::Word(word) => parent_words.push(word.item.as_str()),
             RoutePart::Type(id) => parent_type = Some(id.item),
             RoutePart::Flag { flag, .. } => {
                 let (parent, declared) = match parent_type {
+                    Some(id) if working_set.is_type_predeclared(id) => {
+                        deferred.push((id, flag.clone()));
+                        continue;
+                    }
                     Some(id) => {
                         let alias = working_set.get_type_alias(id);
-                        let declared = alias.sequence.as_ref().is_some_and(|sequence| {
-                            let mut found = false;
-                            sequence.visit(&mut |element| {
-                                if let ElementKind::Flag(spec) = &element.kind {
-                                    found |= spec.spellings().contains(&flag.item);
-                                }
-                            });
-                            found
-                        });
+                        let declared = match &alias.shape {
+                            SyntaxShape::Sequence(sequence) => {
+                                let mut found = false;
+                                sequence.visit(&mut |element| {
+                                    if let ElementKind::Flag(spec) = &element.kind {
+                                        found |= spec.spellings().contains(&flag.item);
+                                    }
+                                });
+                                found
+                            }
+                            _ => false,
+                        };
                         (alias.name.clone(), Some(declared))
                     }
                     None => {
@@ -433,6 +436,9 @@ pub(crate) fn check_route_flags(working_set: &mut StateWorkingSet, route: &[Rout
             }
             RoutePart::Hole(_) | RoutePart::Terminator(_) => {}
         }
+    }
+    for (id, flag) in deferred {
+        working_set.record_deferred_type_route(id, flag);
     }
     for error in errors {
         working_set.error(error);

@@ -253,7 +253,7 @@ impl Expression {
                 }
                 false
             }
-            Expr::Signature(_) => false,
+            Expr::Signature(_) | Expr::TypeAlias(_) => false,
             Expr::String(_) => false,
             Expr::RawString(_) => false,
             // A `$in` variable found within a `Collect` is local, as it's already been wrapped
@@ -415,7 +415,7 @@ impl Expression {
                     }
                 }
             }
-            Expr::Signature(_) => {}
+            Expr::Signature(_) | Expr::TypeAlias(_) => {}
             Expr::String(_) => {}
             Expr::RawString(_) => {}
             Expr::StringInterpolation(items) | Expr::GlobInterpolation(items, _) => {
@@ -591,7 +591,7 @@ impl Expression {
             }
             Expr::ImportPattern(_) => {}
             Expr::Overlay(_) => {}
-            Expr::Signature(_) => {}
+            Expr::Signature(_) | Expr::TypeAlias(_) => {}
             Expr::StringInterpolation(exprs) | Expr::GlobInterpolation(exprs, _) => {
                 for expr in exprs.iter_mut() {
                     expr.replace_in_variable(working_set, new_var_id);

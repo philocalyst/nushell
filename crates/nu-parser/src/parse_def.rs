@@ -6,9 +6,7 @@ use crate::{
     parse_keywords::{find_keyword_decl, is_uncallable_name, reject_parser_keyword_name},
     parse_patterns::check_binding_type,
     parse_pipelines::redirecting_builtin_error,
-    parse_sequence::{
-        check_declaration, check_route_flags, is_sequence_type, parse_route, predeclared_type,
-    },
+    parse_sequence::{check_declaration, check_route_flags, parse_route},
     parse_shape_specs::BUILTIN_TYPE_NAMES,
     parse_type_alias::is_valid_type_alias_name,
     parser::{
@@ -76,28 +74,17 @@ pub fn parse_def_predecl(working_set: &mut StateWorkingSet, spans: &[Span]) {
             b"def" => false,
             b"extern" => true,
             b"type" => {
-                // The name and position of a type alias are recorded, so that a use above the
-                // definition can be reported as such; an ordinary type is parsed in order. One
-                // written in the completion language is declared now, so that the sequences of
-                // the block can name each other in any order; its statement fills it in.
-                if let [name, equals, ref rhs @ ..] = spans[pos..]
+                // Every valid `type` statement in the block is predeclared with a `TypeAliasId`
+                // before statements run; the statement fills its shape in, and the post-block
+                // check allows forward/recursive edges only through `Sequence`.
+                if let [name, equals, ..] = spans[pos..]
                     && working_set.get_span_contents(equals) == b"="
                 {
-                    let statement = Span::concat(spans);
                     let name = working_set.get_span_contents(name).to_vec();
-                    if !rhs.is_empty()
-                        && is_sequence_type(
-                            working_set,
-                            working_set.get_span_contents(Span::concat(rhs)),
-                        )
-                        && is_valid_type_alias_name(&name)
+                    if is_valid_type_alias_name(&name)
                         && !BUILTIN_TYPE_NAMES.contains(&name.as_slice())
                     {
-                        let name = String::from_utf8_lossy(&name).into_owned();
-                        let alias =
-                            predeclared_type(working_set, name, Span::concat(rhs), statement);
-                        working_set.add_type_alias(alias);
-                    } else {
+                        let statement = Span::concat(spans);
                         working_set.add_type_predecl(name, statement);
                     }
                 }

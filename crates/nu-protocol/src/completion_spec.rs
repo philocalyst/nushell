@@ -6,7 +6,7 @@
 //! own grammar and the highlighter and language server can point into them. Nothing here is
 //! used to run a command: an `extern`'s [`Signature`] keeps its ordinary parameters for that.
 
-use crate::{Completion, DeclId, Signature, Span, Spanned, SyntaxShape, TypeAliasId, Value};
+use crate::{DeclId, Signature, Span, Spanned, SyntaxShape, TypeAliasId, Value};
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf, time::Duration};
 
@@ -108,7 +108,10 @@ pub struct Hole {
     pub optional: bool,
     /// Written `...name: TYPE`: a rest positional, read word by word.
     pub rest: bool,
-    pub ty: TypeExpr,
+    /// The type of the hole, including any `@source` via [`SyntaxShape::WithCompletion`].
+    pub shape: SyntaxShape,
+    /// The span of the type (without its `@source`).
+    pub shape_span: Span,
 }
 
 impl Hole {
@@ -118,59 +121,8 @@ impl Hole {
         self.name
             .as_ref()
             .map(|name| name.item.as_str())
-            .or_else(|| self.ty.column())
+            .or_else(|| self.shape.table_column())
     }
-}
-
-/// The type of a hole or a flag's value, with the source of its completions.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TypeExpr {
-    pub kind: TypeKind,
-    /// The span of the type, without its `@source`.
-    pub span: Span,
-    /// What `@source` offers, if one is written.
-    pub completion: Option<Completion>,
-    /// The span of the `@source`, from the `@`.
-    pub completion_span: Option<Span>,
-}
-
-impl TypeExpr {
-    /// The column a table source offers, when it names one; for `list<T>`, `T`'s.
-    pub fn column(&self) -> Option<&str> {
-        match (&self.completion, &self.kind) {
-            (Some(Completion::Table(table)), _) => table.column.as_ref().map(|c| c.item.as_str()),
-            (None, TypeKind::List(inner)) => inner.column(),
-            _ => None,
-        }
-    }
-}
-
-/// What a [`TypeExpr`] reads.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum TypeKind {
-    /// An ordinary Nushell type: `string`, `int`, `path`, `oneof<…>`.
-    Shape(SyntaxShape),
-    /// `ws`, `text` or `quoted`.
-    Builtin(SequenceBuiltin),
-    /// A `type` alias, which may be defined later in the same block or module and may refer
-    /// back to this one.
-    Alias(TypeAliasId),
-    /// The name of an `extern` inside `list<…>`: the comma-separated words are that command's
-    /// line (`-Wl,<args>: list<ld>`).
-    Command(String),
-    /// `list<T>`: `a,b,c` in one word.
-    List(Box<TypeExpr>),
-    /// `record<k: T, …>`: `key=value` in one word.
-    Record(Vec<RecordField>),
-    /// An inline sequence `[ … ]`.
-    Sequence(Sequence),
-}
-
-/// A field of a `record<k: T, …>` type.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RecordField {
-    pub key: Spanned<String>,
-    pub ty: TypeExpr,
 }
 
 /// The holes the completion language defines for text inside a word.
@@ -193,6 +145,21 @@ impl SequenceBuiltin {
             b"quoted" => Some(Self::Quoted),
             _ => None,
         }
+    }
+
+    /// The name the builtin is written with.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ws => "ws",
+            Self::Text => "text",
+            Self::Quoted => "quoted",
+        }
+    }
+}
+
+impl fmt::Display for SequenceBuiltin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -304,12 +271,12 @@ pub enum FlagValue {
     Switch,
     /// The value is glued to the spelling, in the hole that had no type of its own (`-I<dir>:
     /// directory` reads `-I/usr/include`, no next word). `hole` indexes [`FlagSpec::spelling`];
-    /// that hole carries the type written after `:`.
+    /// that hole carries the shape written after `:`.
     Glued { hole: usize },
-    /// One value: `-p: int`, or the glued value of `-I<dir>: directory`.
-    Value(TypeExpr),
+    /// One value: `-p: int`. The span covers the type without its `@source`.
+    Value(Spanned<SyntaxShape>),
     /// `--files: ...path`: several words, up to the next flag.
-    Variadic(TypeExpr),
+    Variadic(Spanned<SyntaxShape>),
     /// `--arg: [name: T, value: U]`: a fixed number of words, one per hole.
     Words(Vec<Hole>),
 }

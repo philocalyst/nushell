@@ -357,7 +357,7 @@ fn convert_to_value(
             expr.span,
             "row conditions not supported in nuon",
         )),
-        Expr::Signature(..) => Err(truncated_nuon_error(
+        Expr::Signature(..) | Expr::TypeAlias(..) => Err(truncated_nuon_error(
             original_text,
             expr.span,
             "signatures not supported in nuon",

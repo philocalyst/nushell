@@ -771,6 +771,7 @@ impl Vetting<'_> {
             | Expr::ImportPattern(_)
             | Expr::Overlay(_)
             | Expr::Signature(_)
+            | Expr::TypeAlias(_)
             | Expr::Garbage => Some(format!("it has {}", expression.expr.description())),
             _ => None,
         }

@@ -1,4 +1,4 @@
-use crate::{DeclId, ModuleId, OverlayId, Span, TypeAliasId, VarId};
+use crate::{DeclId, ModuleId, OverlayId, Span, Spanned, TypeAliasId, VarId};
 use rustc_hash::FxBuildHasher;
 use std::{
     collections::HashMap,
@@ -316,6 +316,16 @@ impl<'a> VisibilityStack<'a> {
     }
 }
 
+/// A reference to a predeclared type alias before its statement finished parsing (outside a
+/// [`SyntaxShape::Sequence`](crate::SyntaxShape::Sequence)), checked once the block's types have
+/// their final shapes.
+#[derive(Debug, Clone)]
+pub struct ForwardTypeRef {
+    pub id: TypeAliasId,
+    pub use_span: Span,
+    pub def_span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub struct ScopeFrame {
     /// List of both active and inactive overlays in this ScopeFrame.
@@ -335,9 +345,18 @@ pub struct ScopeFrame {
     /// temporary storage for predeclarations
     pub predecls: DeclNameMap,
 
-    /// Where each `type` statement of the block being parsed is, by alias name; filled in with
-    /// the predeclarations and used only to tell a use before the definition from an unknown type.
-    pub type_predecls: HashMap<Vec<u8>, Vec<Span>>,
+    /// Predeclared `type` statements of the block being parsed that have not yet finished
+    /// parsing, keyed by alias name. Each entry holds its reserved [`TypeAliasId`] and the
+    /// statement's span so sequence types can refer to each other in any order and recursively.
+    pub type_predecls: HashMap<Vec<u8>, Vec<(TypeAliasId, Span)>>,
+
+    /// References to predeclared types outside a sequence, verified after the block's `type`
+    /// statements are parsed so non-sequence forward and recursive aliases still report errors.
+    pub forward_type_refs: Vec<ForwardTypeRef>,
+
+    /// Section route flags targeting a predeclared type alias (`extern "ff-output -f mp4"` above
+    /// `type ff-output`), verified after the block's `type` statements are parsed.
+    pub deferred_type_routes: Vec<(TypeAliasId, Spanned<String>)>,
 
     /// Variables that `unlet` hid while this frame was parsed (see
     /// [`StateWorkingSet::hide_variable`](crate::engine::StateWorkingSet::hide_variable)). Only
@@ -359,6 +378,8 @@ impl ScopeFrame {
             removed_overlays: vec![],
             predecls: DeclNameMap::new(),
             type_predecls: HashMap::new(),
+            forward_type_refs: vec![],
+            deferred_type_routes: vec![],
             hidden_vars: vec![],
             hidden_modules: vec![],
         }
@@ -371,6 +392,8 @@ impl ScopeFrame {
             removed_overlays: vec![],
             predecls: DeclNameMap::new(),
             type_predecls: HashMap::new(),
+            forward_type_refs: vec![],
+            deferred_type_routes: vec![],
             hidden_vars: vec![],
             hidden_modules: vec![],
         }

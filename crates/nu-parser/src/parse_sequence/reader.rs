@@ -1,231 +1,13 @@
-//! Reading sequences, flags and types.
+//! Reading sequences, groups, flags and holes using the shared [`Reader`].
 
-use super::{Level, ends_word, is_commented_out_parameter, is_name_byte, is_separator};
-use crate::parse_shape_specs::parse_shape_name;
+use super::{Level, ends_word, is_commented_out_parameter, is_name_byte};
+use crate::parse_shape_specs::Reader;
 use nu_protocol::{
-    Branch, Element, ElementKind, FlagSpec, FlagValue, Group, Hole, ParseError, RecordField,
-    Repeat, Sequence, SequenceBuiltin, Span, Spanned, SpellingPart, SyntaxShape, TypeExpr,
-    TypeKind, engine::StateWorkingSet,
+    Branch, Element, ElementKind, FlagSpec, FlagValue, Group, Hole, ParseError, Repeat, Sequence,
+    Span, Spanned, SpellingPart, SyntaxShape,
 };
 
-/// Reads the completion language from one span of the source.
-pub(super) struct Reader<'a, 'b> {
-    pub(super) working_set: &'a mut StateWorkingSet<'b>,
-    pub(super) src: Vec<u8>,
-    pub(super) base: usize,
-    pub(super) pos: usize,
-}
-
-impl<'a, 'b> Reader<'a, 'b> {
-    pub(super) fn new(working_set: &'a mut StateWorkingSet<'b>, span: Span) -> Self {
-        let src = working_set.get_span_contents(span).to_vec();
-        Self {
-            working_set,
-            src,
-            base: span.start,
-            pos: 0,
-        }
-    }
-
-    pub(super) fn peek(&self) -> Option<u8> {
-        self.src.get(self.pos).copied()
-    }
-
-    pub(super) fn peek_at(&self, at: usize) -> Option<u8> {
-        self.src.get(at).copied()
-    }
-
-    pub(super) fn rest(&self) -> &[u8] {
-        &self.src[self.pos.min(self.src.len())..]
-    }
-
-    pub(super) fn span(&self, start: usize, end: usize) -> Span {
-        Span::new(self.base + start, self.base + end)
-    }
-
-    pub(super) fn text(&self, start: usize, end: usize) -> String {
-        String::from_utf8_lossy(&self.src[start..end]).into_owned()
-    }
-
-    pub(super) fn spanned(&self, start: usize, end: usize) -> Spanned<String> {
-        Spanned {
-            item: self.text(start, end),
-            span: self.span(start, end),
-        }
-    }
-
-    pub(super) fn invalid(
-        &mut self,
-        message: &str,
-        label: &str,
-        start: usize,
-        end: usize,
-        help: &str,
-    ) {
-        let help = (!help.is_empty()).then(|| help.to_string());
-        let span = self.span(start, end.max(start));
-        self.working_set.error(ParseError::InvalidSequence(
-            message.into(),
-            span,
-            label.into(),
-            help,
-        ));
-    }
-
-    pub(super) fn skip_spaces(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t')) {
-            self.pos += 1;
-        }
-    }
-
-    pub(super) fn skip_whitespace(&mut self) {
-        while self.peek().is_some_and(|byte| byte.is_ascii_whitespace()) {
-            self.pos += 1;
-        }
-    }
-
-    /// Skip whitespace, commas and comments, returning each comment with whether it stands on
-    /// a line of its own.
-    pub(super) fn skip_trivia(&mut self) -> Vec<(String, bool)> {
-        let mut comments = vec![];
-        loop {
-            match self.peek() {
-                Some(byte) if is_separator(byte) => self.pos += 1,
-                Some(b'#') => {
-                    let start = self.pos;
-                    let standalone = self.src[..start]
-                        .rsplit(|byte| *byte == b'\n')
-                        .next()
-                        .is_some_and(|line| line.iter().all(u8::is_ascii_whitespace));
-                    while self.peek().is_some_and(|byte| byte != b'\n') {
-                        self.pos += 1;
-                    }
-                    let comment = self.text(start + 1, self.pos).trim().to_string();
-                    comments.push((comment, standalone));
-                }
-                _ => return comments,
-            }
-        }
-    }
-
-    /// Read a name made of letters, digits, `_` and `-`, returning where it starts and ends.
-    pub(super) fn read_name(&mut self) -> (usize, usize) {
-        let start = self.pos;
-        while self.peek().is_some_and(is_name_byte) {
-            self.pos += 1;
-        }
-        (start, self.pos)
-    }
-
-    /// The index just past the quote that closes the one at `open`.
-    pub(super) fn quote_end(&self, open: usize) -> Option<usize> {
-        let quote = self.src[open];
-        let mut at = open + 1;
-        while at < self.src.len() {
-            match self.src[at] {
-                b'\\' if quote == b'"' => at += 2,
-                byte if byte == quote => return Some(at + 1),
-                _ => at += 1,
-            }
-        }
-        None
-    }
-
-    /// The index just past the bracket that closes the one at `open`, skipping quoted text.
-    pub(super) fn closing(&self, open: usize) -> Option<usize> {
-        let (opener, closer) = match self.src[open] {
-            b'(' => (b'(', b')'),
-            b'[' => (b'[', b']'),
-            b'<' => (b'<', b'>'),
-            _ => return None,
-        };
-        let mut depth = 0usize;
-        let mut at = open;
-        while at < self.src.len() {
-            match self.src[at] {
-                b'"' | b'\'' | b'`' => {
-                    at = self.quote_end(at)?;
-                    continue;
-                }
-                byte if byte == opener => depth += 1,
-                byte if byte == closer => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(at + 1);
-                    }
-                }
-                _ => {}
-            }
-            at += 1;
-        }
-        None
-    }
-
-    /// Like [`Self::closing`], reporting an unclosed bracket and running to the end.
-    pub(super) fn closing_or_report(&mut self, open: usize, closer: &'static str) -> usize {
-        match self.closing(open) {
-            Some(end) => end,
-            None => {
-                let open_span = self.span(open, open + 1);
-                let end = self.span(self.src.len(), self.src.len());
-                self.working_set
-                    .error(ParseError::unclosed(closer, open_span, end));
-                self.src.len()
-            }
-        }
-    }
-
-    /// The bracket that closes the one at `open`, as the end of what the brackets hold and the
-    /// position just past the closer. Unclosed, as a line being written is, both are the end of
-    /// the text, and that is reported.
-    pub(super) fn bracket_bounds(&mut self, open: usize, closer: &'static str) -> (usize, usize) {
-        match self.closing(open) {
-            Some(end) => (end - 1, end),
-            None => {
-                let end = self.closing_or_report(open, closer);
-                (end, end)
-            }
-        }
-    }
-
-    /// Read the quoted string at the current position, returning its text and the bounds of its
-    /// contents. Double quotes take the usual escapes.
-    pub(super) fn read_quoted(&mut self) -> Option<(String, usize, usize)> {
-        let open = self.pos;
-        let Some(end) = self.quote_end(open) else {
-            let quote = (self.src[open] as char).to_string();
-            let open_span = self.span(open, open + 1);
-            let end_span = self.span(self.src.len(), self.src.len());
-            self.working_set
-                .error(ParseError::unclosed(quote, open_span, end_span));
-            self.pos = self.src.len();
-            return None;
-        };
-        self.pos = end;
-        let contents = &self.src[open + 1..end - 1];
-        let text = if self.src[open] == b'"' {
-            let mut out = Vec::with_capacity(contents.len());
-            let mut bytes = contents.iter();
-            while let Some(&byte) = bytes.next() {
-                if byte != b'\\' {
-                    out.push(byte);
-                    continue;
-                }
-                match bytes.next() {
-                    Some(b'n') => out.push(b'\n'),
-                    Some(b't') => out.push(b'\t'),
-                    Some(b'r') => out.push(b'\r'),
-                    Some(&other) => out.push(other),
-                    None => out.push(b'\\'),
-                }
-            }
-            String::from_utf8_lossy(&out).into_owned()
-        } else {
-            String::from_utf8_lossy(contents).into_owned()
-        };
-        Some((text, open + 1, end - 1))
-    }
-
+impl Reader<'_, '_> {
     /// Read alternatives up to `close` (or the end): branches separated by `|`.
     pub(super) fn parse_sequence(&mut self, close: Option<u8>, level: Level) -> Sequence {
         let start = self.pos;
@@ -240,7 +22,7 @@ impl<'a, 'b> Reader<'a, 'b> {
         }
     }
 
-    pub(super) fn parse_branch(&mut self, close: Option<u8>, level: Level) -> Branch {
+    fn parse_branch(&mut self, close: Option<u8>, level: Level) -> Branch {
         let mut elements: Vec<Element> = vec![];
         self.skip_trivia();
         let start = self.pos;
@@ -358,7 +140,7 @@ impl<'a, 'b> Reader<'a, 'b> {
     }
 
     /// A `[ … ]` at the current position, as a sequence.
-    pub(super) fn parse_bracketed(&mut self) -> Sequence {
+    pub(crate) fn parse_bracketed(&mut self) -> Sequence {
         let open = self.pos;
         self.pos += 1;
         let body = self.parse_sequence(Some(b']'), Level::Nested);
@@ -366,7 +148,7 @@ impl<'a, 'b> Reader<'a, 'b> {
         body
     }
 
-    pub(super) fn expect_closer(&mut self, open: usize, closer: u8) {
+    fn expect_closer(&mut self, open: usize, closer: u8) {
         if self.peek() == Some(closer) {
             self.pos += 1;
         } else {
@@ -378,7 +160,7 @@ impl<'a, 'b> Reader<'a, 'b> {
         }
     }
 
-    pub(super) fn parse_group(&mut self) -> ElementKind {
+    fn parse_group(&mut self) -> ElementKind {
         let open = self.pos;
         self.pos += 1;
         let body = self.parse_sequence(Some(b')'), Level::Nested);
@@ -401,7 +183,7 @@ impl<'a, 'b> Reader<'a, 'b> {
     }
 
     /// A quoted literal, or a quoted flag spelling followed by `:` (`"-c:<stream>": string`).
-    pub(super) fn parse_quoted_element(&mut self) -> Option<ElementKind> {
+    fn parse_quoted_element(&mut self) -> Option<ElementKind> {
         let start = self.pos;
         let (text, contents_start, contents_end) = self.read_quoted()?;
         if matches!(self.peek(), Some(b':' | b'*')) && text.starts_with(['-', '+', '/']) {
@@ -416,7 +198,7 @@ impl<'a, 'b> Reader<'a, 'b> {
         Some(ElementKind::Literal(text))
     }
 
-    pub(super) fn parse_rest_hole(&mut self, level: Level) -> Option<ElementKind> {
+    fn parse_rest_hole(&mut self, level: Level) -> Option<ElementKind> {
         let start = self.pos;
         self.pos += 3;
         let (name_start, name_end) = self.read_name();
@@ -440,37 +222,36 @@ impl<'a, 'b> Reader<'a, 'b> {
             );
         }
         let name = self.spanned(name_start, name_end);
-        let ty = self.parse_annotation();
+        let parsed = self.parse_annotation();
         Some(ElementKind::Hole(Hole {
             name: Some(name),
             optional: false,
             rest: true,
-            ty,
+            shape: parsed.item,
+            shape_span: parsed.span,
         }))
     }
 
     /// `: TYPE` after a name, or `any` when there is none; then any default value, which an
     /// `extern` ignores as a signature does.
-    pub(super) fn parse_annotation(&mut self) -> TypeExpr {
-        let ty = if self.peek() == Some(b':') {
+    fn parse_annotation(&mut self) -> Spanned<SyntaxShape> {
+        let parsed = if self.peek() == Some(b':') {
             self.pos += 1;
             self.skip_whitespace();
-            self.parse_type_expr()
+            self.parse_shape(true)
         } else {
-            TypeExpr {
-                kind: TypeKind::Shape(SyntaxShape::Any),
+            Spanned {
+                item: SyntaxShape::Any,
                 span: self.span(self.pos, self.pos),
-                completion: None,
-                completion_span: None,
             }
         };
         self.skip_default_value();
-        ty
+        parsed
     }
 
     /// Skip ` = value` after a parameter, which an `extern` accepts and ignores as a signature
     /// does, reporting a second default.
-    pub(super) fn skip_default_value(&mut self) {
+    fn skip_default_value(&mut self) {
         let mut defaults = 0;
         loop {
             let save = self.pos;
@@ -507,7 +288,7 @@ impl<'a, 'b> Reader<'a, 'b> {
     }
 
     /// Skip one value word, with its quotes and brackets.
-    pub(super) fn skip_word(&mut self) {
+    fn skip_word(&mut self) {
         while !ends_word(self.peek()) {
             match self.peek() {
                 Some(b'"' | b'\'' | b'`') => {
@@ -523,18 +304,20 @@ impl<'a, 'b> Reader<'a, 'b> {
 
     /// A word starting with a name: `name: TYPE`, or at the top of an extern a positional, or
     /// elsewhere an anonymous hole of the type the word names.
-    pub(super) fn parse_named(&mut self, level: Level) -> ElementKind {
+    fn parse_named(&mut self, level: Level) -> ElementKind {
         let start = self.pos;
         let (name_start, name_end) = self.read_name();
         let optional = self.peek() == Some(b'?');
         let typed = self.peek_at(self.pos + usize::from(optional)) == Some(b':');
         if level == Level::Nested && !typed {
             self.pos = start;
+            let parsed = self.parse_shape(true);
             return ElementKind::Hole(Hole {
                 name: None,
                 optional: false,
                 rest: false,
-                ty: self.parse_type_expr(),
+                shape: parsed.item,
+                shape_span: parsed.span,
             });
         }
         if optional {
@@ -550,18 +333,19 @@ impl<'a, 'b> Reader<'a, 'b> {
             }
         }
         let name = self.spanned(name_start, name_end);
-        let ty = self.parse_annotation();
+        let parsed = self.parse_annotation();
         ElementKind::Hole(Hole {
             name: Some(name),
             optional,
             rest: false,
-            ty,
+            shape: parsed.item,
+            shape_span: parsed.span,
         })
     }
 
     /// A flag: its spelling (already quoted, or read here), then `: TYPE`, `: ...TYPE` or
     /// `: [name: T, value: U]`.
-    pub(super) fn parse_flag(&mut self, quoted: Option<(usize, usize)>) -> Option<FlagSpec> {
+    fn parse_flag(&mut self, quoted: Option<(usize, usize)>) -> Option<FlagSpec> {
         let (spelling_start, spelling_end) = match quoted {
             Some(bounds) => bounds,
             None => {
@@ -613,11 +397,11 @@ impl<'a, 'b> Reader<'a, 'b> {
             self.skip_whitespace();
             flag.value = if self.rest().starts_with(b"...") {
                 self.pos += 3;
-                FlagValue::Variadic(self.parse_type_expr())
+                FlagValue::Variadic(self.parse_shape(true))
             } else if self.peek() == Some(b'[') && self.is_word_list(self.pos) {
                 self.parse_word_list()
             } else {
-                FlagValue::Value(self.parse_type_expr())
+                FlagValue::Value(self.parse_shape(true))
             };
         }
         self.skip_default_value();
@@ -628,9 +412,10 @@ impl<'a, 'b> Reader<'a, 'b> {
             std::mem::replace(&mut flag.value, FlagValue::Switch),
         ) {
             ([], value) => flag.value = value,
-            ([index], FlagValue::Value(ty)) => {
+            ([index], FlagValue::Value(parsed)) => {
                 if let Some(SpellingPart::Hole(hole)) = flag.spelling.get_mut(*index) {
-                    hole.ty = ty;
+                    hole.shape = parsed.item;
+                    hole.shape_span = parsed.span;
                 }
                 flag.value = FlagValue::Glued { hole: *index };
             }
@@ -655,11 +440,7 @@ impl<'a, 'b> Reader<'a, 'b> {
 
     /// Read the parts and markers of a flag spelling between `start` and `end`, with the
     /// indices of the holes written without a type.
-    pub(super) fn parse_spelling(
-        &mut self,
-        start: usize,
-        end: usize,
-    ) -> Option<(FlagSpec, Vec<usize>)> {
+    fn parse_spelling(&mut self, start: usize, end: usize) -> Option<(FlagSpec, Vec<usize>)> {
         let mut flag = FlagSpec {
             spelling: vec![],
             span: self.span(start, end),
@@ -792,10 +573,10 @@ impl<'a, 'b> Reader<'a, 'b> {
         let (name_start, name_end) = self.read_name();
         let name = self.spanned(name_start, name_end);
         self.skip_spaces();
-        let ty = if self.peek() == Some(b':') {
+        let parsed = if self.peek() == Some(b':') {
             self.pos += 1;
             self.skip_whitespace();
-            Some(self.parse_type_expr())
+            Some(self.parse_shape(true))
         } else {
             None
         };
@@ -812,18 +593,17 @@ impl<'a, 'b> Reader<'a, 'b> {
             );
             return None;
         }
-        let typed = ty.is_some();
-        let ty = ty.unwrap_or_else(|| TypeExpr {
-            kind: TypeKind::Shape(SyntaxShape::Any),
+        let typed = parsed.is_some();
+        let parsed = parsed.unwrap_or_else(|| Spanned {
+            item: SyntaxShape::Any,
             span: self.span(name_end, name_end),
-            completion: None,
-            completion_span: None,
         });
         let hole = Hole {
             name: Some(name),
             optional: false,
             rest: false,
-            ty,
+            shape: parsed.item,
+            shape_span: parsed.span,
         };
         Some((hole, typed))
     }
@@ -831,7 +611,7 @@ impl<'a, 'b> Reader<'a, 'b> {
     /// Whether the `[ … ]` at `open` is a flag's fixed run of words: named holes separated by
     /// commas, as in a signature (`--arg: [name: string, value: string]`). Any other bracketed
     /// value is a sequence read inside one word.
-    pub(super) fn is_word_list(&self, open: usize) -> bool {
+    fn is_word_list(&self, open: usize) -> bool {
         let Some(end) = self.closing(open) else {
             return false;
         };
@@ -853,7 +633,7 @@ impl<'a, 'b> Reader<'a, 'b> {
     }
 
     /// `[name: T, value: U]` after a flag.
-    pub(super) fn parse_word_list(&mut self) -> FlagValue {
+    fn parse_word_list(&mut self) -> FlagValue {
         let open = self.pos;
         let body = self.parse_bracketed();
         let mut holes = vec![];
@@ -879,149 +659,5 @@ impl<'a, 'b> Reader<'a, 'b> {
             self.invalid("A flag with no words", "", open, self.pos, "");
         }
         FlagValue::Words(holes)
-    }
-
-    /// A type, then its `@source` if one follows.
-    pub(super) fn parse_type_expr(&mut self) -> TypeExpr {
-        let start = self.pos;
-        let kind = match self.peek() {
-            Some(b'[') => TypeKind::Sequence(self.parse_bracketed()),
-            Some(byte) if is_name_byte(byte) => {
-                let (name_start, name_end) = self.read_name();
-                if self.peek() == Some(b'<') {
-                    self.parse_generic(name_start, name_end)
-                } else {
-                    self.resolve_type_name(name_start, name_end)
-                }
-            }
-            _ => {
-                let span = self.span(self.pos, self.pos);
-                self.working_set.error(ParseError::Expected("type", span));
-                TypeKind::Shape(SyntaxShape::Any)
-            }
-        };
-        let span = self.span(start, self.pos);
-        let (completion, completion_span) = if self.peek() == Some(b'@') {
-            let at = self.pos;
-            let completion = self.parse_source();
-            (completion, Some(self.span(at, self.pos)))
-        } else {
-            (None, None)
-        };
-        TypeExpr {
-            kind,
-            span,
-            completion,
-            completion_span,
-        }
-    }
-
-    pub(super) fn resolve_type_name(&mut self, start: usize, end: usize) -> TypeKind {
-        let name = &self.src[start..end];
-        if let Some(builtin) = SequenceBuiltin::from_name(name) {
-            return TypeKind::Builtin(builtin);
-        }
-        if let Some(id) = self.working_set.find_type_alias(name) {
-            return TypeKind::Alias(id);
-        }
-        let name = name.to_vec();
-        let span = self.span(start, end);
-        TypeKind::Shape(parse_shape_name(self.working_set, &name, span))
-    }
-
-    /// `list<T>`, `record<k: T, …>`, or another generic Nushell type.
-    pub(super) fn parse_generic(&mut self, name_start: usize, name_end: usize) -> TypeKind {
-        let open = self.pos;
-        let (inner_end, end) = self.bracket_bounds(open, ">");
-        match &self.src[name_start..name_end] {
-            b"list" => {
-                self.pos = open + 1;
-                self.skip_whitespace();
-                let inner = self
-                    .parse_command_name(inner_end)
-                    .unwrap_or_else(|| self.parse_type_expr());
-                self.finish_generic(inner_end, end);
-                TypeKind::List(Box::new(inner))
-            }
-            b"record" => {
-                self.pos = open + 1;
-                let mut fields = vec![];
-                loop {
-                    self.skip_trivia();
-                    if self.pos >= inner_end {
-                        break;
-                    }
-                    let key = match self.peek() {
-                        Some(b'"' | b'\'' | b'`') => match self.read_quoted() {
-                            Some((text, start, end)) => Spanned {
-                                item: text,
-                                span: self.span(start, end),
-                            },
-                            None => break,
-                        },
-                        _ => {
-                            let (key_start, key_end) = self.read_name();
-                            self.spanned(key_start, key_end)
-                        }
-                    };
-                    self.skip_spaces();
-                    if key.item.is_empty() || self.peek() != Some(b':') {
-                        let span = self.span(self.pos, self.pos);
-                        self.working_set
-                            .error(ParseError::Expected("`key: type` in record<…>", span));
-                        break;
-                    }
-                    self.pos += 1;
-                    self.skip_whitespace();
-                    let ty = self.parse_type_expr();
-                    fields.push(RecordField { key, ty });
-                }
-                self.pos = end;
-                TypeKind::Record(fields)
-            }
-            _ => {
-                let span = self.span(name_start, end);
-                let bytes = self.src[name_start..end].to_vec();
-                self.pos = end;
-                TypeKind::Shape(parse_shape_name(self.working_set, &bytes, span))
-            }
-        }
-    }
-
-    /// Step past the `>` of a generic type whose contents end at `inner_end` and which ends at
-    /// `end`, reporting anything left before it.
-    pub(super) fn finish_generic(&mut self, inner_end: usize, end: usize) {
-        self.skip_whitespace();
-        if self.pos < inner_end {
-            let span = self.span(self.pos, inner_end);
-            self.working_set.error(ParseError::ExtraTokens(span));
-        }
-        self.pos = end;
-    }
-
-    /// The name of an extern inside `list<…>` (`list<ld>`): a name that is no type but a
-    /// command, alone up to `inner_end`, where the `>` is.
-    pub(super) fn parse_command_name(&mut self, inner_end: usize) -> Option<TypeExpr> {
-        let start = self.pos;
-        let (name_start, name_end) = self.read_name();
-        let name = &self.src[name_start..name_end];
-        let alone = (self.src.get(name_end..inner_end))
-            .is_some_and(|rest| rest.iter().all(u8::is_ascii_whitespace));
-        let is_command = alone
-            && !name.is_empty()
-            && SequenceBuiltin::from_name(name).is_none()
-            && !crate::parse_shape_specs::BUILTIN_TYPE_NAMES.contains(&name)
-            && self.working_set.find_type_alias(name).is_none()
-            && self.working_set.find_decl(name).is_some();
-        if !is_command {
-            self.pos = start;
-            return None;
-        }
-        Some(TypeExpr {
-            kind: TypeKind::Command(self.text(name_start, name_end)),
-            span: self.span(name_start, name_end),
-            completion: None,
-            completion_span: None,
-        })
     }
 }
