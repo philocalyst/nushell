@@ -11,6 +11,7 @@ version.workspace = true
 bench = false
 
 [dependencies]
+nu-protocol = { workspace = true }
 nu-utils = { workspace = true }
 
 [lints]

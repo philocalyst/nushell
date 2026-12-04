@@ -8,13 +8,13 @@
 //! [`TableCache::wait_for_runs`]), so its rows stream into the open menu. A run that no request
 //! wants any more is cancelled.
 //!
-//! How long rows stay fresh is the source's [`Refresh`]: a provider's `@refresh`, or by default
-//! as long as the files it reads (`open`, `ls`, `glob`) do not change, or [`UNTRACED_TTL`] when
-//! it runs an external command, reads what cannot be traced, or reads more files than are.
+//! How long rows stay fresh is the source's [`RefreshPolicy`]: a provider's `@refresh`, or by
+//! default as long as the files it reads (`open`, `ls`, `glob`) do not change, or [`UNTRACED_TTL`]
+//! when it runs an external command, reads what cannot be traced, or reads more files than are.
 
 use super::{EVALUATION_STACK_SIZE, host};
 use nu_completion::{
-    FileRead, FileReads, Freshness, Kept, Refresh, RequestKind, SourceKey, TableCache, Ticket,
+    FileRead, FileReads, Freshness, Kept, RequestKind, SourceKey, TableCache, Ticket,
 };
 use nu_protocol::{
     DeclId, Purity, RefreshPolicy, Value,
@@ -72,7 +72,7 @@ pub(crate) fn fetch<R>(
     engine_state: &EngineState,
     stack: &Stack,
     key: SourceKey,
-    refresh: Refresh,
+    refresh: RefreshPolicy,
     prepare: impl FnOnce() -> R,
 ) -> Fetched
 where
@@ -84,9 +84,9 @@ where
     // serve it.
     let _request = (!cache.in_request()).then(|| cache.begin_request(RequestKind::Script));
     let keeps = stack.get_config(engine_state).completions.cache_size > 0;
-    let refresh = if keeps { refresh } else { Refresh::Live };
+    let refresh = if keeps { refresh } else { RefreshPolicy::Live };
     let fresh = match refresh {
-        Refresh::Live => Freshness::Live,
+        RefreshPolicy::Live => Freshness::Live,
         _ => Freshness::Fresh,
     };
     // Keeping nothing, only what this request's own run gave counts.
@@ -142,7 +142,7 @@ struct Running {
 }
 
 impl Running {
-    fn finish(mut self, fetched: Option<(SourceRows, Refresh, Option<Vec<FileRead>>)>) {
+    fn finish(mut self, fetched: Option<(SourceRows, RefreshPolicy, Option<Vec<FileRead>>)>) {
         if let Some(ticket) = self.ticket.take() {
             self.cache.finish(ticket, fetched, UNTRACED_TTL);
         }
@@ -163,7 +163,7 @@ impl Drop for Running {
 fn spawn(
     cache: &TableCache<SourceRows>,
     ticket: Ticket,
-    refresh: Refresh,
+    refresh: RefreshPolicy,
     run: impl FnOnce(Arc<AtomicBool>, FileReads) -> Option<SourceRows> + Send + 'static,
 ) {
     let cancel = Arc::clone(&ticket.cancel);
@@ -187,8 +187,8 @@ fn spawn(
                 cancel.store(true, Ordering::Relaxed);
             }
             let refresh = |rows: &SourceRows| match (rows, &refresh) {
-                (Err(_), Refresh::Live) | (Ok(_), _) => refresh.clone(),
-                (Err(_), _) => Refresh::Ttl(UNTRACED_TTL),
+                (Err(_), RefreshPolicy::Live) | (Ok(_), _) => refresh.clone(),
+                (Err(_), _) => RefreshPolicy::Ttl(UNTRACED_TTL),
             };
             running.finish(
                 rows.map(|rows| (refresh(&rows), rows))
@@ -203,41 +203,33 @@ pub(crate) fn provider_refresh(
     working_set: &StateWorkingSet,
     decl_id: DeclId,
     cwd: Option<&Path>,
-) -> Refresh {
+) -> RefreshPolicy {
     let decl = working_set.get_decl(decl_id);
-    let under = |paths: &[String]| -> Vec<std::path::PathBuf> {
-        (paths.iter())
-            .map(|path| match cwd {
-                Some(cwd) => nu_path::expand_path_with(path, cwd, true),
-                None => path.into(),
-            })
-            .collect()
-    };
     match decl.signature().refresh.as_deref() {
-        Some(RefreshPolicy::Once) => Refresh::Once,
-        Some(RefreshPolicy::Live) => Refresh::Live,
-        Some(RefreshPolicy::Ttl(ttl)) => Refresh::Ttl(*ttl),
-        Some(RefreshPolicy::Watch(paths)) => Refresh::Watch {
-            paths: under(paths),
-            ttl: None,
+        Some(RefreshPolicy::Watch { paths, ttl }) => RefreshPolicy::Watch {
+            paths: paths
+                .iter()
+                .map(|path| match cwd {
+                    Some(cwd) => nu_path::expand_path_with(path, cwd, true),
+                    None => path.clone(),
+                })
+                .collect(),
+            ttl: *ttl,
         },
-        Some(RefreshPolicy::TtlAndWatch { ttl, paths }) => Refresh::Watch {
-            paths: under(paths),
-            ttl: Some(*ttl),
-        },
+        Some(policy) => policy.clone(),
         None => match decl.block_id() {
             Some(block_id) => refresh_of_block(working_set, working_set.get_block(block_id)),
-            None => Refresh::Ttl(UNTRACED_TTL),
+            None => RefreshPolicy::Ttl(UNTRACED_TTL),
         },
     }
 }
 
 /// How long what `block` gives stays fresh when nothing says: until a file it reads changes,
 /// when every command it runs computes or reads traced files only; else [`UNTRACED_TTL`].
-pub(crate) fn refresh_of_block(working_set: &StateWorkingSet, block: &Block) -> Refresh {
+pub(crate) fn refresh_of_block(working_set: &StateWorkingSet, block: &Block) -> RefreshPolicy {
     match untraced(working_set, block, 0) {
-        true => Refresh::Ttl(UNTRACED_TTL),
-        false => Refresh::Once,
+        true => RefreshPolicy::Ttl(UNTRACED_TTL),
+        false => RefreshPolicy::Once,
     }
 }
 

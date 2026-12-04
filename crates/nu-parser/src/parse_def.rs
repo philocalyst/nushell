@@ -1319,7 +1319,11 @@ fn refresh_policy(value: &Value) -> Result<RefreshPolicy, ParseError> {
         None | Some(Value::Nothing { .. }) => None,
         Some(Value::List { vals, .. }) => Some(
             vals.iter()
-                .map(|path| path.coerce_string().map_err(|_| invalid("not a path")))
+                .map(|path| {
+                    path.coerce_string()
+                        .map(std::path::PathBuf::from)
+                        .map_err(|_| invalid("not a path"))
+                })
                 .collect::<Result<Vec<_>, _>>()?,
         ),
         Some(_) => return Err(invalid("`--watch` takes a list of paths")),
@@ -1345,9 +1349,8 @@ fn refresh_policy(value: &Value) -> Result<RefreshPolicy, ParseError> {
         Some(_) => return Err(invalid("expected `once`, `live` or a positive duration")),
     };
     match (ttl, paths) {
-        (Some(ttl), Some(paths)) => Ok(RefreshPolicy::TtlAndWatch { ttl, paths }),
+        (ttl, Some(paths)) => Ok(RefreshPolicy::Watch { paths, ttl }),
         (Some(ttl), None) => Ok(RefreshPolicy::Ttl(ttl)),
-        (None, Some(paths)) => Ok(RefreshPolicy::Watch(paths)),
         (None, None) => Err(invalid("says nothing about when to refresh")),
     }
 }

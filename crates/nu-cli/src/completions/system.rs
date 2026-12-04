@@ -72,12 +72,14 @@ impl System {
 
 /// Raw `(value, description)` system items for `nu_completion::Catalog::system`.
 pub(crate) fn list(
-    kind: &str,
+    table: nu_protocol::BuiltinTable,
     engine_state: &nu_protocol::engine::EngineState,
     stack: &nu_protocol::engine::Stack,
 ) -> Option<Vec<(String, Option<String>)>> {
-    match kind {
-        "users" => Some(
+    use nu_protocol::BuiltinTable;
+
+    match table {
+        BuiltinTable::Users => Some(
             ACCOUNTS
                 .get(read_accounts)
                 .users
@@ -86,7 +88,7 @@ pub(crate) fn list(
                 .map(|u| (u.name.clone(), u.full_name.clone()))
                 .collect(),
         ),
-        "groups" => Some(
+        BuiltinTable::Groups => Some(
             ACCOUNTS
                 .get(read_accounts)
                 .groups
@@ -95,14 +97,14 @@ pub(crate) fn list(
                 .map(|g| (g.clone(), None))
                 .collect(),
         ),
-        "processes" | "pids" => Some(
+        BuiltinTable::Processes => Some(
             PROCESSES
                 .get(read_processes)
                 .iter()
                 .map(|p| (p.pid.to_string(), Some(p.name.clone())))
                 .collect(),
         ),
-        "env" => Some(
+        BuiltinTable::Env => Some(
             stack
                 .get_env_var_names(engine_state)
                 .into_iter()
@@ -112,14 +114,7 @@ pub(crate) fn list(
                 })
                 .collect(),
         ),
-        "env-assign" => Some(
-            stack
-                .get_env_var_names(engine_state)
-                .into_iter()
-                .map(|n| (format!("{n}="), None))
-                .collect(),
-        ),
-        "signals" => Some(
+        BuiltinTable::Signals => Some(
             [
                 ("TERM", "Terminate cleanly (15)"),
                 ("KILL", "Kill immediately (9)"),
@@ -135,8 +130,8 @@ pub(crate) fn list(
             .map(|(s, d)| (s.to_owned(), Some(d.to_owned())))
             .collect(),
         ),
-        "hosts" => Some(HOSTS.get(read_ssh_hosts).as_ref().clone()),
-        _ => None,
+        BuiltinTable::Hosts => Some(HOSTS.get(read_ssh_hosts).as_ref().clone()),
+        BuiltinTable::Cwd | BuiltinTable::None => None,
     }
 }
 

@@ -17,7 +17,7 @@ use nu_parser::{
     extern_spec::{DeclaredExterns, table_of_value},
 };
 use nu_protocol::{
-    DeclId, PipelineData, Signals, Span, Value,
+    BuiltinTable, DeclId, PipelineData, Signals, Signature, Span, Value,
     ast::{Block, Expr, Expression, Traverse},
     engine::{EngineState, Stack, StateWorkingSet},
     ir,
@@ -95,8 +95,6 @@ pub(crate) struct NuCatalog<'a> {
     working_set: &'a StateWorkingSet<'a>,
     stack: &'a Stack,
     families: Families,
-    /// The providers the lowered `extern`s name, by the name they name them.
-    providers: HashMap<String, DeclId>,
     /// The commandline up to the cursor, which a provider that declares `buffer` is handed.
     buffer: &'a str,
     /// The signature of the environment providers run in, worked out once it is needed.
@@ -230,7 +228,6 @@ impl<'a> NuCatalog<'a> {
             working_set,
             stack,
             families: Families::of(&declared),
-            providers: declared.providers.clone(),
             buffer: "",
             env: OnceLock::new(),
         }
@@ -250,19 +247,16 @@ impl<'a> NuCatalog<'a> {
         Some(named.unwrap_or(cwd))
     }
 
-    /// The rows of the provider `name` given `params`, in `cwd`: kept ones, or a run's (see
-    /// [`tables::fetch`]). `bind` hands the run its parameters; `inputs` is what else its
-    /// answer depends on (what is typed, for a provider that is handed it).
+    /// The rows of the provider `decl_id` given `params`, in `cwd`: kept ones, or a run's (see
+    /// [`tables::fetch`]). `bind` hands the run its parameters.
     fn fetch(
         &self,
-        name: &str,
+        decl_id: DeclId,
         params: Vec<(String, Vec<String>)>,
         cwd: Option<PathBuf>,
-        bind: impl FnOnce(&mut ir::CallBuilder, &mut Stack, &nu_protocol::Signature, Span)
-        + Send
-        + 'static,
-    ) -> Option<tables::Fetched> {
-        let decl_id = self.provider(name)?;
+        bind: impl FnOnce(&mut ir::CallBuilder, &mut Stack, &Signature, Span) + Send + 'static,
+    ) -> tables::Fetched {
+        let name = self.working_set.get_decl(decl_id).name();
         let key = SourceKey {
             source: tables::source_name(self.working_set, decl_id, name),
             params,
@@ -270,13 +264,9 @@ impl<'a> NuCatalog<'a> {
             env: *(self.env).get_or_init(|| tables::env_signature(self.engine_state, self.stack)),
         };
         let refresh = tables::provider_refresh(self.working_set, decl_id, cwd.as_deref());
-        Some(tables::fetch(
-            self.engine_state,
-            self.stack,
-            key,
-            refresh,
-            || self.provider_run(decl_id, cwd, bind),
-        ))
+        tables::fetch(self.engine_state, self.stack, key, refresh, || {
+            self.provider_run(decl_id, cwd, bind)
+        })
     }
 
     /// A run of the provider `decl_id` in `cwd`, with the parameters `bind` gives it: what its
@@ -350,17 +340,11 @@ impl<'a> NuCatalog<'a> {
 
     /// Whether the provider `decl_id` declares a parameter (positional or flag) `name`.
     fn declares(&self, decl_id: DeclId, name: &str) -> bool {
-        let signature = self.working_set.get_decl(decl_id).signature();
+        let signature = self.working_set.get_decl_signature_shared(decl_id);
         (signature.required_positional.iter())
             .chain(&signature.optional_positional)
             .any(|p| p.name == name)
             || signature.named.iter().any(|f| f.long == name)
-    }
-
-    /// The provider an `extern` names `name`: the declaration it was lowered with, else the
-    /// command of that name in scope.
-    fn provider(&self, name: &str) -> Option<DeclId> {
-        (self.providers.get(name).copied()).or_else(|| self.working_set.find_decl(name.as_bytes()))
     }
 
     /// The catalog, handing providers that declare `buffer` the commandline up to the cursor.
@@ -395,25 +379,28 @@ impl Catalog for NuCatalog<'_> {
             .get(destination)
     }
 
+    fn provider_signature(&self, decl_id: DeclId) -> Option<Arc<Signature>> {
+        Some(self.working_set.get_decl_signature_shared(decl_id))
+    }
+
     fn provide_table(
         &self,
-        name: &str,
+        decl_id: DeclId,
         params: &[(String, Vec<String>)],
         asked: &Asked<'_>,
     ) -> Option<Provided> {
-        let decl_id = self.provider(name)?;
         let mut key = params.to_vec();
         key.extend(self.asked_key(decl_id, asked));
         let params = params.to_vec();
         let inputs_asked = asked_inputs(asked, self.buffer);
         let fetched = self.fetch(
-            name,
+            decl_id,
             key,
             self.cwd_for(asked),
             move |call, stack, sig, span| {
                 bind_params(call, stack, sig, &params, &inputs_asked, span)
             },
-        )?;
+        );
         let table = match fetched.rows {
             Some(Ok(value)) => table_of_answer(&value)?,
             Some(Err(_)) => return None,
@@ -426,31 +413,25 @@ impl Catalog for NuCatalog<'_> {
         })
     }
 
-    /// A provider that declares `token` is handed what is typed and matches it itself.
-    fn narrows(&self, name: &str) -> bool {
-        self.provider(name)
-            .is_some_and(|decl_id| self.declares(decl_id, "token"))
-    }
-
     /// `@expand PROVIDER`: the provider is handed the word as its parameter `word` if it
     /// declares one, and answers the words it stands for, or a table of `name` and `expansion`
     /// (or a record by name) from which the word's row is taken.
-    fn expand(&self, provider: &str, word: &str) -> Option<Vec<String>> {
+    fn expand(&self, provider: DeclId, word: &str) -> Option<Vec<String>> {
         let params = vec![("word".to_owned(), vec![word.to_owned()])];
         let key = params.clone();
         let cwd = self.cwd_for(&Asked::default());
         let fetched = self.fetch(provider, key, cwd, move |call, stack, signature, span| {
             bind_params(call, stack, signature, &params, &[], span)
-        })?;
+        });
         let value = fetched.rows?.ok()?;
         expansion_of(Value::clone(&value), word)
     }
 
-    /// The rows kept fresh for `name` asked with no parameters in `cwd` (the call's `-C`
+    /// The rows kept fresh for `decl_id` asked with no parameters in `cwd` (the call's `-C`
     /// directory, else the working directory), as [`Self::provide_table`] keeps them: a peek
     /// that neither runs the provider nor counts as a use.
-    fn kept_table(&self, name: &str, cwd: Option<&str>) -> Option<Arc<Table>> {
-        let decl_id = self.provider(name)?;
+    fn kept_table(&self, decl_id: DeclId, cwd: Option<&str>) -> Option<Arc<Table>> {
+        let name = self.working_set.get_decl(decl_id).name();
         let asked = Asked {
             cwd,
             ..Asked::default()
@@ -467,11 +448,11 @@ impl Catalog for NuCatalog<'_> {
         }
     }
 
-    fn system(&self, kind: &str, world: &World) -> Option<Vec<(String, Option<String>)>> {
+    fn system(&self, table: BuiltinTable, world: &World) -> Option<Vec<(String, Option<String>)>> {
         if *world != World::Local {
             return None;
         }
-        crate::completions::system::list(kind, self.engine_state, self.stack)
+        crate::completions::system::list(table, self.engine_state, self.stack)
     }
 }
 

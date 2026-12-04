@@ -7,7 +7,7 @@ use nu_completion::{
     script::Quoting,
 };
 use nu_parser::{extern_spec::DeclaredExterns, parse};
-use nu_protocol::engine::StateWorkingSet;
+use nu_protocol::{BuiltinTable, DeclId, engine::StateWorkingSet};
 use nu_utils::time::Instant;
 use std::sync::Arc;
 
@@ -25,22 +25,22 @@ impl Catalog for Shelf {
     fn world(&self, _: &str) -> Admission {
         panic!("highlighting looked up a world")
     }
-    fn system(&self, kind: &str, _: &World) -> Option<Vec<(String, Option<String>)>> {
-        panic!("highlighting asked the system for {kind}")
+    fn system(&self, table: BuiltinTable, _: &World) -> Option<Vec<(String, Option<String>)>> {
+        panic!("highlighting asked the system for {table}")
     }
     fn provide_table(
         &self,
-        name: &str,
+        decl_id: DeclId,
         _: &[(String, Vec<String>)],
         _: &Asked<'_>,
     ) -> Option<Provided> {
-        panic!("highlighting ran the provider {name}")
+        panic!("highlighting ran the provider {}", decl_id.get())
     }
-    fn expand(&self, provider: &str, _: &str) -> Option<Vec<String>> {
-        panic!("highlighting ran the expanding provider {provider}")
+    fn expand(&self, provider: DeclId, _: &str) -> Option<Vec<String>> {
+        panic!("highlighting ran the expanding provider {}", provider.get())
     }
-    fn kept_table(&self, name: &str, _: Option<&str>) -> Option<Arc<Table>> {
-        panic!("highlighting read the rows {name} gave")
+    fn kept_table(&self, decl_id: DeclId, _: Option<&str>) -> Option<Arc<Table>> {
+        panic!("highlighting read the rows {} gave", decl_id.get())
     }
 }
 

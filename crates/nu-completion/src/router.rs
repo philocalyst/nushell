@@ -11,6 +11,7 @@ use crate::{
     table::Table,
     values::{Call, Given, slot_given, superseded_switches, switch_given, values_of},
 };
+use nu_protocol::{BuiltinTable, DeclId, Signature};
 use std::{collections::BTreeSet, fmt, ops::Range, sync::Arc};
 
 /// The most options a typed name may mean for their values to be offered with it.
@@ -49,39 +50,61 @@ pub trait Catalog {
     fn world(&self, _destination: &str) -> Admission {
         Admission::Unresolved
     }
-    /// Supply built-in host system values (`users`, `groups`, `processes`, `pids`, `signals`,
-    /// `env`, `env-assign`, `hosts`) without adding OS dependencies to `nu-completion`.
-    fn system(&self, _kind: &str, _world: &World) -> Option<Vec<(String, Option<String>)>> {
+    /// Supply built-in host system values (`users`, `groups`, `processes`, `signals`, `env`,
+    /// `hosts`) without adding OS dependencies to `nu-completion`.
+    fn system(
+        &self,
+        _table: BuiltinTable,
+        _world: &World,
+    ) -> Option<Vec<(String, Option<String>)>> {
         None
     }
-    /// Run the provider `name` (a `def` whose pipeline ends in a table) in the local world, with
-    /// its parameters bound by name, and what it is `asked`. Each parameter has every value the
-    /// line gives it, in written order: a list parameter takes them all, a scalar the last.
+    /// The signature of a provider declaration, used for its name and parameter metadata
+    /// (such as whether it declares `token`).
+    fn provider_signature(&self, _decl_id: DeclId) -> Option<Arc<Signature>> {
+        None
+    }
+    /// Run the provider `decl_id` (a `def` whose pipeline ends in a table) in the local world,
+    /// with its parameters bound by name, and what it is `asked`. Each parameter has every value
+    /// the line gives it, in written order: a list parameter takes them all, a scalar the last.
     fn provide_table(
         &self,
-        _name: &str,
+        _decl_id: DeclId,
         _params: &[(String, Vec<String>)],
         _asked: &Asked<'_>,
     ) -> Option<Provided> {
         None
     }
-    /// Whether the provider `name` matches what is typed itself (it is handed the typed text,
-    /// as `token`): its rows are offered as they come, and it is asked even for a word that
-    /// begins like an option.
-    fn narrows(&self, _name: &str) -> bool {
-        false
-    }
     /// The words an unknown subcommand `word` stands for, by the expanding provider `provider`
     /// (`@expand git-aliases`: `co` → `checkout`).
-    fn expand(&self, _provider: &str, _word: &str) -> Option<Vec<String>> {
+    fn expand(&self, _provider: DeclId, _word: &str) -> Option<Vec<String>> {
         None
     }
-    /// The rows the provider `name` gave already when asked with no parameters in the directory
-    /// `cwd` (the working directory if `None`), if they are still fresh, without running it or
-    /// counting as a use: what a value written elsewhere on the line is checked against.
-    fn kept_table(&self, _name: &str, _cwd: Option<&str>) -> Option<Arc<Table>> {
+    /// The rows the provider `decl_id` gave already when asked with no parameters in the
+    /// directory `cwd` (the working directory if `None`), if they are still fresh, without
+    /// running it or counting as a use: what a value written elsewhere on the line is checked
+    /// against.
+    fn kept_table(&self, _decl_id: DeclId, _cwd: Option<&str>) -> Option<Arc<Table>> {
         None
     }
+}
+
+/// Whether the provider `decl_id` declares `token` (matching what is typed itself).
+pub(crate) fn provider_narrows(catalog: &dyn Catalog, decl_id: DeclId) -> bool {
+    catalog.provider_signature(decl_id).is_some_and(|sig| {
+        (sig.required_positional.iter())
+            .chain(&sig.optional_positional)
+            .any(|p| p.name == "token")
+            || sig.named.iter().any(|f| f.long == "token")
+    })
+}
+
+/// Display name of the provider `decl_id`, for explanations and witnesses.
+pub(crate) fn provider_name(catalog: &dyn Catalog, decl_id: DeclId) -> String {
+    catalog
+        .provider_signature(decl_id)
+        .map(|sig| sig.name.clone())
+        .unwrap_or_else(|| format!("decl#{}", decl_id.get()))
 }
 
 /// How fresh a provider's answer is.
@@ -918,7 +941,9 @@ impl<'a> Router<'a> {
             Some(Domain::Words(items)) => (items.iter())
                 .map(|item| (item.value.clone(), item.description.clone()))
                 .collect(),
-            Some(Domain::System(kind)) => self.catalog.system(kind, self.world).unwrap_or_default(),
+            Some(Domain::System(table)) => {
+                self.catalog.system(*table, self.world).unwrap_or_default()
+            }
             _ => Vec::new(),
         }
     }
@@ -956,9 +981,9 @@ impl<'a> Router<'a> {
         // take it: a provider handed the token, or a literal spelled with a dash (`env -`).
         let takes_dashes = match spec.domain(slot) {
             Some(Domain::Table(TableDomain {
-                source: TableSource::Provider(name),
+                source: TableSource::Provider(decl_id),
                 ..
-            })) => self.catalog.narrows(name),
+            })) => provider_narrows(self.catalog, *decl_id),
             Some(Domain::Words(items)) => items.iter().any(|item| item.value.starts_with('-')),
             _ => false,
         };
@@ -1092,9 +1117,9 @@ impl<'a> Router<'a> {
                     World::Named(_) => Verdict::Opaque("remote-path".into()),
                 };
             }
-            Domain::System(kind) => {
-                let Some(items) = self.catalog.system(kind, self.world) else {
-                    section.verdict = Verdict::Opaque(format!("system-unavailable:{kind}"));
+            Domain::System(table) => {
+                let Some(items) = self.catalog.system(*table, self.world) else {
+                    section.verdict = Verdict::Opaque(format!("system-unavailable:{table}"));
                     sections.push(section);
                     return;
                 };
@@ -1779,7 +1804,7 @@ pub(crate) fn route<'c, 'w>(
             })
         };
         if expand
-            && let Some(provider) = &root.meta().expand
+            && let Some(provider) = root.meta().expand
             && sub_start < hole
             && let Some(word) = words[sub_start]
             && !known(word)
@@ -2075,8 +2100,8 @@ fn fits_table(
     };
     let rows = match &table.source {
         TableSource::Const(rows) => Arc::clone(rows),
-        TableSource::Provider(name) if table.params.is_empty() => {
-            match catalog.kept_table(name, cwd) {
+        TableSource::Provider(decl_id) if table.params.is_empty() => {
+            match catalog.kept_table(*decl_id, cwd) {
                 Some(rows) => rows,
                 None => return true,
             }

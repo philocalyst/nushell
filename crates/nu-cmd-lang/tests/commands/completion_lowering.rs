@@ -6,13 +6,14 @@ use nu_completion::{
     Table, Verdict, World,
 };
 use nu_parser::{extern_spec::DeclaredExterns, parse};
-use nu_protocol::engine::StateWorkingSet;
+use nu_protocol::{DeclId, Signature, engine::StateWorkingSet};
 use std::{collections::HashMap, sync::Arc};
 
 /// The lowered externs of `source`, and the tables their providers answer with, by provider
 /// name and the parameters they are given (`"jq-keys file=data.json"`), or by name alone.
 struct Shelf {
     specs: Vec<Arc<Spec>>,
+    signatures: HashMap<DeclId, Arc<Signature>>,
     tables: HashMap<String, Table>,
     expansions: HashMap<String, Vec<String>>,
     /// The destinations whose world is admitted, by name.
@@ -34,12 +35,16 @@ impl Catalog for Shelf {
             false => Admission::Unresolved,
         }
     }
+    fn provider_signature(&self, decl_id: DeclId) -> Option<Arc<Signature>> {
+        self.signatures.get(&decl_id).cloned()
+    }
     fn provide_table(
         &self,
-        name: &str,
+        decl_id: DeclId,
         params: &[(String, Vec<String>)],
         _: &Asked<'_>,
     ) -> Option<Provided> {
+        let name = &self.signatures.get(&decl_id)?.name;
         let keyed: String = (params.iter())
             .map(|(k, v)| format!(" {k}={}", v.join(",")))
             .collect();
@@ -50,11 +55,12 @@ impl Catalog for Shelf {
             freshness: Freshness::Fresh,
         })
     }
-    fn expand(&self, _: &str, word: &str) -> Option<Vec<String>> {
+    fn expand(&self, _: DeclId, word: &str) -> Option<Vec<String>> {
         self.expansions.get(word).cloned()
     }
-    fn kept_table(&self, name: &str, cwd: Option<&str>) -> Option<Arc<Table>> {
-        let key = (name.to_owned(), cwd.map(str::to_owned));
+    fn kept_table(&self, decl_id: DeclId, cwd: Option<&str>) -> Option<Arc<Table>> {
+        let name = self.signatures.get(&decl_id)?.name.clone();
+        let key = (name, cwd.map(str::to_owned));
         self.kept.get(&key).cloned()
     }
 }
@@ -76,8 +82,15 @@ impl Shelf {
             "{:#?}",
             working_set.parse_errors
         );
+        let mut signatures = HashMap::new();
+        working_set.traverse_commands(|_, decl_id| {
+            signatures
+                .entry(decl_id)
+                .or_insert_with(|| working_set.get_decl_signature_shared(decl_id));
+        });
         Self {
             specs: DeclaredExterns::of(&working_set).specs,
+            signatures,
             tables: HashMap::new(),
             expansions: HashMap::new(),
             worlds: Vec::new(),
@@ -1003,7 +1016,7 @@ fn readings_route_alike_in_any_order() {
 #[test]
 fn word_lists_offer_their_words_as_written() {
     let shelf = Shelf::of(
-        r#"extern foo [--a: string@[true false null], --n: string@[1 2.5 'x y'], -I*: path]"#,
+        "extern foo [--a: string@[true false null], --n: string@[1 2.5 'x y'], -I*: path]",
     );
     assert_eq!(shelf.offered("foo --a ⌶"), ["false", "null", "true"]);
     assert_eq!(shelf.offered("foo --n ⌶"), ["1", "2.5", "x y"]);

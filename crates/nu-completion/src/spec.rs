@@ -5,6 +5,7 @@ use crate::{
     earley::{Granularity, SeqGrammar, SeqId},
     table::Table,
 };
+use nu_protocol::{BuiltinTable, DeclId, LedgerOp};
 use std::{fmt, ops::Range, sync::Arc};
 
 pub const MAX_INPUTS: usize = 8;
@@ -189,7 +190,7 @@ pub enum TableSource {
     /// A `const` table, known when the spec is read.
     Const(Arc<Table>),
     /// A provider: a `def` whose pipeline ends in a table, run by the host.
-    Provider(String),
+    Provider(DeclId),
 }
 
 /// A column of the source filtered by the values of the hole or slot keyed like it, wherever it
@@ -242,35 +243,14 @@ impl From<&str> for Param {
     }
 }
 
-/// What a ledger hole does with the label it holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LedgerOp {
-    /// Offers labels declared and not yet consumed (`(labels NAME)`).
-    Available,
-    /// Declares a label (`(labels NAME --declare)`).
-    Declare,
-    /// Consumes a declared label (`(labels NAME --consume)`).
-    Consume,
-}
-
-impl fmt::Display for LedgerOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Available => "available",
-            Self::Declare => "declare",
-            Self::Consume => "consume",
-        })
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Domain {
     Words(Vec<WordItem>),
     Text,
     Path,
     Dir,
-    /// Host-provided system domain (`users`, `groups`, `processes`, `pids`, `signals`, `env`, `env-assign`, `hosts`).
-    System(String),
+    /// Host-provided system table (`users`, `groups`, `processes`, `signals`, `env`, `hosts`).
+    System(BuiltinTable),
     Fallback,
     /// Remaining words (or words up to `until` terminators) form a nested command line.
     Command {
@@ -315,7 +295,7 @@ impl fmt::Display for Domain {
             Self::Text => f.write_str("text"),
             Self::Path => f.write_str("path"),
             Self::Dir => f.write_str("dir"),
-            Self::System(kind) => f.write_str(kind),
+            Self::System(table) => f.write_str(table.name()),
             Self::Fallback => f.write_str("fallback"),
             Self::Command { until, .. } if until.is_empty() => f.write_str("command"),
             Self::Command { until, .. } => {
@@ -338,7 +318,7 @@ impl fmt::Display for Domain {
             Self::Table(table) => {
                 match &table.source {
                     TableSource::Const(_) => f.write_str("const table")?,
-                    TableSource::Provider(name) => f.write_str(name)?,
+                    TableSource::Provider(decl) => write!(f, "provider#{}", decl.get())?,
                 }
                 if let Some(column) = &table.column {
                     write!(f, ".{column}")?;
@@ -433,7 +413,7 @@ pub struct ExternMeta {
     /// `--` is an ordinary word (`@no-terminator`).
     pub no_terminator: bool,
     /// A provider expanding an unknown subcommand word into words (`@expand git-aliases`).
-    pub expand: Option<String>,
+    pub expand: Option<DeclId>,
     /// The first word may bundle one-letter options whose values follow (`@bundle`, tar).
     pub bundle: bool,
     /// Flags whose sections replace each other rather than accumulate (`@last-wins [-m]`).

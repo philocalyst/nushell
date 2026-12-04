@@ -681,13 +681,16 @@ fn refresh_says_when_rows_go_stale() {
         ),
         (
             "@refresh --watch [.git/HEAD]",
-            RefreshPolicy::Watch(vec![".git/HEAD".into()]),
+            RefreshPolicy::Watch {
+                paths: vec![".git/HEAD".into()],
+                ttl: None,
+            },
         ),
         (
             "@refresh 2min --watch [a b]",
-            RefreshPolicy::TtlAndWatch {
-                ttl: Duration::from_secs(120),
+            RefreshPolicy::Watch {
                 paths: vec!["a".into(), "b".into()],
+                ttl: Some(Duration::from_secs(120)),
             },
         ),
     ];

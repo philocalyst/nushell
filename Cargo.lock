@@ -4923,6 +4923,7 @@ dependencies = [
 name = "nu-completion"
 version = "0.117.1"
 dependencies = [
+ "nu-protocol",
  "nu-utils",
 ]
 

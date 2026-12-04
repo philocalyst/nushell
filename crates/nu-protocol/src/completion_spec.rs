@@ -8,7 +8,7 @@
 
 use crate::{Completion, DeclId, Signature, Span, Spanned, SyntaxShape, TypeAliasId, Value};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{fmt, path::PathBuf, time::Duration};
 
 /// A bracketed sequence `[ … ]`, or the right-hand side of a `type` alias.
 ///
@@ -409,19 +409,80 @@ pub enum RoutePart {
     Terminator(Span),
 }
 
-/// When a provider's rows go stale, from its `@refresh` attribute.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// When a provider's rows go stale, from its `@refresh` attribute or inferred from its body.
+/// Whatever it says, a change to a file the source was seen to read makes them stale too.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RefreshPolicy {
-    /// `@refresh once`: once per session.
+    /// `@refresh once`: kept until what they were asked with changes.
+    #[default]
     Once,
-    /// `@refresh live`: never cached.
+    /// `@refresh live`: never kept from one request to the next.
     Live,
     /// `@refresh 30sec`: stale after the duration, then refreshed in the background.
     Ttl(Duration),
-    /// `@refresh --watch [paths]`: stale when one of the files changes.
-    Watch(Vec<String>),
-    /// `@refresh 30sec --watch [paths]`: whichever comes first.
-    TtlAndWatch { ttl: Duration, paths: Vec<String> },
+    /// `@refresh --watch [paths]` (optionally with a duration): stale when one of the files
+    /// changes, and after `ttl` if given.
+    Watch {
+        paths: Vec<PathBuf>,
+        ttl: Option<Duration>,
+    },
+}
+
+impl RefreshPolicy {
+    /// The duration after which kept rows go stale, if any.
+    pub fn ttl(&self) -> Option<Duration> {
+        match self {
+            Self::Ttl(ttl) => Some(*ttl),
+            Self::Watch { ttl, .. } => *ttl,
+            Self::Once | Self::Live => None,
+        }
+    }
+
+    /// The paths explicitly watched for changes (`@refresh --watch [..]`).
+    pub fn paths(&self) -> &[PathBuf] {
+        match self {
+            Self::Watch { paths, .. } => paths,
+            _ => &[],
+        }
+    }
+
+    /// This policy for rows whose reads could not be traced: they go stale after `ttl` at
+    /// the latest.
+    pub fn untraced(self, ttl: Duration) -> Self {
+        match self {
+            Self::Once => Self::Ttl(ttl),
+            Self::Ttl(own) => Self::Ttl(own.min(ttl)),
+            Self::Watch { paths, ttl: own } => Self::Watch {
+                paths,
+                ttl: Some(own.map_or(ttl, |own| own.min(ttl))),
+            },
+            Self::Live => Self::Live,
+        }
+    }
+}
+
+impl fmt::Display for RefreshPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Once => f.write_str("once"),
+            Self::Live => f.write_str("live"),
+            Self::Ttl(ttl) => write!(f, "{ttl:?}"),
+            Self::Watch { paths, ttl } => {
+                f.write_str("--watch [")?;
+                for (i, path) in paths.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, "{}", path.display())?;
+                }
+                f.write_str("]")?;
+                match ttl {
+                    Some(ttl) => write!(f, " {ttl:?}"),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
 }
 
 /// A table source: `@source.column(k: v, …)`.
@@ -495,6 +556,12 @@ impl BuiltinTable {
     }
 }
 
+impl fmt::Display for BuiltinTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// `(k: v)` in a table source: rows whose column `k` is `v`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FixedColumn {
@@ -534,7 +601,7 @@ pub struct Ledger {
 }
 
 /// What a [`Ledger`] hole does with its label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LedgerOp {
     /// `(labels NAME)`: offers the labels available.
     Available,
@@ -542,4 +609,14 @@ pub enum LedgerOp {
     Declare,
     /// `(labels NAME --consume)`: offers and consumes one.
     Consume,
+}
+
+impl fmt::Display for LedgerOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Available => "available",
+            Self::Declare => "declare",
+            Self::Consume => "consume",
+        })
+    }
 }

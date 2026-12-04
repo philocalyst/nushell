@@ -12,11 +12,12 @@ use crate::{
     },
     router::{
         Asked, Atom, Deferred, Freshness, Inherited, Note, Owner, Part, Router, Section, Verdict,
-        Witness, call_cwd, push_offer, sub_range,
+        Witness, call_cwd, provider_name, provider_narrows, push_offer, sub_range,
     },
     scan::{Kind, Scan},
-    spec::{Domain, LedgerOp, Param, RuleKind, Slot, Spec, TableDomain, TableSource},
+    spec::{Domain, Param, RuleKind, Slot, Spec, TableDomain, TableSource},
 };
+use nu_protocol::LedgerOp;
 use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
 /// Values by key: what one reading of a declaration gives.
@@ -837,10 +838,10 @@ impl Router<'_> {
                     .map(|i| (i.value.clone(), i.description.clone()))
                     .collect(),
             ),
-            Some(Domain::System(kind)) => match self.catalog.system(kind, self.world) {
+            Some(Domain::System(table)) => match self.catalog.system(*table, self.world) {
                 Some(items) => Some(items),
                 None => {
-                    section.verdict = Verdict::Opaque(format!("system-unavailable:{kind}"));
+                    section.verdict = Verdict::Opaque(format!("system-unavailable:{table}"));
                     None
                 }
             },
@@ -934,10 +935,11 @@ impl Router<'_> {
         let mut narrows = false;
         let (rows, source) = match &table.source {
             TableSource::Const(rows) => (Arc::clone(rows), "const".to_owned()),
-            TableSource::Provider(name) => {
+            TableSource::Provider(decl_id) => {
+                let name = provider_name(self.catalog, *decl_id);
                 let mut asked = Asked::at(cx.atoms, cx.hole, range.clone(), typed);
                 asked.cwd = call_cwd(cx.spec, cx.words, cx.scan, cx.hole, cx.inherited.cwd);
-                let Some(provided) = self.catalog.provide_table(name, &params, &asked) else {
+                let Some(provided) = self.catalog.provide_table(*decl_id, &params, &asked) else {
                     section.verdict = Verdict::Opaque(format!("provider-unavailable:{name}"));
                     return;
                 };
@@ -950,8 +952,8 @@ impl Router<'_> {
                     section.verdict = Verdict::Empty("refreshing");
                     return;
                 }
-                narrows = self.catalog.narrows(name);
-                (provided.table, name.clone())
+                narrows = provider_narrows(self.catalog, *decl_id);
+                (provided.table, name)
             }
         };
         // Without a column: the only one, the one named like the hole, else `value` (what a
@@ -1076,18 +1078,31 @@ mod tests {
         earley::{Granularity, Hole, Lexeme, SeqAtom, SeqFlag, SeqGrammar, SeqId},
         router::{Asked, Atom, Catalog, Freshness, Provided, Router, World},
         spec::{
-            Domain, ExternMeta, Join, LedgerOp, RouteKey, Rule, RuleKind, Slot, SlotKind, Spec,
-            TableDomain, TableSource, WordItem,
+            Domain, ExternMeta, Join, RouteKey, Rule, RuleKind, Slot, SlotKind, Spec, TableDomain,
+            TableSource, WordItem,
         },
         table::Table,
     };
-    use std::{collections::HashMap, sync::Arc};
+    use nu_protocol::{DeclId, LedgerOp, Signature};
+    use std::{
+        collections::HashMap,
+        hash::{DefaultHasher, Hash, Hasher},
+        sync::Arc,
+    };
+
+    /// Synthetic declaration id for a test provider name.
+    fn provider_id(name: &str) -> DeclId {
+        let mut hasher = DefaultHasher::new();
+        name.hash(&mut hasher);
+        DeclId::new((hasher.finish() as usize) & 0x0fff_ffff)
+    }
 
     /// Specs, provider tables (by name, or by name and parameters), and alias expansions.
     #[derive(Default)]
     struct Shelf {
         specs: Vec<Spec>,
         tables: HashMap<String, (Table, Freshness)>,
+        names: HashMap<DeclId, String>,
         expansions: HashMap<&'static str, Vec<String>>,
     }
 
@@ -1097,12 +1112,17 @@ mod tests {
                 .filter(|s| s.route().first().is_some_and(|w| w == head))
                 .collect()
         }
+        fn provider_signature(&self, decl_id: DeclId) -> Option<Arc<Signature>> {
+            let name = self.names.get(&decl_id)?;
+            Some(Arc::new(Signature::build(name)))
+        }
         fn provide_table(
             &self,
-            name: &str,
+            decl_id: DeclId,
             params: &[(String, Vec<String>)],
             _: &Asked<'_>,
         ) -> Option<Provided> {
+            let name = self.names.get(&decl_id)?;
             let keyed: String = (params.iter())
                 .map(|(k, v)| format!(" {k}={}", v.join(",")))
                 .collect();
@@ -1113,13 +1133,15 @@ mod tests {
                 freshness: *freshness,
             })
         }
-        fn expand(&self, _: &str, word: &str) -> Option<Vec<String>> {
+        fn expand(&self, _: DeclId, word: &str) -> Option<Vec<String>> {
             self.expansions.get(word).cloned()
         }
     }
 
     impl Shelf {
         fn table(mut self, name: &str, columns: &[&str], rows: &[&[&str]]) -> Self {
+            let base = name.split(' ').next().unwrap_or(name);
+            self.names.insert(provider_id(base), base.into());
             self.tables
                 .insert(name.into(), (table(columns, rows), Freshness::Fresh));
             self
@@ -1178,7 +1200,7 @@ mod tests {
 
     fn table_column(provider: &str, column: &str, joins: &[&str], params: &[&str]) -> TableDomain {
         TableDomain {
-            source: TableSource::Provider(provider.into()),
+            source: TableSource::Provider(provider_id(provider)),
             column: Some(column.into()),
             fixed: Vec::new(),
             joins: (joins.iter())
@@ -1793,7 +1815,7 @@ mod tests {
             vec![flag("-C", None, true)],
             Vec::new(),
             ExternMeta {
-                expand: Some("git-aliases".into()),
+                expand: Some(provider_id("git-aliases")),
                 ..ExternMeta::default()
             },
             &g,
@@ -2368,7 +2390,7 @@ mod tests {
             vec![flag("--version", None, false)],
             Vec::new(),
             ExternMeta {
-                expand: Some("git-aliases".into()),
+                expand: Some(provider_id("git-aliases")),
                 ..ExternMeta::default()
             },
             &g,
@@ -2378,7 +2400,7 @@ mod tests {
             vec![flag("-C", None, true)],
             Vec::new(),
             ExternMeta {
-                expand: Some("git-aliases".into()),
+                expand: Some(provider_id("git-aliases")),
                 ..ExternMeta::default()
             },
             &g,

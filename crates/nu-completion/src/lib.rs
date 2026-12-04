@@ -1,10 +1,9 @@
-//! The engine of Nushell's completion language: command specs lowered from `extern`s, recursive
-//! sequences parsed by an Earley chart, the scanner of a call's words, option presence rules,
-//! tables of values and how fresh they are, world-scoped relations, and reversible script/word
-//! routing.
+//! The engine of Nushell's completion language: recursive sequences parsed by an Earley chart,
+//! the scanner of a call's words, option presence rules, tables of values and how fresh they are,
+//! highlighting, and reversible script/word routing.
 //!
-//! It depends only on `nu-utils` (for a clock that works in WASM), so it compiles at the base of
-//! the workspace graph and `nu-protocol`, `nu-parser`, and `nu-cli` share one source of truth.
+//! It depends only on `nu-protocol` and `nu-utils` (no parser, engine, or OS crates), so
+//! `nu-parser`, `nu-cli`, and `nu-lsp` share one source of truth over `nu-protocol` data.
 
 pub mod earley;
 pub mod highlight;
@@ -23,8 +22,7 @@ pub use earley::{
 };
 pub use highlight::{Highlight, Highlights, Role, highlight};
 pub use refresh::{
-    CacheEntry, FileRead, FileReads, Kept, Refresh, Request, RequestKind, SourceKey, TableCache,
-    Ticket,
+    CacheEntry, FileRead, FileReads, Kept, Request, RequestKind, SourceKey, TableCache, Ticket,
 };
 pub use router::{
     Admission, Answer, Asked, Atom, Catalog, Deferred, Freshness, Note, Offer, Owner, Part,
@@ -33,7 +31,7 @@ pub use router::{
 pub use rules::{Claim, Standing};
 pub use scan::{Event, Kind, Scan};
 pub use spec::{
-    Arity, Code, Diagnostic, Domain, ExternMeta, Join, LedgerOp, Param, RouteKey, Rule, RuleKind,
-    Slot, SlotKind, Spec, TableDomain, TableSource, Terminator, Values, WordItem,
+    Arity, Code, Diagnostic, Domain, ExternMeta, Join, Param, RouteKey, Rule, RuleKind, Slot,
+    SlotKind, Spec, TableDomain, TableSource, Terminator, Values, WordItem,
 };
 pub use table::{Table, TableError};

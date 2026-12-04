@@ -2,7 +2,7 @@
 //!
 //! A source (a provider an `extern` names, or the user's own pipeline before the cursor) is
 //! kept by [`SourceKey`]: what it is, the values it was given, the directory it ran in and a
-//! signature of the environment. How long its rows stay fresh is its [`Refresh`]; besides that,
+//! signature of the environment. How long its rows stay fresh is its [`RefreshPolicy`]; besides that,
 //! every file the run was seen to read ([`FileReads`]: `open`, `ls`, `glob`) is stamped, and a
 //! change to any of them makes the rows stale.
 //!
@@ -15,6 +15,7 @@
 //! runs it is owed ([`Request::wait_for_runs`]) and answer again with their rows.
 
 use crate::router::Freshness;
+use nu_protocol::RefreshPolicy;
 use nu_utils::time::Instant;
 use std::{
     cell::Cell,
@@ -35,79 +36,6 @@ const CAPACITY: usize = 256;
 const DIRECTORY_ENTRIES: usize = 2_048;
 /// The most files a run is traced reading; past it, its reads are not traced at all.
 const TRACED_READS: usize = 64;
-
-/// When the rows a source gave go stale. Whatever it says, a change to a file the source was
-/// seen to read makes them stale too.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum Refresh {
-    /// Kept until what they were asked with changes (`@refresh once`).
-    #[default]
-    Once,
-    /// Never kept from one request to the next (`@refresh live`).
-    Live,
-    /// Stale this long after they were fetched (`@refresh 30sec`).
-    Ttl(Duration),
-    /// Stale when one of `paths` changes (`@refresh --watch [..]`), and after `ttl` if given.
-    Watch {
-        paths: Vec<PathBuf>,
-        ttl: Option<Duration>,
-    },
-}
-
-impl Refresh {
-    fn ttl(&self) -> Option<Duration> {
-        match self {
-            Self::Ttl(ttl) => Some(*ttl),
-            Self::Watch { ttl, .. } => *ttl,
-            Self::Once | Self::Live => None,
-        }
-    }
-
-    fn paths(&self) -> &[PathBuf] {
-        match self {
-            Self::Watch { paths, .. } => paths,
-            _ => &[],
-        }
-    }
-
-    /// This refresh for rows whose reads could not be traced: they go stale after `ttl` at
-    /// the latest.
-    pub fn untraced(self, ttl: Duration) -> Self {
-        match self {
-            Self::Once => Self::Ttl(ttl),
-            Self::Ttl(own) => Self::Ttl(own.min(ttl)),
-            Self::Watch { paths, ttl: own } => Self::Watch {
-                paths,
-                ttl: Some(own.map_or(ttl, |own| own.min(ttl))),
-            },
-            Self::Live => Self::Live,
-        }
-    }
-}
-
-impl fmt::Display for Refresh {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Once => f.write_str("once"),
-            Self::Live => f.write_str("live"),
-            Self::Ttl(ttl) => write!(f, "{ttl:?}"),
-            Self::Watch { paths, ttl } => {
-                f.write_str("--watch [")?;
-                for (i, path) in paths.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(" ")?;
-                    }
-                    write!(f, "{}", path.display())?;
-                }
-                f.write_str("]")?;
-                match ttl {
-                    Some(ttl) => write!(f, " {ttl:?}"),
-                    None => Ok(()),
-                }
-            }
-        }
-    }
-}
 
 /// What a source was asked with: the source itself (a provider and a fingerprint of its
 /// definition, or the text of a pipeline), the values bound to its parameters, the directory it
@@ -276,7 +204,7 @@ impl Ticket {
 pub struct CacheEntry {
     pub key: SourceKey,
     pub freshness: Freshness,
-    pub refresh: Refresh,
+    pub refresh: RefreshPolicy,
     /// How long ago the rows were fetched; `None` while the first run is going.
     pub age: Option<Duration>,
     /// The files whose change makes the rows stale.
@@ -288,7 +216,7 @@ struct Entry<V> {
     fetched: Instant,
     /// When the rows were last looked up.
     used: Instant,
-    refresh: Refresh,
+    refresh: RefreshPolicy,
     stamps: Vec<Stamp>,
     /// The requests that wanted the run that fetched it: live rows serve only those.
     requests: Vec<u64>,
@@ -315,8 +243,8 @@ impl Timely {
 impl<V> Entry<V> {
     fn timely(&self, request: u64) -> Timely {
         match &self.refresh {
-            Refresh::Live if self.requests.contains(&request) => Timely::Fresh,
-            Refresh::Live => Timely::Stale,
+            RefreshPolicy::Live if self.requests.contains(&request) => Timely::Fresh,
+            RefreshPolicy::Live => Timely::Stale,
             refresh
                 if refresh
                     .ttl()
@@ -406,7 +334,7 @@ struct Shared<V> {
     finished: Condvar,
 }
 
-/// The rows completion's sources gave, kept by [`SourceKey`] and refreshed as their [`Refresh`]
+/// The rows completion's sources gave, kept by [`SourceKey`] and refreshed as their [`RefreshPolicy`]
 /// says. Clones share what is kept.
 pub struct TableCache<V> {
     shared: Arc<Shared<V>>,
@@ -521,14 +449,14 @@ impl<V: Clone> TableCache<V> {
             run.want(current);
         }
         let Some(entry) = (inner.entries.get_mut(key))
-            .filter(|entry| !live_only || entry.refresh == Refresh::Live)
+            .filter(|entry| !live_only || entry.refresh == RefreshPolicy::Live)
         else {
             return Kept::Missing;
         };
         entry.used = Instant::now();
         let (value, live, timely) = (
             entry.value.clone(),
-            entry.refresh == Refresh::Live,
+            entry.refresh == RefreshPolicy::Live,
             entry.timely(request),
         );
         drop(inner);
@@ -572,7 +500,7 @@ impl<V: Clone> TableCache<V> {
     pub fn finish(
         &self,
         ticket: Ticket,
-        fetched: Option<(V, Refresh, Option<Vec<FileRead>>)>,
+        fetched: Option<(V, RefreshPolicy, Option<Vec<FileRead>>)>,
         untraced: Duration,
     ) {
         // Stamping touches the file system: done before the lock is taken.
@@ -611,7 +539,7 @@ impl<V: Clone> TableCache<V> {
         let wanted = wanted.map(|mut wanted| {
             if fetched
                 .as_ref()
-                .is_some_and(|(_, refresh, _)| *refresh == Refresh::Live)
+                .is_some_and(|(_, refresh, _)| *refresh == RefreshPolicy::Live)
             {
                 wanted.retain(|request| inner.active.contains(request));
             }
@@ -619,7 +547,7 @@ impl<V: Clone> TableCache<V> {
         });
         if let (Some(wanted), Some((value, refresh, stamps))) = (wanted, fetched)
             && !ticket.cancel.load(Ordering::Relaxed)
-            && (refresh != Refresh::Live || !wanted.is_empty())
+            && (refresh != RefreshPolicy::Live || !wanted.is_empty())
         {
             if inner.entries.len() >= CAPACITY && !inner.entries.contains_key(&ticket.key) {
                 let oldest = (inner.entries.iter())
@@ -692,7 +620,7 @@ impl<V: Clone> TableCache<V> {
         let inner = self.inner();
         let running = inner.runs.contains_key(key);
         let entry = inner.entries.get(key)?;
-        let (live, timely) = (entry.refresh == Refresh::Live, entry.timely(request));
+        let (live, timely) = (entry.refresh == RefreshPolicy::Live, entry.timely(request));
         drop(inner);
         Some(freshness(running, live, timely))
     }
@@ -718,7 +646,7 @@ impl<V: Clone> TableCache<V> {
             .map(|key| CacheEntry {
                 key: key.clone(),
                 freshness: Freshness::Refreshing,
-                refresh: Refresh::Once,
+                refresh: RefreshPolicy::Once,
                 age: None,
                 watched: Vec::new(),
             })
@@ -726,7 +654,7 @@ impl<V: Clone> TableCache<V> {
         drop(inner);
         let mut out: Vec<CacheEntry> = (kept.into_iter())
             .map(|(mut shown, running, timely)| {
-                shown.freshness = freshness(running, shown.refresh == Refresh::Live, timely);
+                shown.freshness = freshness(running, shown.refresh == RefreshPolicy::Live, timely);
                 shown
             })
             .collect();
@@ -817,7 +745,8 @@ impl<V: Clone> Drop for Request<V> {
             entries, active, ..
         } = &mut *inner;
         entries.retain(|_, entry| {
-            entry.refresh != Refresh::Live || entry.requests.iter().any(|r| active.contains(r))
+            entry.refresh != RefreshPolicy::Live
+                || entry.requests.iter().any(|r| active.contains(r))
         });
         drop(inner);
         CURRENT.set(self.previous);
@@ -849,7 +778,7 @@ mod tests {
         }
     }
 
-    fn fetch(cache: &TableCache<u32>, key: &SourceKey, value: u32, refresh: Refresh) {
+    fn fetch(cache: &TableCache<u32>, key: &SourceKey, value: u32, refresh: RefreshPolicy) {
         let ticket = cache.start(key).expect("not running");
         cache.finish(ticket, Some((value, refresh, Some(Vec::new()))), UNTRACED);
     }
@@ -858,8 +787,8 @@ mod tests {
     fn once_stays_fresh_and_live_serves_only_its_request() {
         let cache = TableCache::default();
         let first = cache.begin_request(RequestKind::Editor);
-        fetch(&cache, &key("once"), 1, Refresh::Once);
-        fetch(&cache, &key("live"), 2, Refresh::Live);
+        fetch(&cache, &key("once"), 1, RefreshPolicy::Once);
+        fetch(&cache, &key("live"), 2, RefreshPolicy::Live);
         assert_eq!(cache.kept(&key("live")), Kept::Fresh(2));
         assert_eq!(cache.freshness(&key("live")), Some(Freshness::Live));
         drop(first);
@@ -873,12 +802,12 @@ mod tests {
     #[test]
     fn keeping_nothing_reads_only_the_requests_own_live_rows() {
         let cache = TableCache::default();
-        fetch(&cache, &key("source"), 1, Refresh::Once);
+        fetch(&cache, &key("source"), 1, RefreshPolicy::Once);
         let request = cache.begin_request(RequestKind::Editor);
         // Rows kept before are not read when nothing may be kept.
         assert_eq!(cache.kept_live(&key("source")), Kept::Missing);
         let ticket = cache.start(&key("source")).expect("a run");
-        cache.finish(ticket, Some((2, Refresh::Live, None)), UNTRACED);
+        cache.finish(ticket, Some((2, RefreshPolicy::Live, None)), UNTRACED);
         assert_eq!(cache.kept_live(&key("source")), Kept::Fresh(2));
         drop(request);
         assert!(cache.entries().is_empty());
@@ -886,14 +815,14 @@ mod tests {
         let request = cache.begin_request(RequestKind::Editor);
         let ticket = cache.start(&key("late")).expect("a run");
         drop(request);
-        cache.finish(ticket, Some((3, Refresh::Live, None)), UNTRACED);
+        cache.finish(ticket, Some((3, RefreshPolicy::Live, None)), UNTRACED);
         assert!(cache.entries().is_empty());
     }
 
     #[test]
     fn a_time_to_live_goes_stale_and_is_refreshed() {
         let cache = TableCache::default();
-        let ttl = Refresh::Ttl(Duration::from_millis(20));
+        let ttl = RefreshPolicy::Ttl(Duration::from_millis(20));
         fetch(&cache, &key("ttl"), 1, ttl.clone());
         assert_eq!(cache.kept(&key("ttl")), Kept::Fresh(1));
         std::thread::sleep(Duration::from_millis(30));
@@ -919,8 +848,12 @@ mod tests {
             path: file.clone(),
             deep: false,
         };
-        cache.finish(ticket, Some((1, Refresh::Once, Some(vec![read]))), UNTRACED);
-        let watched = Refresh::Watch {
+        cache.finish(
+            ticket,
+            Some((1, RefreshPolicy::Once, Some(vec![read]))),
+            UNTRACED,
+        );
+        let watched = RefreshPolicy::Watch {
             paths: vec![dir.join("refs")],
             ttl: None,
         };
@@ -947,7 +880,11 @@ mod tests {
                 path: dir.clone(),
                 deep,
             };
-            cache.finish(ticket, Some((1, Refresh::Once, Some(vec![read]))), UNTRACED);
+            cache.finish(
+                ticket,
+                Some((1, RefreshPolicy::Once, Some(vec![read]))),
+                UNTRACED,
+            );
         }
         // Changes what `nested/inner` holds, not what `dir` or `nested` do.
         std::fs::write(inner.join("deeper"), "x").expect("written");
@@ -965,9 +902,13 @@ mod tests {
         assert_eq!(reads.traced(), None);
         let cache = TableCache::default();
         let ticket = cache.start(&key("many")).expect("a run");
-        cache.finish(ticket, Some((1, Refresh::Once, reads.traced())), UNTRACED);
+        cache.finish(
+            ticket,
+            Some((1, RefreshPolicy::Once, reads.traced())),
+            UNTRACED,
+        );
         let entry = cache.entries().pop().expect("kept");
-        assert_eq!(entry.refresh, Refresh::Ttl(UNTRACED));
+        assert_eq!(entry.refresh, RefreshPolicy::Ttl(UNTRACED));
         assert!(entry.watched.is_empty());
     }
 
@@ -986,14 +927,22 @@ mod tests {
         assert!(old.cancel.load(Ordering::Relaxed));
         assert!(!kept.cancel.load(Ordering::Relaxed));
         // What a cancelled run fetched is not kept.
-        cache.finish(old, Some((1, Refresh::Once, Some(Vec::new()))), UNTRACED);
+        cache.finish(
+            old,
+            Some((1, RefreshPolicy::Once, Some(Vec::new()))),
+            UNTRACED,
+        );
         assert_eq!(cache.kept(&key("old")), Kept::Missing);
         // Waiting for what the request is owed ends when its run finishes.
         let seen = cache.runs_finished();
         std::thread::scope(|scope| {
             let waiter = scope.spawn(|| second.wait_for_runs(seen, Duration::from_secs(5)));
             std::thread::sleep(Duration::from_millis(20));
-            cache.finish(kept, Some((2, Refresh::Once, Some(Vec::new()))), UNTRACED);
+            cache.finish(
+                kept,
+                Some((2, RefreshPolicy::Once, Some(Vec::new()))),
+                UNTRACED,
+            );
             assert!(waiter.join().expect("joined"));
         });
         assert_eq!(cache.kept(&key("kept")), Kept::Fresh(2));
@@ -1004,11 +953,11 @@ mod tests {
     fn the_source_used_longest_ago_is_dropped_first() {
         let cache = TableCache::default();
         for i in 0..CAPACITY as u32 {
-            fetch(&cache, &key(&i.to_string()), i, Refresh::Once);
+            fetch(&cache, &key(&i.to_string()), i, RefreshPolicy::Once);
             // The first is looked up at every turn, as a table asked at every keystroke is.
             assert!(matches!(cache.kept(&key("0")), Kept::Fresh(0)));
         }
-        fetch(&cache, &key("more"), 0, Refresh::Once);
+        fetch(&cache, &key("more"), 0, RefreshPolicy::Once);
         assert_eq!(cache.kept(&key("0")), Kept::Fresh(0));
         assert_eq!(cache.kept(&key("1")), Kept::Missing);
         assert_eq!(cache.entries().len(), CAPACITY);

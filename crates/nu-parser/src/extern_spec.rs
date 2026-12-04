@@ -27,15 +27,15 @@
 //!   after it.
 
 use nu_completion::{
-    Arity, Domain, ExternMeta as SpecMeta, Granularity, Hole as SeqHole, HoleId, Join, LedgerOp,
-    Lexeme, Param, RouteKey, Rule, RuleKind, SeqAtom, SeqFlag, SeqGrammar, SeqId, Slot, SlotKind,
-    Spec, Table, TableDomain, TableSource, Terminator, Values, WordItem,
+    Arity, Domain, ExternMeta as SpecMeta, Granularity, Hole as SeqHole, HoleId, Join, Lexeme,
+    Param, RouteKey, Rule, RuleKind, SeqAtom, SeqFlag, SeqGrammar, SeqId, Slot, SlotKind, Spec,
+    Table, TableDomain, TableSource, Terminator, Values, WordItem,
 };
 use nu_protocol::{
     BuiltinCompletion, BuiltinTable, Completion, DeclId, Delegation, Element, ElementKind,
-    ExternMeta, FlagSpec, FlagValue, Hole, LedgerOp as WrittenLedgerOp, Repeat, RoutePart,
-    Sequence, SequenceBuiltin, Signature, Span, SpellingPart, SyntaxShape, TableRef, TypeAliasId,
-    TypeExpr, TypeKind, Value, engine::StateWorkingSet,
+    ExternMeta, FlagSpec, FlagValue, Hole, Repeat, RoutePart, Sequence, SequenceBuiltin, Signature,
+    Span, SpellingPart, SyntaxShape, TableRef, TypeAliasId, TypeExpr, TypeKind, Value,
+    engine::StateWorkingSet,
 };
 use nu_utils::NuCow;
 use std::{
@@ -54,8 +54,6 @@ const BODY_VARIANTS: usize = 64;
 pub struct DeclaredExterns {
     /// One spec per reading of every command family that uses the language.
     pub specs: Vec<Arc<Spec>>,
-    /// The providers the specs name ([`TableSource::Provider`], `@expand`), by that name.
-    pub providers: HashMap<String, DeclId>,
 }
 
 impl DeclaredExterns {
@@ -110,9 +108,8 @@ impl DeclaredExterns {
             if !declared {
                 continue;
             }
-            let lowered = lower_family(working_set, name, family, &scoped);
-            out.specs.extend(lowered.specs.into_iter().map(Arc::new));
-            out.providers.extend(lowered.providers);
+            let specs = lower_family(working_set, name, family, &scoped);
+            out.specs.extend(specs.into_iter().map(Arc::new));
         }
         out
     }
@@ -123,15 +120,6 @@ impl DeclaredExterns {
     }
 }
 
-/// A command family, lowered.
-#[derive(Debug, Default)]
-pub struct LoweredFamily {
-    /// One spec per reading, in the order declared.
-    pub specs: Vec<Spec>,
-    /// The providers the specs name, by that name.
-    pub providers: Vec<(String, DeclId)>,
-}
-
 /// Lower every reading of the `extern` signatures of the command family `head`, with the
 /// sections `scoped` to the types they use. Each route begins with `head`, which a module's
 /// `main` is used as.
@@ -140,14 +128,13 @@ pub fn lower_family(
     head: &str,
     family: &[Signature],
     scoped: &HashMap<TypeAliasId, Vec<Signature>>,
-) -> LoweredFamily {
+) -> Vec<Spec> {
     let mut lowerer = Lowerer {
         head,
         working_set,
         grammar: SeqGrammar::default(),
         rules: HashMap::new(),
         pending: Vec::new(),
-        providers: Vec::new(),
         scoped,
     };
     let mut readings = Vec::new();
@@ -164,7 +151,7 @@ pub fn lower_family(
     }
     lowerer.define_pending();
     let grammar = Arc::new(lowerer.grammar);
-    let specs = readings
+    readings
         .into_iter()
         .map(|reading| {
             let mut spec = Spec::of_extern(
@@ -181,11 +168,7 @@ pub fn lower_family(
             }
             spec
         })
-        .collect();
-    LoweredFamily {
-        specs,
-        providers: lowerer.providers,
-    }
+        .collect()
 }
 
 /// Whether an `extern` needs the completion language to be completed: it has readings,
@@ -413,7 +396,6 @@ struct Lowerer<'a> {
     rules: HashMap<TypeAliasId, SeqId>,
     /// Types declared but not yet defined.
     pending: Vec<TypeAliasId>,
-    providers: Vec<(String, DeclId)>,
     scoped: &'a HashMap<TypeAliasId, Vec<Signature>>,
 }
 
@@ -432,7 +414,7 @@ impl Lowerer<'_> {
 
     /// One reading of an extern, whose body is `body`.
     fn reading(&mut self, meta: &ExternMeta, body_elements: &[Element]) -> Reading {
-        let expand = meta.expand.as_ref().map(|decl| self.provider(decl.item));
+        let expand = meta.expand.as_ref().map(|decl| decl.item);
         let mut reading = Reading {
             route: Vec::new(),
             slots: Vec::new(),
@@ -1138,7 +1120,7 @@ impl Lowerer<'_> {
             // A bare `@name`: a provider offering its only column, the one named like the
             // hole, or `value`.
             Completion::Command(decl) => Domain::Table(TableDomain {
-                source: TableSource::Provider(self.provider(*decl)),
+                source: TableSource::Provider(*decl),
                 column: None,
                 fixed: Vec::new(),
                 joins: joins(scope, key, None),
@@ -1151,10 +1133,7 @@ impl Lowerer<'_> {
                     .collect();
                 let joins = joins(scope, key, column.as_deref());
                 let (source, params) = match &source.table {
-                    TableRef::Provider(decl) => (
-                        TableSource::Provider(self.provider(*decl)),
-                        self.params(*decl),
-                    ),
+                    TableRef::Provider(decl) => (TableSource::Provider(*decl), self.params(*decl)),
                     TableRef::Const(value) => (
                         TableSource::Const(Arc::new(table_of_value(value)?)),
                         Vec::new(),
@@ -1172,8 +1151,8 @@ impl Lowerer<'_> {
             Completion::Builtin(builtin) => match builtin {
                 BuiltinCompletion::Path { dirs: true, .. } => Domain::Dir,
                 BuiltinCompletion::Path { dirs: false, .. } => Domain::Path,
-                BuiltinCompletion::EnvVar => Domain::System("env".into()),
-                BuiltinCompletion::Process => Domain::System("processes".into()),
+                BuiltinCompletion::EnvVar => Domain::System(BuiltinTable::Env),
+                BuiltinCompletion::Process => Domain::System(BuiltinTable::Processes),
                 _ => return None,
             },
             Completion::Delegation(delegation) => match delegation {
@@ -1202,22 +1181,9 @@ impl Lowerer<'_> {
             },
             Completion::Ledger(ledger) => Domain::Ledger {
                 name: ledger.name.item.clone(),
-                op: match ledger.op {
-                    WrittenLedgerOp::Available => LedgerOp::Available,
-                    WrittenLedgerOp::Declare => LedgerOp::Declare,
-                    WrittenLedgerOp::Consume => LedgerOp::Consume,
-                },
+                op: ledger.op,
             },
         })
-    }
-
-    /// The name a provider is run by, recorded with its declaration.
-    fn provider(&mut self, decl: DeclId) -> String {
-        let name = self.working_set.get_decl(decl).name().to_owned();
-        if !self.providers.iter().any(|(known, _)| *known == name) {
-            self.providers.push((name.clone(), decl));
-        }
-        name
     }
 
     /// The parameters of a provider that the line binds by name: a flag by its long name or
@@ -1399,14 +1365,9 @@ fn joins(scope: &Scope, own: Option<&str>, column: Option<&str>) -> Vec<Join> {
 
 fn builtin_domain(builtin: BuiltinTable) -> Domain {
     match builtin {
-        BuiltinTable::Hosts => Domain::System("hosts".into()),
-        BuiltinTable::Users => Domain::System("users".into()),
-        BuiltinTable::Groups => Domain::System("groups".into()),
-        BuiltinTable::Signals => Domain::System("signals".into()),
-        BuiltinTable::Processes => Domain::System("processes".into()),
-        BuiltinTable::Env => Domain::System("env".into()),
         BuiltinTable::Cwd => Domain::Dir,
         BuiltinTable::None => Domain::Text,
+        table => Domain::System(table),
     }
 }
 
