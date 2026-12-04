@@ -12,8 +12,8 @@ use crate::{
     },
     earley::{Compiled, Cursor, Expect, Granularity, Input},
     scan::{
-        Kind, Scan, argv_of_words_command, cluster_mentions_option, is_leader, spelling_of,
-        starts_option,
+        Kind, Scan, argv_of_words_command, cluster_mentions_option, is_leader, positionals_for,
+        spelling_of, starts_option,
     },
     script::{Quoting, encode_for_quoting, split_simple_command},
     table::Table,
@@ -823,13 +823,20 @@ impl<'a> Router<'a> {
                     // it, up to and including the first that must be written:
                     // `(revision)? file` offers revisions and files alike. A rest after it is
                     // only reached once the optional ones are filled, as Nushell reads them.
+                    let after_term = scan
+                        .events
+                        .iter()
+                        .any(|e| e.atom < hole && e.kind == Kind::Terminator);
+                    let active = positionals_for(view, after_term);
                     let mut slots = vec![slot];
-                    while let Some(&last) = slots.last()
-                        && view.positionals[last].kind == PosKind::Optional
-                        && let Some(next) = view.positionals.get(last + 1)
-                        && next.kind != PosKind::Rest
-                    {
-                        slots.push(last + 1);
+                    if let Some(mut idx) = active.iter().position(|&p| p == slot) {
+                        while view.positionals[active[idx]].kind == PosKind::Optional
+                            && let Some(&next) = active.get(idx + 1)
+                            && view.positionals[next].kind != PosKind::Rest
+                        {
+                            slots.push(next);
+                            idx += 1;
+                        }
                     }
                     for slot in slots {
                         let pos = &view.positionals[slot];
@@ -1141,9 +1148,7 @@ impl<'a> Router<'a> {
             .events
             .iter()
             .any(|e| e.atom < hole && e.kind == Kind::Terminator);
-        let positionals: Vec<usize> = (0..view.positionals.len())
-            .filter(|&p| view.positionals[p].post_terminator == after_term)
-            .collect();
+        let positionals = positionals_for(view, after_term);
         let taken = (scan.events.iter())
             .filter(|event| event.atom < hole)
             .filter(|event| {
@@ -1151,6 +1156,7 @@ impl<'a> Router<'a> {
                     event.kind,
                     Kind::Positional { slot: Some(slot) }
                         if view.positionals[slot].kind != PosKind::Rest
+                            && positionals.contains(&slot)
                 )
             })
             .count();
@@ -2903,9 +2909,7 @@ fn describe_reading(
         .events
         .iter()
         .any(|e| e.atom < hole && e.kind == Kind::Terminator);
-    let side_positionals: Vec<usize> = (0..view.positionals.len())
-        .filter(|&p| view.positionals[p].post_terminator == after_term)
-        .collect();
+    let side_positionals = positionals_for(view, after_term);
     let taken_count = scan
         .events
         .iter()
@@ -2913,7 +2917,9 @@ fn describe_reading(
         .filter(|e| {
             matches!(
                 e.kind,
-                Kind::Positional { slot: Some(s) } if view.positionals[s].kind != PosKind::Rest
+                Kind::Positional { slot: Some(s) }
+                    if view.positionals[s].kind != PosKind::Rest
+                        && side_positionals.contains(&s)
             )
         })
         .count();

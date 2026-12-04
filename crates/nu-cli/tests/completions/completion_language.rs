@@ -855,3 +855,39 @@ fn alternation_between_flag_and_positionals_rules_out_the_other_branch() {
         assert_eq!(offered(source, &format!("{cmd} x f1 -")), ["-o", "-q"]);
     }
 }
+
+/// Flags declared before, between, or after `--` leave positional reachability and flag completion
+/// identical; a rest positional before `--` still guards positionals declared after `--`.
+#[test]
+fn flags_after_terminator_do_not_break_positionals() {
+    let source = "
+        extern gb-after [(revision: string@[main dev])? -- file: path -b --root]
+        extern gb-before [-b --root (revision: string@[main dev])? -- file: path]
+        extern gb-between [(revision: string@[main dev])? -- -b --root file: path]
+        extern gb-rest [rev?: string@[main dev] ...pre: string@[p1 p2] -- post: string@[q1 q2] -b]
+    ";
+    let owners = |line: &str| {
+        run(
+            source,
+            &format!("completion inspect '{line}' | get sections.owner | str join ','"),
+        )
+    };
+
+    for cmd in ["gb-after", "gb-before", "gb-between"] {
+        assert_eq!(owners(&format!("{cmd} ")), format!("{cmd} revision,{cmd} file"));
+        assert_eq!(owners(&format!("{cmd} main ")), format!("{cmd} file"));
+        assert_eq!(owners(&format!("{cmd} -- ")), format!("{cmd} file"));
+        assert_eq!(owners(&format!("{cmd} -b ")), format!("{cmd} revision,{cmd} file"));
+        assert_eq!(offered(source, &format!("{cmd} -")), ["--root", "-b"]);
+        let live = offered(source, &format!("{cmd} "));
+        assert!(
+            live.iter().any(|v| v == "main") && live.iter().any(|v| v == "dev"),
+            "{cmd}: expected revisions in line editor, got {live:?}"
+        );
+    }
+
+    assert_eq!(owners("gb-rest "), "gb-rest rev");
+    assert_eq!(offered(source, "gb-rest "), ["dev", "main"]);
+    assert_eq!(offered(source, "gb-rest main "), ["p1", "p2"]);
+    assert_eq!(offered(source, "gb-rest -- "), ["q1", "q2"]);
+}

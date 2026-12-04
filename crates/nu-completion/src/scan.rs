@@ -82,13 +82,10 @@ impl Scan {
     ) -> Self {
         let terminator = !view.no_terminator;
         let is_rest = |p: usize| view.positionals[p].kind == PosKind::Rest;
-        let (mut positionals, after_terminator): (Vec<usize>, Vec<usize>) =
-            (0..view.positionals.len()).partition(|&p| !view.positionals[p].post_terminator);
-        // `--` only ends the options: what follows it may be written without it
-        // (`git blame main file`), unless a rest before it takes every word.
-        if !positionals.last().is_some_and(|&p| is_rest(p)) {
-            positionals.extend(&after_terminator);
-        }
+        let mut positionals = positionals_for(view, false);
+        let after_terminator: Vec<usize> = (0..view.positionals.len())
+            .filter(|&p| view.positionals[p].post_terminator)
+            .collect();
         let mut rest_slot = positionals.last().copied().filter(|&p| is_rest(p));
 
         let (mut options, mut pos) = (true, 0usize);
@@ -307,6 +304,23 @@ impl Scan {
             .find(|e| matches!(e.kind, Kind::Tail { .. }))
             .map(|e| e.atom)
     }
+}
+
+/// Positional indices reachable on `view` before or after a literal `--` terminator.
+///
+/// `--` only ends the options: what follows it may be written without it (`git blame main file`),
+/// unless a rest positional before `--` takes every word.
+pub(crate) fn positionals_for(view: &CallView, after_term: bool) -> Vec<usize> {
+    let is_rest = |p: usize| view.positionals[p].kind == PosKind::Rest;
+    let (mut before, after): (Vec<usize>, Vec<usize>) =
+        (0..view.positionals.len()).partition(|&p| !view.positionals[p].post_terminator);
+    if after_term {
+        return if !after.is_empty() { after } else { before };
+    }
+    if !before.last().is_some_and(|&p| is_rest(p)) {
+        before.extend(&after);
+    }
+    before
 }
 
 /// Every spelling an option of `view` may begin with: its long/leading spelling and short option.
