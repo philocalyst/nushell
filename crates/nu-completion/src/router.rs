@@ -271,6 +271,9 @@ pub struct Offer {
     pub pre_filtered: bool,
     /// True when a bare whole-word `@provider` returned an already-quoted custom-completer string.
     pub raw_custom: bool,
+    /// True when this offer is an empty-range sequence literal following an open/unmatched hole
+    /// (kept only when no primary offers or deferred completions exist for the cursor).
+    pub(crate) fallback_literal: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,6 +552,17 @@ impl<'a> Router<'a> {
     ) -> Answer {
         let mut sections = Vec::new();
         self.route_call(atoms, 0, hole, typed_in_hole, fits, 0, &mut sections);
+        let has_primary = sections.iter().any(|sec| {
+            matches!(sec.verdict, Verdict::Deferred(_))
+                || sec.offers.iter().any(|o| !o.fallback_literal)
+        });
+        if has_primary {
+            for sec in &mut sections {
+                sec.offers.retain(|o| !o.fallback_literal);
+            }
+            sections
+                .retain(|sec| !sec.offers.is_empty() || !matches!(sec.verdict, Verdict::Offered));
+        }
         Answer { sections }
     }
 
@@ -652,6 +666,7 @@ impl<'a> Router<'a> {
                         short_of_long: false,
                         pre_filtered: false,
                         raw_custom: false,
+                        fallback_literal: false,
                     });
                 }
             }
@@ -1087,6 +1102,7 @@ impl<'a> Router<'a> {
                     short_of_long,
                     pre_filtered: false,
                     raw_custom: false,
+                    fallback_literal: false,
                 });
             }
         }
@@ -1882,6 +1898,7 @@ pub(crate) fn push_offer(
         short_of_long: false,
         pre_filtered: false,
         raw_custom: false,
+        fallback_literal: false,
     });
 }
 
@@ -2400,7 +2417,7 @@ fn options_reach(scan: &Scan, from: usize, hole: usize) -> usize {
         .fold(from, |reach, ev| reach.max(ev.atom + 1))
 }
 
-fn open_sections(
+pub fn open_sections(
     reading: &CallView,
     keyed: &[Arc<ExternDecl>],
     catalog: &dyn Catalog,

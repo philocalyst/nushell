@@ -7,8 +7,8 @@
 
 use crate::{
     call_view::{
-        CallView, OptionView, PosShape, PositionalView, is_sequence_shape,
-        list_words, shape_and_completion,
+        CallView, OptionView, PosShape, PositionalView, is_sequence_shape, list_words,
+        shape_and_completion,
     },
     earley::{
         Binding, Candidate, Compiled, Cursor, Expect, Granularity, HoleId, Input, Lexeme, Parse,
@@ -1000,6 +1000,7 @@ impl Router<'_> {
         // a closing literal (like `}` after an already-complete closed value `#{pane_id⌶`, Lead
         // Req #4) is offered directly and drops the redundant exact-match echo.
         let mut still_in_hole = false;
+        let mut after_open_hole = false;
         let mut hole_typed_ranges: Vec<(usize, String)> = Vec::new();
         for cand in &parse.candidates {
             let Expect::Hole(hole) = cand.expect else {
@@ -1076,11 +1077,14 @@ impl Router<'_> {
                     )
                 {
                     still_in_hole = true;
+                } else if !typed.is_empty() {
+                    after_open_hole = true;
                 }
             }
         }
 
         // Now process literal & flag candidates.
+        let mark_fallback = after_open_hole && hole_typed_ranges.is_empty();
         let mut offered_empty_range_literal = false;
         for cand in &parse.candidates {
             let range = base + cand.replace.start..base + cand.replace.end;
@@ -1093,6 +1097,12 @@ impl Router<'_> {
                         offered_empty_range_literal = true;
                     }
                     push_offer(&mut literals, atom, &range, text, None, Part::Value);
+                    if range.is_empty()
+                        && mark_fallback
+                        && let Some(offer) = literals.offers.last_mut()
+                    {
+                        offer.fallback_literal = true;
+                    }
                 }
                 Expect::Flag(flag) => {
                     let flag = compiled.flag(*flag);
