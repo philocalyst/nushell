@@ -2095,12 +2095,12 @@ impl<'g, 'i> Chart<'g, 'i> {
                     ok.then(|| (at + 1, Vec::new())).into_iter().collect()
                 };
                 match term {
-                    Term::Lit(sid) => one(word.is_none_or(|w| w == self.c.str(sid))),
-                    Term::Flag(flag) => one(word.is_none_or(|w| w == self.c.flag(flag).spelling)),
+                    Term::Lit(sid) => one(word.is_some_and(|w| w == self.c.str(sid))),
+                    Term::Flag(flag) => one(word.is_some_and(|w| w == self.c.flag(flag).spelling)),
                     Term::BackRef(sid) => {
                         let name = self.c.str(sid);
                         let text = self.bound(&item.env, name).and_then(|b| self.text_of(b));
-                        one(text.is_some_and(|t| word.is_none_or(|w| w == t)))
+                        one(text.is_some_and(|t| word.is_some_and(|w| w == t)))
                     }
                     Term::Space => Vec::new(),
                     Term::Quoted => one(true),

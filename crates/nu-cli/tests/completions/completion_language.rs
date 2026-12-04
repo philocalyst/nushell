@@ -590,3 +590,39 @@ fn placeholder_single_candidate_and_union_sources_in_line_editor() {
         ["blk-main", "left", "right", "win-main"]
     );
 }
+
+/// Unquoted `{}` or dynamic expressions inside `find -exec` must never terminate the command body
+/// and leak `find`'s own options; terminators (`;`/`+`) stay offered until a real terminator closes
+/// the body, after which `find` options resume.
+#[test]
+fn find_exec_opaque_word_stays_in_command_body() {
+    for line in ["find . -exec rm {} ", "find . -exec rm $f "] {
+        let got = offered(FIND, line);
+        assert!(
+            got.contains(&"';'".to_owned()) && got.contains(&"+".to_owned()),
+            "{line:?} should offer terminators: {got:?}"
+        );
+        for find_opt in ["-name", "-type", "-print", "-delete", "-exec"] {
+            assert!(
+                !got.contains(&find_opt.to_owned()),
+                "{line:?} leaked find option {find_opt}: {got:?}"
+            );
+        }
+    }
+
+    let inspected = run(
+        FIND,
+        "completion inspect 'find . -exec rm {} ' | get offers.value | str join ','",
+    );
+    let values: Vec<&str> = inspected.split(',').collect();
+    assert!(values.contains(&";") && values.contains(&"+"), "{values:?}");
+    assert!(!values.contains(&"-name"), "{values:?}");
+
+    for after_term in ["find . -exec rm {} ';' ", "find . -exec rm {} + "] {
+        let got = offered(FIND, after_term);
+        assert!(
+            got.contains(&"-name".to_owned()) && got.contains(&"-print".to_owned()),
+            "{after_term:?} should resume find options after terminator: {got:?}"
+        );
+    }
+}
