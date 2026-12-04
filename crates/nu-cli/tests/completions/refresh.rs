@@ -232,6 +232,52 @@ fn refresh_when_a_watched_file_changes() {
     assert_eq!(session.runs(), 2);
 }
 
+/// Gap M: when a watched or traced file changes on disk, the very next completion request waits
+/// the foreground budget and returns fresh rows instead of flashing stale data.
+#[test]
+fn watched_file_change_returns_fresh_rows_on_very_next_request() {
+    let mut session = Session::new(|dir| {
+        let marker = dir.join("index");
+        let version = dir.join("version");
+        std::fs::write(&marker, "a").expect("written");
+        std::fs::write(&version, "v1").expect("written");
+        format!(
+            "
+            @refresh --watch [r#'{marker}'#] 5sec
+            def versions [] {{ open r#'{version}'# | lines }}
+            extern tool [version: string@versions.value]
+            ",
+            marker = marker.display(),
+            version = version.display(),
+        )
+    });
+    assert_eq!(session.previewed("tool "), ["v1 fresh"]);
+    session.write("version", "v2");
+    session.write("index", "bb-merged");
+    // The very next preview and the very first line-editor worker answer see fresh rows, not stale.
+    assert_eq!(session.previewed("tool "), ["v2 fresh"]);
+    session.write("version", "v3");
+    session.write("index", "ccc-merged-again");
+    let mut completer = session.completer();
+    let _ = completer.complete("tool ", "tool ".len());
+    let started = Instant::now();
+    while completer.poll_completion() == reedline::CompletionStatus::Pending {
+        assert!(started.elapsed() < Duration::from_secs(5), "never answered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let result = completer.complete("tool ", "tool ".len());
+    assert!(
+        !result.is_provisional(),
+        "first worker answer after watched file change should be final, not stale/provisional"
+    );
+    let values: Vec<&str> = result
+        .suggestions()
+        .iter()
+        .map(|s| s.value.as_str())
+        .collect();
+    assert_eq!(values, ["v3"]);
+}
+
 /// A provider that only reads files is fresh until one of them changes: `open` is traced.
 #[test]
 fn a_file_a_provider_opened_invalidates_its_rows() {

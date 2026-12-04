@@ -177,8 +177,11 @@ fn stamp_into(metadata: &std::fs::Metadata, hasher: &mut DefaultHasher) {
 pub enum Kept<V> {
     /// Rows still fresh.
     Fresh(V),
-    /// Rows past their refresh: offered while they are fetched again.
+    /// Rows whose time-to-live expired: offered while they are fetched again in the background.
     Stale(V),
+    /// Rows invalidated by a changed watched or traced file: callers should wait the foreground
+    /// budget for refreshed rows before falling back to the invalidated ones.
+    Invalidated(V),
     /// Nothing kept.
     Missing,
 }
@@ -222,38 +225,70 @@ struct Entry<V> {
     requests: Vec<u64>,
 }
 
+/// Freshness status of an entry after checking any file stamps outside the cache lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryStatus {
+    Fresh,
+    Stale,
+    Invalidated,
+}
+
 /// How fresh an entry is, as far as can be told without touching the file system.
 enum Timely {
     Fresh,
     Stale,
-    /// Fresh unless one of these changed: checked outside the cache's lock.
-    Unless(Vec<Stamp>),
+    /// Fresh (or TTL-stale when `expired`) unless one of these changed (which invalidates it):
+    /// checked outside the cache's lock.
+    Unless {
+        stamps: Vec<Stamp>,
+        expired: bool,
+    },
 }
 
 impl Timely {
-    fn fresh(self) -> bool {
+    fn status(self) -> EntryStatus {
         match self {
-            Self::Fresh => true,
-            Self::Stale => false,
-            Self::Unless(stamps) => !stamps.iter().any(Stamp::changed),
+            Self::Fresh => EntryStatus::Fresh,
+            Self::Stale => EntryStatus::Stale,
+            Self::Unless { stamps, expired } => {
+                if stamps.iter().any(Stamp::changed) {
+                    EntryStatus::Invalidated
+                } else if expired {
+                    EntryStatus::Stale
+                } else {
+                    EntryStatus::Fresh
+                }
+            }
         }
+    }
+
+    fn fresh(self) -> bool {
+        self.status() == EntryStatus::Fresh
     }
 }
 
 impl<V> Entry<V> {
     fn timely(&self, request: u64) -> Timely {
-        match &self.refresh {
-            RefreshPolicy::Live if self.requests.contains(&request) => Timely::Fresh,
-            RefreshPolicy::Live => Timely::Stale,
-            refresh
-                if refresh
-                    .ttl()
-                    .is_some_and(|ttl| self.fetched.elapsed() >= ttl) =>
-            {
+        if self.refresh == RefreshPolicy::Live {
+            return if self.requests.contains(&request) {
+                Timely::Fresh
+            } else {
                 Timely::Stale
+            };
+        }
+        let expired = self
+            .refresh
+            .ttl()
+            .is_some_and(|ttl| self.fetched.elapsed() >= ttl);
+        if !self.stamps.is_empty() {
+            Timely::Unless {
+                stamps: self.stamps.clone(),
+                expired,
             }
-            _ if self.stamps.is_empty() => Timely::Fresh,
-            _ => Timely::Unless(self.stamps.clone()),
+        } else if expired {
+            Timely::Stale
+        } else {
+            Timely::Fresh
         }
     }
 }
@@ -460,10 +495,11 @@ impl<V: Clone> TableCache<V> {
             entry.timely(request),
         );
         drop(inner);
-        match timely.fresh() {
-            true => Kept::Fresh(value),
-            false if live => Kept::Missing,
-            false => Kept::Stale(value),
+        match timely.status() {
+            EntryStatus::Fresh => Kept::Fresh(value),
+            _ if live => Kept::Missing,
+            EntryStatus::Invalidated => Kept::Invalidated(value),
+            EntryStatus::Stale => Kept::Stale(value),
         }
     }
 
@@ -862,8 +898,31 @@ mod tests {
         assert_eq!(cache.kept(&key("watch")), Kept::Fresh(1));
         std::fs::write(&file, "22").expect("written");
         std::fs::write(dir.join("refs").join("main"), "x").expect("written");
-        assert_eq!(cache.kept(&key("read")), Kept::Stale(1));
-        assert_eq!(cache.kept(&key("watch")), Kept::Stale(1));
+        assert_eq!(cache.kept(&key("read")), Kept::Invalidated(1));
+        assert_eq!(cache.kept(&key("watch")), Kept::Invalidated(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_with_ttl_distinguishes_ttl_stale_from_file_invalidation() {
+        let dir =
+            std::env::temp_dir().join(format!("nu-completion-watch-ttl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let watched_file = dir.join("index");
+        std::fs::write(&watched_file, "v1").expect("written");
+        let cache = TableCache::default();
+        let policy = RefreshPolicy::Watch {
+            paths: vec![watched_file.clone()],
+            ttl: Some(Duration::from_millis(20)),
+        };
+        fetch(&cache, &key("idx"), 1, policy);
+        assert_eq!(cache.kept(&key("idx")), Kept::Fresh(1));
+        std::thread::sleep(Duration::from_millis(30));
+        // TTL expired without any file change -> Stale (background refresh).
+        assert_eq!(cache.kept(&key("idx")), Kept::Stale(1));
+        // Once the watched file changes, even with an expired TTL -> Invalidated (foreground wait).
+        std::fs::write(&watched_file, "v2-changed").expect("written");
+        assert_eq!(cache.kept(&key("idx")), Kept::Invalidated(1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -889,7 +948,7 @@ mod tests {
         // Changes what `nested/inner` holds, not what `dir` or `nested` do.
         std::fs::write(inner.join("deeper"), "x").expect("written");
         assert_eq!(cache.kept(&key("listed")), Kept::Fresh(1));
-        assert_eq!(cache.kept(&key("tree")), Kept::Stale(1));
+        assert_eq!(cache.kept(&key("tree")), Kept::Invalidated(1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -115,6 +115,27 @@ where
                 kept: true,
             };
         }
+        Kept::Invalidated(stale_rows) => {
+            if let Some(ticket) = cache.start(&key) {
+                spawn(cache, ticket, refresh, prepare());
+            }
+            // A watched or traced file changed on disk: wait the foreground budget so fast
+            // providers return fresh rows immediately instead of flashing stale data, falling
+            // back to the invalidated rows only if the refresh exceeds the budget.
+            cache.wait_for(&key, FOREGROUND);
+            return match kept(&key) {
+                Kept::Fresh(rows) => Fetched {
+                    rows: Some(rows),
+                    freshness: fresh,
+                    kept: false,
+                },
+                _ => Fetched {
+                    rows: Some(stale_rows),
+                    freshness: Freshness::Refreshing,
+                    kept: true,
+                },
+            };
+        }
         Kept::Missing => {}
     }
     if let Some(ticket) = cache.start(&key) {
