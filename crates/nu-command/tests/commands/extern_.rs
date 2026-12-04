@@ -228,3 +228,36 @@ fn known_external_alias_omits_parenthesized_null_flag_value() -> Result {
         )
         .expect_value_eq("-")
 }
+
+/// An extern written in the completion language (here `-I*` makes it one) describes the
+/// program's command line for completion only: the program gets every argument exactly as
+/// `^argv` would, never re-spelled from the flags the signature declares.
+const LANGUAGE_ARGV: &str = r#"
+    extern argv [--repo(-R): string, --opt: string, --x: bool, -I*: path, ...rest: string]
+    extern "argv sub" [--repo(-R): string]
+"#;
+
+#[rstest]
+#[case::short_flag("-R x", &["-R", "x"])]
+#[case::long_flag("--repo x", &["--repo", "x"])]
+#[case::attached_value("--opt=x", &["--opt=x"])]
+#[case::attached_switch_value("--x=false", &["--x=false"])]
+#[case::switch_alone("--x", &["--x"])]
+#[case::glued_value("-I/usr/include", &["-I/usr/include"])]
+#[case::quoted_word("'Hi there'", &["Hi there"])]
+#[case::quotes_inside_a_word("body='Hi there'", &["body=Hi there"])]
+#[case::quoted_attached_value(r#"--pretty=format:"%h %s""#, &["--pretty=format:%h %s"])]
+#[case::subcommand("sub -R x --unknown", &["sub", "-R", "x", "--unknown"])]
+#[case::spread("...[a '-R']", &["a", "-R"])]
+#[case::terminator("-- -R", &["--", "-R"])]
+#[nu_test_support::test]
+#[deps(TESTBIN_ARGV)]
+fn language_extern_runs_its_arguments_as_written(
+    #[case] args: &str,
+    #[case] expected: &[&str],
+) -> Result {
+    let code = format!("{LANGUAGE_ARGV}\n[(argv {args} | lines) (^argv {args} | lines)]");
+    test()
+        .run(code)
+        .expect_value_eq([expected.to_vec(), expected.to_vec()])
+}

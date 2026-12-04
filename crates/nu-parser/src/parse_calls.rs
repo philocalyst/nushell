@@ -1297,6 +1297,29 @@ pub fn parse_internal_call(
         );
     }
 
+    // An extern written in the completion language only describes the program's command line
+    // for completion and highlighting: its arguments run exactly as `^cmd` would run them,
+    // never re-spelled from the flags its signature projects.
+    if is_known_external
+        && (working_set
+            .get_signature_shared(call.decl_id)
+            .extern_meta
+            .as_deref())
+        .is_some_and(|meta| crate::extern_spec::uses_completion_language(working_set, meta))
+    {
+        for &span in &spans[spans_idx..] {
+            match parse_external_arg(working_set, span) {
+                ExternalArgument::Regular(arg) => call.add_unknown(arg),
+                ExternalArgument::Spread(list) => call.add_spread(list),
+            }
+        }
+        return ParsedInternalCall {
+            call: Box::new(call),
+            output,
+            call_kind: CallKind::Valid,
+        };
+    }
+
     // Commands that pass unknown arguments through (extern, def --wrapped, exec, etc.) forward
     // a flag the signature doesn't declare to the program instead of reporting it.
     // `extern --strict` reports it, except for the words `strict_extern_forwards` accepts.

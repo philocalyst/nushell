@@ -1822,7 +1822,7 @@ mod tests {
     "##;
 
     /// Inside the arguments of a declared extern, pieces are painted by what reads them; the
-    /// quotes of a quoted argument stay a string's.
+    /// quotes of a quoted argument stay an external argument's, as they are for `^tmux`.
     #[test]
     fn declared_arguments_are_painted_by_their_pieces() {
         let h = declaring(DECLARED);
@@ -1832,14 +1832,15 @@ mod tests {
             style("shape_flag"),
         );
         let line = "tmux new-window -F '#{?#{==:#{pane_current_command},vim},a,b}' -t work:2.1";
-        assert_eq!(style_of(&h, line, "'"), string);
+        assert_eq!(style_of(&h, line, "'"), style("shape_externalarg"));
         assert_eq!(style_of(&h, line, "#{?"), op);
         assert_eq!(style_of(&h, line, "pane_current_command"), string);
-        // The branches of `?` are free text between operators.
+        // The branches of `?` are free text between operators, left as the argument is.
         let at = line.find(",a,b}").expect("the branches");
+        let arg = style("shape_externalarg");
         assert_eq!(
             styles_at(&h, line, line.len(), at..at + 5),
-            [op, string, op, string, op]
+            [op, arg, op, arg, op]
         );
         assert_eq!(style_of(&h, line, "-t"), flag);
         let at = line.find("work:2.1").expect("a target");
