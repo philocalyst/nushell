@@ -546,6 +546,9 @@ pub enum ActiveSlot {
         expected: Vec<String>,
         description: Option<String>,
     },
+    /// A word before the cursor that no reading takes: an option it does not declare, or a
+    /// word after every positional is written.
+    Unexpected { word: String, option: bool },
     /// Cursor is at a subcommand dispatch position.
     Subcommand { choices: Vec<String> },
     /// Cursor is typing an option name (`-` or `--...`).
@@ -2759,6 +2762,7 @@ fn describe_call(
             let value = words[hole].unwrap_or("");
             let at = typed_in_hole.min(value.len());
             let mut evaluated: Vec<(ReadingHelp, bool)> = Vec::new();
+            let mut strays = Vec::new();
             for reading in &route.readings {
                 let (view, scan) = (&reading.view, &reading.scan);
                 let call = Call {
@@ -2779,6 +2783,21 @@ fn describe_call(
                 }
                 let help = describe_reading(catalog, view, words, scan, hole, at, &route.selectors);
                 evaluated.push((help, alive));
+                strays.push(stray_word(words, scan, hole));
+            }
+
+            // A word that no reading takes leaves none to say what comes next: say that word.
+            if let Some(Some(stray)) = strays.first()
+                && strays.iter().all(Option::is_some)
+            {
+                return CallHelp {
+                    route: route.route_key,
+                    readings: vec![ReadingHelp {
+                        active: stray.clone(),
+                        remaining: Vec::new(),
+                        description: String::new(),
+                    }],
+                };
             }
 
             let any_alive = evaluated.iter().any(|(_, alive)| *alive);
@@ -2809,6 +2828,24 @@ fn describe_call(
             }
         },
     )
+}
+
+/// The first word before the hole that this reading does not take, as what is wrong with it.
+fn stray_word(words: &[Option<&str>], scan: &Scan, hole: usize) -> Option<ActiveSlot> {
+    scan.events
+        .iter()
+        .filter(|ev| ev.atom != hole)
+        .find_map(|ev| {
+            let word = words[ev.atom]?.to_owned();
+            match ev.kind {
+                Kind::Unknown => Some(ActiveSlot::Unexpected { word, option: true }),
+                Kind::Positional { slot: None } => Some(ActiveSlot::Unexpected {
+                    word,
+                    option: false,
+                }),
+                _ => None,
+            }
+        })
 }
 
 fn describe_delegated(

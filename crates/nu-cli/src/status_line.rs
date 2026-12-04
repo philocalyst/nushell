@@ -561,6 +561,16 @@ impl NuStatusLine {
     ) -> Vec<(Style, String)> {
         let catalog = HighlightCatalog(working_set);
         let route_name = help.route.join(" ");
+        // A word no reading takes is what the status is about until it is fixed.
+        if let Some(ActiveSlot::Unexpected { word, option }) =
+            help.readings.first().map(|reading| &reading.active)
+        {
+            let fault = match option {
+                true => format!("✗ `{word}` is no option of `{route_name}`"),
+                false => format!("✗ `{word}` is one more word than `{route_name}` takes"),
+            };
+            return vec![(self.styles.error, fault)];
+        }
         let decl = help
             .route
             .first()
@@ -2667,10 +2677,18 @@ mod tests {
         "<source: path> <dest> │ ...(sources: path)   Source file"
     )]
     #[case::past_all_positionals_says_options_remain(
-        "git annotate HEAD file extra ",
+        "git annotate HEAD file ",
         "[options] · 1   Annotate file lines with commit information"
     )]
-    #[case::past_all_readings_without_flags_never_falls_back_to_external_arg("single one two ", "")]
+    #[case::a_word_too_many(
+        "git annotate HEAD file extra ",
+        "✗ `extra` is one more word than `git annotate` takes"
+    )]
+    #[case::a_misspelt_option("git annotate --hepl ", "✗ `--hepl` is no option of `git annotate`")]
+    #[case::past_all_readings_without_flags_never_falls_back_to_external_arg(
+        "single one two ",
+        "✗ `two` is one more word than `single` takes"
+    )]
     #[case::the_subcommand_slot_not_its_choices("git ", "<subcommand> · 1 to choose from")]
     #[case::the_command_of_a_body(
         "runner -exec ",
