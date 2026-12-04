@@ -8,7 +8,8 @@ mod check;
 mod definition;
 mod reader;
 
-pub(crate) use check::{ParserCatalog, check_declaration, check_route_flags};
+pub use check::{WorkingSetCatalog, head_stem};
+pub(crate) use check::{check_declaration, check_route_flags};
 pub(crate) use definition::{
     parse_extern_signature, parse_route, project_elements, project_elements_with_working_set,
 };

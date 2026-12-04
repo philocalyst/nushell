@@ -2104,6 +2104,34 @@ impl<'engine> CompletionEngine<'engine> {
         Some(meant)
     }
 
+    /// Route an already-parsed external or known-external call through the completion router
+    /// in the current delegation world.
+    fn answer_declared_atoms(
+        &self,
+        context: &Context,
+        atoms: &[nu_completion::Atom<'_>],
+        hole: usize,
+        typed_in_hole: usize,
+    ) -> Option<(nu_completion::Answer, bool)> {
+        let world = if context.delegation.is_some_and(Delegation::is_remote) {
+            nu_completion::World::Named("remote".into())
+        } else {
+            nu_completion::World::Local
+        };
+        let fits = declared::fits_for(context.options);
+        declared::answer_atoms_in_world(
+            self.engine_state,
+            context.working_set,
+            context.stack,
+            context.buffer,
+            &world,
+            atoms,
+            hole,
+            typed_in_hole,
+            &fits,
+        )
+    }
+
     fn dispatch_external_arg(
         &self,
         site: &CompletionSite,
@@ -2138,24 +2166,10 @@ impl<'engine> CompletionEngine<'engine> {
         {
             first.text = Some(program_raw.as_str());
         }
-        let world = if context.delegation.is_some_and(Delegation::is_remote) {
-            nu_completion::World::Named("remote".into())
-        } else {
-            nu_completion::World::Local
-        };
-        let fits = declared::fits_for(context.options);
         let mut shipped_answer = None;
-        if let Some((answer, is_user)) = declared::answer_atoms_in_world(
-            self.engine_state,
-            working_set,
-            context.stack,
-            context.buffer,
-            &world,
-            &atoms,
-            hole,
-            typed_in_hole,
-            &fits,
-        ) {
+        if let Some((answer, is_user)) =
+            self.answer_declared_atoms(context, &atoms, hole, typed_in_hole)
+        {
             if is_user || declared::has_delegation(&answer) {
                 if let Some(declared_found) =
                     declared::suggestions_from_answer(&answer, context, &program_raw, hole)
@@ -2283,23 +2297,9 @@ impl<'engine> CompletionEngine<'engine> {
                 site.cursor,
                 context.offset,
             );
-            let world = if context.delegation.is_some_and(Delegation::is_remote) {
-                nu_completion::World::Named("remote".into())
-            } else {
-                nu_completion::World::Local
-            };
-            let fits = declared::fits_for(context.options);
-            if let Some((answer, _)) = declared::answer_atoms_in_world(
-                self.engine_state,
-                context.working_set,
-                context.stack,
-                context.buffer,
-                &world,
-                &atoms,
-                hole,
-                typed_in_hole,
-                &fits,
-            ) && declared::has_delegation(&answer)
+            if let Some((answer, _)) =
+                self.answer_declared_atoms(context, &atoms, hole, typed_in_hole)
+                && declared::has_delegation(&answer)
                 && let Some(wrapped) =
                     declared::suggestions_from_answer(&answer, context, declaration.name(), hole)
             {
@@ -2319,24 +2319,10 @@ impl<'engine> CompletionEngine<'engine> {
                 context.offset,
             );
             with_trailing_words(&mut atoms, hole, site, context);
-            let world = if context.delegation.is_some_and(Delegation::is_remote) {
-                nu_completion::World::Named("remote".into())
-            } else {
-                nu_completion::World::Local
-            };
-            let fits = declared::fits_for(context.options);
-            if let Some((answer, true)) = declared::answer_atoms_in_world(
-                self.engine_state,
-                context.working_set,
-                context.stack,
-                context.buffer,
-                &world,
-                &atoms,
-                hole,
-                typed_in_hole,
-                &fits,
-            ) && let Some(mut declared_found) =
-                declared::suggestions_from_answer(&answer, context, declaration.name(), hole)
+            if let Some((answer, true)) =
+                self.answer_declared_atoms(context, &atoms, hole, typed_in_hole)
+                && let Some(mut declared_found) =
+                    declared::suggestions_from_answer(&answer, context, declaration.name(), hole)
             {
                 // When an extern declares `@complete` (such as `@complete external`), merge its
                 // non-interactive command-wide flags alongside declared flags at a flag token.

@@ -3,7 +3,7 @@
 //! completion engine + `completion` CLI commands.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, atomic::AtomicBool};
 
 use nu_completion::{
@@ -12,6 +12,7 @@ use nu_completion::{
 };
 use nu_engine::eval_ir_call;
 use nu_parser::cursor::{self, Wants};
+pub(crate) use nu_parser::{WorkingSetCatalog as HighlightCatalog, head_stem};
 use nu_protocol::{
     BuiltinTable, DeclId, ExternDecl, PipelineData, Signals, Signature, Span, SyntaxShape,
     TypeAliasId, Value,
@@ -45,16 +46,6 @@ pub fn register_shipped_wrappers(engine_state: &mut EngineState) {
     engine_state.merge_fallback_externs(delta);
 }
 
-/// Normalize a command head (stripping `^`, directory prefix, and `.exe` extension) when matching
-/// specs like `/usr/bin/sudo`, `sudo.exe`, or `^watch`.
-fn head_stem(head: &str) -> &str {
-    let bare = head.trim_start_matches('^');
-    Path::new(bare)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(bare)
-}
-
 /// True if a shipped wrapper extern matches `program` (ignoring leading `^`, directory, extension).
 pub(crate) fn has_shipped_spec(working_set: &StateWorkingSet, program: &str) -> bool {
     if program.is_empty() || program.ends_with('/') || program.ends_with('\\') {
@@ -65,47 +56,6 @@ pub(crate) fn has_shipped_spec(working_set: &StateWorkingSet, program: &str) -> 
     };
     let stem = head_stem(program);
     fallback.extern_families.contains_key(stem.as_bytes())
-}
-
-/// Collect the visible `ExternDecl`s for `head` (checking the name as written, then its stem
-/// `/usr/bin/sudo` / `sudo.exe`). User overlays shadow shipped wrappers.
-fn family_for_head(working_set: &StateWorkingSet, head: &str) -> Vec<Arc<ExternDecl>> {
-    let lookup = |name: &str| -> Vec<Arc<ExternDecl>> {
-        working_set
-            .extern_family(name.as_bytes())
-            .into_iter()
-            .filter_map(|(_, id)| working_set.get_decl(id).as_extern_arc())
-            .collect()
-    };
-    let bare = head.trim_start_matches('^');
-    let exact = lookup(bare);
-    if !exact.is_empty() {
-        return exact;
-    }
-    let stem = head_stem(bare);
-    if stem != bare {
-        lookup(stem)
-    } else {
-        Vec::new()
-    }
-}
-
-/// Resolve a `TypeAliasId` from `working_set`.
-fn resolve_type_in(
-    working_set: &StateWorkingSet,
-    id: TypeAliasId,
-) -> Option<(String, SyntaxShape)> {
-    let alias = working_set.get_type_alias(id);
-    Some((alias.name.clone(), alias.shape.clone()))
-}
-
-/// Collect visible type-scoped extern sections for `id`.
-fn type_sections_in(working_set: &StateWorkingSet, id: TypeAliasId) -> Vec<Arc<ExternDecl>> {
-    working_set
-        .type_sections(id)
-        .into_iter()
-        .filter_map(|decl_id| working_set.get_decl(decl_id).as_extern_arc())
-        .collect()
 }
 
 /// Cap concurrent dynamic provider evaluations so non-cooperative providers cannot stack threads.
@@ -132,23 +82,6 @@ pub(crate) struct NuCatalog<'a> {
     env: OnceLock<u64>,
 }
 
-/// Extern families, type aliases, and type sections only — no providers run.
-pub(crate) struct HighlightCatalog<'a>(pub(crate) &'a StateWorkingSet<'a>);
-
-impl Catalog for HighlightCatalog<'_> {
-    fn family(&self, head: &str) -> Vec<Arc<ExternDecl>> {
-        family_for_head(self.0, head)
-    }
-
-    fn resolve_type(&self, id: TypeAliasId) -> Option<(String, SyntaxShape)> {
-        resolve_type_in(self.0, id)
-    }
-
-    fn type_sections(&self, id: TypeAliasId) -> Vec<Arc<ExternDecl>> {
-        type_sections_in(self.0, id)
-    }
-}
-
 /// Syntax-only signature help for a declared extern call at `atoms[hole]`, never running
 /// providers or shell hooks (used by the status line).
 pub(crate) fn describe_atoms(
@@ -159,7 +92,7 @@ pub(crate) fn describe_atoms(
 ) -> Option<CallHelp> {
     let head = atoms.first().and_then(|a| a.text)?;
     let catalog = HighlightCatalog(working_set);
-    if catalog.family(head).is_empty() {
+    if !catalog.has_family(head) {
         return None;
     }
     Router {
@@ -349,7 +282,7 @@ impl<'a> NuCatalog<'a> {
 
     /// True if any extern (user-declared or shipped wrapper) starts with `head`.
     pub(crate) fn has_command(&self, head: &str) -> bool {
-        !family_for_head(self.working_set, head).is_empty()
+        HighlightCatalog(self.working_set).has_family(head)
     }
 
     /// True if a user-declared `extern` owns `head`.
@@ -368,15 +301,15 @@ impl<'a> NuCatalog<'a> {
 
 impl Catalog for NuCatalog<'_> {
     fn family(&self, head: &str) -> Vec<Arc<ExternDecl>> {
-        family_for_head(self.working_set, head)
+        HighlightCatalog(self.working_set).family(head)
     }
 
     fn resolve_type(&self, id: TypeAliasId) -> Option<(String, SyntaxShape)> {
-        resolve_type_in(self.working_set, id)
+        HighlightCatalog(self.working_set).resolve_type(id)
     }
 
     fn type_sections(&self, id: TypeAliasId) -> Vec<Arc<ExternDecl>> {
-        type_sections_in(self.working_set, id)
+        HighlightCatalog(self.working_set).type_sections(id)
     }
 
     fn world(&self, destination: &str) -> Admission {
@@ -782,37 +715,26 @@ fn answer_line_now(
                 .starts_with(&typed.to_ascii_lowercase())
     };
 
-    match site.wants {
+    let (atoms, hole, typed_in_hole) = match site.wants {
         Wants::External { head, args } => {
-            let (atoms, hole, typed_in_hole) =
-                cursor::external_atoms(&working_set, head, args, base + cursor_pos, base);
-            let head_name = atoms.first().and_then(|a| a.text)?;
-            if !catalog.has_command(head_name) {
-                return None;
-            }
-            let ans = Router {
-                catalog: &catalog,
-                world: &World::Local,
-            }
-            .answer(&atoms, hole, typed_in_hole, &fits);
-            Some(ans)
+            cursor::external_atoms(&working_set, head, args, base + cursor_pos, base)
         }
         Wants::Arg { call, .. } | Wants::Flag { call, .. } | Wants::FlagValue { call, .. } => {
-            let (atoms, hole, typed_in_hole) =
-                cursor::native_atoms(&working_set, call, base + cursor_pos, base);
-            let head_name = atoms.first().and_then(|a| a.text)?;
-            if !catalog.has_command(head_name) {
-                return None;
-            }
-            let ans = Router {
-                catalog: &catalog,
-                world: &World::Local,
-            }
-            .answer(&atoms, hole, typed_in_hole, &fits);
-            Some(ans)
+            cursor::native_atoms(&working_set, call, base + cursor_pos, base)
         }
-        _ => None,
+        _ => return None,
+    };
+    let head_name = atoms.first().and_then(|a| a.text)?;
+    if !catalog.has_command(head_name) {
+        return None;
     }
+    Some(
+        Router {
+            catalog: &catalog,
+            world: &World::Local,
+        }
+        .answer(&atoms, hole, typed_in_hole, &fits),
+    )
 }
 
 /// Answer an already-parsed external or wrapper call in `world`, returning `(answer, is_user_spec)`.

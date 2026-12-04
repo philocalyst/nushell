@@ -1,4 +1,4 @@
-use crate::{cursor, parse_sequence::ParserCatalog};
+use crate::{cursor, parse_sequence::WorkingSetCatalog};
 use nu_completion::{Highlights, Role, highlight::Value as HighlightValue};
 use nu_protocol::{
     AttachedCompletion, Completion, DeclId, Element, ElementKind, ExternDecl, FlagSpec, FlagValue,
@@ -854,7 +854,7 @@ pub fn flatten_block_with_externs(working_set: &StateWorkingSet, block: &Block) 
 
 /// Collect syntax-only completion-language highlights for every declared extern call in `block`.
 fn highlight_declared_calls(working_set: &StateWorkingSet, block: &Block) -> Highlights {
-    let catalog = ParserCatalog(working_set);
+    let catalog = WorkingSetCatalog(working_set);
     let of_call = |expression: &Expression| -> Vec<Highlights> {
         let atoms = match &expression.expr {
             Expr::ExternalCall(head, args) => cursor::external_words(working_set, head, args, 0),

@@ -459,7 +459,7 @@ fn is_legacy_completer_signature(sig: &nu_protocol::Signature) -> bool {
 
 /// Normalize a command head (stripping `^`, directory prefix, and `.exe` extension) so specs like
 /// `/usr/bin/sudo`, `sudo.exe`, or `^find` resolve to their declared family.
-pub(crate) fn head_stem(head: &str) -> &str {
+pub fn head_stem(head: &str) -> &str {
     let bare = head.trim_start_matches('^');
     std::path::Path::new(bare)
         .file_stem()
@@ -468,19 +468,19 @@ pub(crate) fn head_stem(head: &str) -> &str {
 }
 
 /// Syntax-only [`nu_completion::Catalog`] over a [`StateWorkingSet`], shared by strict extern
-/// call validation and syntax highlighting (never runs providers or looks up worlds).
-pub(crate) struct ParserCatalog<'a>(pub &'a StateWorkingSet<'a>);
+/// call validation, syntax highlighting, status-line help, and `nu-cli` (never runs providers).
+pub struct WorkingSetCatalog<'a>(pub &'a StateWorkingSet<'a>);
 
-impl ParserCatalog<'_> {
+impl WorkingSetCatalog<'_> {
     /// Whether any visible extern family (or shipped fallback) matches `head` or its stem.
-    pub(crate) fn has_family(&self, head: &str) -> bool {
+    pub fn has_family(&self, head: &str) -> bool {
         let bare = head.trim_start_matches('^');
         self.0.has_extern_family(bare.as_bytes())
             || self.0.has_extern_family(head_stem(bare).as_bytes())
     }
 }
 
-impl nu_completion::Catalog for ParserCatalog<'_> {
+impl nu_completion::Catalog for WorkingSetCatalog<'_> {
     fn family(&self, head: &str) -> Vec<std::sync::Arc<nu_protocol::ExternDecl>> {
         let lookup = |name: &str| -> Vec<std::sync::Arc<nu_protocol::ExternDecl>> {
             self.0
