@@ -869,7 +869,11 @@ fn highlight_declared_calls(working_set: &StateWorkingSet, block: &Block) -> Hig
         if !catalog.has_family(head) {
             return Vec::new();
         }
-        let deadline = nu_utils::time::Instant::now() + nu_completion::highlight::BUDGET;
+        #[cfg(not(debug_assertions))]
+        let budget = nu_completion::highlight::BUDGET;
+        #[cfg(debug_assertions)]
+        let budget = nu_completion::highlight::BUDGET * 5;
+        let deadline = nu_utils::time::Instant::now() + budget;
         nu_completion::highlight(&catalog, &atoms, deadline)
             .into_iter()
             .collect()

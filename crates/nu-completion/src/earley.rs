@@ -1544,10 +1544,9 @@ impl Compiled {
         let mut changed = true;
         while changed {
             changed = false;
-            for p in 0..t.prods.len() {
-                let lhs = t.prods[p].lhs as usize;
-                let rhs = t.prods[p].rhs.clone();
-                let (first, null) = self.first_of(&rhs, &firsts, &nullable);
+            for prod in &t.prods {
+                let lhs = prod.lhs as usize;
+                let (first, null) = self.first_of(&prod.rhs, &firsts, &nullable);
                 changed |= firsts[lhs].absorb(&first);
                 if null && !nullable[lhs] {
                     nullable[lhs] = true;
@@ -1559,29 +1558,26 @@ impl Compiled {
         changed = true;
         while changed {
             changed = false;
-            for p in 0..t.prods.len() {
-                let lhs = t.prods[p].lhs as usize;
-                let rhs = t.prods[p].rhs.clone();
-                for (i, sym) in rhs.iter().enumerate() {
+            for prod in &t.prods {
+                let lhs = prod.lhs as usize;
+                for (i, sym) in prod.rhs.iter().enumerate() {
                     let Sym::Nt(nt) = *sym else { continue };
-                    let (mut after, null) = self.first_of(&rhs[i + 1..], &firsts, &nullable);
+                    let (mut after, null) = self.first_of(&prod.rhs[i + 1..], &firsts, &nullable);
                     if null {
-                        let lhs_follow = follows[lhs].clone();
-                        after.absorb(&lhs_follow);
+                        after.absorb(&follows[lhs]);
                     }
                     changed |= follows[nt as usize].absorb(&after);
                 }
             }
         }
-        for p in 0..t.prods.len() {
-            let lhs = t.prods[p].lhs as usize;
-            let rhs = t.prods[p].rhs.clone();
-            for (i, sym) in rhs.iter().enumerate() {
+        for (p, prod) in t.prods.iter().enumerate() {
+            let lhs = prod.lhs as usize;
+            for (i, sym) in prod.rhs.iter().enumerate() {
                 let Sym::T(term) = *sym else { continue };
                 if !self.is_free(t.mode, term) {
                     continue;
                 }
-                let (mut after, null) = self.first_of(&rhs[i + 1..], &firsts, &nullable);
+                let (mut after, null) = self.first_of(&prod.rhs[i + 1..], &firsts, &nullable);
                 if null {
                     after.absorb(&follows[lhs]);
                 }
