@@ -782,3 +782,24 @@ fn an_optional_positional_does_not_hide_the_ones_after_it() {
     // Once the optional one is written, only what comes after it is left.
     assert_eq!(parts("annot main "), "annot file");
 }
+
+/// `--` only ends the options: the positionals after it may be written without it, as
+/// `git blame main file` and `git log main path` are.
+#[test]
+fn the_terminator_is_not_required_before_what_follows_it() {
+    let source = "
+        extern gb [(revision: string@[main dev])? -- file: path]
+        extern gl [rev?: string@[main dev] -- ...paths: path]
+    ";
+    let parts = |line: &str| {
+        run(
+            source,
+            &format!("completion inspect '{line}' | get sections.owner | str join ','"),
+        )
+    };
+    assert_eq!(parts("gb "), "gb revision,gb file");
+    assert_eq!(parts("gb main "), "gb file");
+    assert_eq!(parts("gb -- "), "gb file");
+    assert_eq!(parts("gl main "), "gl paths");
+    assert_eq!(parts("gl main -- "), "gl paths");
+}

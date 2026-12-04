@@ -825,7 +825,6 @@ impl<'a> Router<'a> {
                         && view.positionals[last].kind == PosKind::Optional
                         && let Some(next) = view.positionals.get(last + 1)
                         && next.kind != PosKind::Rest
-                        && next.post_terminator == view.positionals[slot].post_terminator
                     {
                         slots.push(last + 1);
                     }
