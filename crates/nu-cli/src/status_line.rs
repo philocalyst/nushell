@@ -175,7 +175,12 @@ fn count_of(engine_state: &EngineState, stack: &Stack, text: &str) -> Option<usi
 fn choices_at(engine_state: &EngineState, stack: &Stack, text: &str) -> Option<String> {
     let answer = answer_line(engine_state, stack, text, text.len())?;
     let values: Vec<_> = (answer.sections.iter())
-        .filter(|section| matches!(section.owner.part, Part::Positional | Part::Value))
+        .filter(|section| {
+            matches!(
+                section.owner.part,
+                Part::Positional | Part::Value | Part::Capture(_)
+            )
+        })
         .collect();
     let offered: usize = values.iter().map(|section| section.offers.len()).sum();
     if offered > 0 {
@@ -2780,17 +2785,40 @@ mod tests {
 
     #[test]
     fn a_slot_says_how_many_it_has_to_choose_from() {
-        let mut status_line = status_line_with(ANNOTATE_AND_ATTACH, only("signature"));
+        let source = format!(
+            "{ANNOTATE_AND_ATTACH}
+            def sessions [] {{ [[session]; [work] [play] [rest]] }}
+            def no-sessions []: nothing -> table<session: string> {{ [] }}
+            type session = [session: string@sessions.session]
+            type no-session = [session: string@no-sessions.session]
+            extern hold [-t: session  # The session
+                -n: no-session  # No session
+            ]"
+        );
+        let mut status_line = status_line_with(&source, only("signature"));
         // The first paint asks its sources; one after they answer says how many they gave.
-        let said = (0..400)
-            .map(|_| {
-                std::thread::sleep(Duration::from_millis(5));
-                shown(&mut status_line, "pick m")
-            })
-            .find(|said| said.contains("to choose"))
-            .unwrap_or_default();
+        let mut settled = |line: &str| {
+            (0..400)
+                .map(|_| {
+                    std::thread::sleep(Duration::from_millis(5));
+                    shown(&mut status_line, line)
+                })
+                .find(|said| said.contains("to choose"))
+                .unwrap_or_default()
+        };
         // A short closed list is the slot's type, and reads as one.
-        assert_eq!(said, "<branch: main|dev> · 2 to choose from   The branch");
+        assert_eq!(
+            settled("pick m"),
+            "<branch: main|dev> · 2 to choose from   The branch"
+        );
+        assert_eq!(
+            settled("hold -t "),
+            "-t <session> · 3 to choose from   The session"
+        );
+        assert_eq!(
+            settled("hold -n "),
+            "-n <no-session> · none to choose from   No session"
+        );
     }
 
     #[test]
