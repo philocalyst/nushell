@@ -928,6 +928,7 @@ pub(crate) fn suggestions_from_answer(
         raw_typed.len() > 1 && raw_typed.starts_with('-') && !raw_typed.starts_with("--");
 
     let mut out = Vec::new();
+    let mut deferred_command_lines: Vec<(usize, usize, bool)> = Vec::new();
     let mut deferred_paths: Vec<(bool, std::ops::Range<usize>, Option<String>)> = Vec::new();
     let mut deferred_custom: Vec<DeclId> = Vec::new();
     let mut pre_filtered_items: Vec<SemanticSuggestion> = Vec::new();
@@ -942,14 +943,10 @@ pub(crate) fn suggestions_from_answer(
                 from_atom,
                 byte_start,
             }) => {
-                // `env` takes `NAME=value` assignments right where the wrapped command may start.
-                if sec.owner.key.first().map(String::as_str) == Some("env") && *from_atom == hole {
-                    out.extend(ask([Source::System(System::EnvAssignments)], context));
-                }
-                if let Some(delegated) =
-                    delegation::complete(context, *byte_start, delegation::Sources::default())
-                {
-                    out.extend(delegated);
+                let is_env = sec.owner.key.first().map(String::as_str) == Some("env");
+                let entry = (*from_atom, *byte_start, is_env);
+                if !deferred_command_lines.contains(&entry) {
+                    deferred_command_lines.push(entry);
                 }
             }
             Verdict::Deferred(Deferred::Paths { dirs, replace, cwd }) => {
@@ -1023,7 +1020,9 @@ pub(crate) fn suggestions_from_answer(
                         })),
                         ..Default::default()
                     };
-                    if offer.pre_filtered {
+                    if offer.pre_filtered
+                        || (raw_typed.is_empty() && sec.owner.part == Part::Terminator)
+                    {
                         pre_filtered_items.push(item);
                     } else {
                         grouped_ranked
@@ -1050,6 +1049,17 @@ pub(crate) fn suggestions_from_answer(
             candidates.push_as(match_text, item);
         }
         out.extend(candidates.suggestions(context));
+    }
+    for (from_atom, byte_start, is_env) in deferred_command_lines {
+        // `env` takes `NAME=value` assignments right where the wrapped command may start.
+        if is_env && from_atom == hole {
+            out.extend(ask([Source::System(System::EnvAssignments)], context));
+        }
+        if let Some(delegated) =
+            delegation::complete(context, byte_start, delegation::Sources::default())
+        {
+            out.extend(delegated);
+        }
     }
     for decl_id in deferred_custom {
         if let Some(user) = UserCompletion::parameter(context.working_set, decl_id) {

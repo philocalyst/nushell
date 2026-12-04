@@ -1561,50 +1561,19 @@ impl<'a> Router<'a> {
             sections.extend(inner);
         }
         if hole > start {
-            let terms = parse_terminators(&until);
-            let body_words = &words[start..hole];
             let value = words[hole].unwrap_or("");
             let typed = &value[..value.floor_char_boundary(typed_in_hole.min(value.len()))];
-            let mut tsec = Section {
-                owner: Owner {
-                    key,
-                    part: Part::Terminator,
-                },
-                replace: Some(atoms[hole].span.clone()),
-                witness: None,
-                notes: Vec::new(),
-                offers: Vec::new(),
-                verdict: Verdict::Offered,
-            };
-            // Lead Req #4: offer placeholder (`{}`) inside command bodies alongside terminators.
-            if let Some(ph) = effective_placeholder(&until, placeholder.as_deref())
-                && fits(typed, &ph)
-            {
-                let desc = (ph == "{}").then(|| "matched path placeholder".to_owned());
-                push_offer(
-                    &mut tsec,
-                    &atoms[hole],
-                    &(0..value.len()),
-                    &ph,
-                    desc,
-                    Part::Value,
-                );
-            }
-            for term in terms.iter().filter(|t| t.may_follow(body_words)) {
-                if fits(typed, &term.word) {
-                    push_offer(
-                        &mut tsec,
-                        &atoms[hole],
-                        &(0..value.len()),
-                        &term.word,
-                        None,
-                        Part::Terminator,
-                    );
-                }
-            }
-            if !tsec.offers.is_empty() {
-                sections.push(tsec);
-            }
+            push_body_terminators(
+                key,
+                &until,
+                placeholder.as_deref(),
+                &words[start..hole],
+                &atoms[hole],
+                0..value.len(),
+                typed,
+                fits,
+                sections,
+            );
         }
     }
 
@@ -1761,6 +1730,59 @@ pub(crate) fn sub_range(atom: &Atom<'_>, decoded: Range<usize>) -> Range<usize> 
         start..end
     } else {
         atom.span.clone()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_body_terminators(
+    key: Vec<String>,
+    until: &[String],
+    placeholder: Option<&str>,
+    body_words: &[Option<&str>],
+    atom: &Atom<'_>,
+    range: Range<usize>,
+    typed: &str,
+    fits: &dyn Fn(&str, &str) -> bool,
+    sections: &mut Vec<Section>,
+) {
+    let terms = parse_terminators(until);
+    let ph = effective_placeholder(until, placeholder);
+    let has_placeholder = ph.as_deref().is_some_and(|p| body_words.contains(&Some(p)));
+    let mut tsec = Section {
+        owner: Owner {
+            key,
+            part: Part::Terminator,
+        },
+        replace: Some(sub_range(atom, range.clone())),
+        witness: None,
+        notes: Vec::new(),
+        offers: Vec::new(),
+        verdict: Verdict::Offered,
+    };
+    let push_ph = |tsec: &mut Section| {
+        if let Some(ph) = &ph
+            && fits(typed, ph)
+        {
+            let desc = (ph == "{}").then(|| "matched path placeholder".to_owned());
+            push_offer(tsec, atom, &range, ph, desc, Part::Value);
+        }
+    };
+    let push_terms = |tsec: &mut Section| {
+        for term in terms.iter().filter(|t| t.may_follow(body_words)) {
+            if fits(typed, &term.word) {
+                push_offer(tsec, atom, &range, &term.word, None, Part::Terminator);
+            }
+        }
+    };
+    if has_placeholder {
+        push_terms(&mut tsec);
+        push_ph(&mut tsec);
+    } else {
+        push_ph(&mut tsec);
+        push_terms(&mut tsec);
+    }
+    if !tsec.offers.is_empty() {
+        sections.push(tsec);
     }
 }
 

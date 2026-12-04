@@ -534,16 +534,38 @@ fn path_hole_inside_sequence_offers_real_files() {
 /// types (`rex focus --session main `) narrow by enclosing call flags.
 #[test]
 fn placeholder_single_candidate_and_union_sources_in_line_editor() {
-    let exec_offers = offered(FIND, "find . -exec rm ");
+    let (engine, stack) = load(FIND);
+    let mut completer = NuCompleter::new(Arc::new(engine), Arc::new(stack));
+    let exec_offers: Vec<String> = completer
+        .complete_blocking("find . -exec rm ", "find . -exec rm ".len())
+        .iter()
+        .map(|s| s.value.clone())
+        .collect();
     assert!(
-        exec_offers.iter().any(|v| v == "'{}'" || v == "{}"),
-        "{exec_offers:?}"
+        exec_offers.len() >= 3
+            && exec_offers[0] == "'{}'"
+            && exec_offers[1] == "';'"
+            && exec_offers[2] == "+",
+        "placeholder and terminators should lead ahead of delegated files: {exec_offers:?}"
     );
+    let after_placeholder: Vec<String> = completer
+        .complete_blocking("find . -exec rm '{}' ", "find . -exec rm '{}' ".len())
+        .iter()
+        .map(|s| s.value.clone())
+        .collect();
     assert!(
-        exec_offers.iter().any(|v| v == "';'" || v == ";"),
-        "{exec_offers:?}"
+        after_placeholder.len() >= 2
+            && after_placeholder[0] == "';'"
+            && after_placeholder[1] == "+",
+        "terminators should lead once placeholder is already present: {after_placeholder:?}"
     );
-    assert!(exec_offers.contains(&"+".to_owned()), "{exec_offers:?}");
+
+    let kv = r#"
+        type kv = [key: string "=" val: string@[a b]]
+        extern kvcmd [pair: kv]
+    "#;
+    assert_eq!(offered(kv, "kvcmd 'mykey"), ["="]);
+    assert_eq!(offered(kv, "kvcmd mykey"), ["'mykey='"]);
 
     let tmux_single = r##"
         def tmux-vars [] { [pane_id pane_current_command] }

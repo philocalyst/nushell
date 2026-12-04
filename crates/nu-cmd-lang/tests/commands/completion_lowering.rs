@@ -1352,3 +1352,41 @@ fn optional_sequence_positional_before_tail_completes_when_empty_or_partial() {
     assert_eq!(shelf.offered("myssh ⌶"), ["alpha", "beta"]);
     assert_eq!(shelf.offered("myssh bob@⌶"), ["alpha", "beta"]);
 }
+
+/// When the grammar allows a single follow-on literal after a free text hole (offering no hole
+/// candidates of its own), offer that literal directly as the sole candidate; when another hole
+/// branch still has real matching offers, do not spam the literal over them.
+#[test]
+fn single_literal_after_free_text_hole_is_offered_directly() {
+    let kv = Shelf::of(
+        r#"
+        type kv = [key: string "=" val: string@[a b]]
+        extern kvcmd [pair: kv]
+        "#,
+    );
+    assert_eq!(kv.offered("kvcmd mykey⌶"), ["="]);
+    assert_eq!(kv.offered("kvcmd mykey=⌶"), ["a", "b"]);
+
+    let bracketed = Shelf::of(
+        r#"
+        type br = ["{" item: string@[foo] "}"]
+        extern brcmd [arg: br]
+        "#,
+    );
+    assert_eq!(bracketed.offered("brcmd ⌶"), ["{"]);
+    assert_eq!(bracketed.offered("brcmd {foo⌶"), ["}"]);
+
+    let ssh = Shelf::of(
+        r#"
+        def ssh-hosts [] { [] }
+        type ssh-target = [(user: string "@")? host: string@ssh-hosts (":" port: int)?]
+        extern myssh [destination: ssh-target]
+        "#,
+    )
+    .table("ssh-hosts", &["value"], &[&["beta"]]);
+    // Matching host `beta` is offered without spamming `@` over it.
+    assert_eq!(ssh.offered("myssh b⌶"), ["beta"]);
+    // When no host matches `nobody`, the grammar's continuations (`:` for port, `@` for host)
+    // are both offered directly.
+    assert_eq!(ssh.offered("myssh nobody⌶"), [":", "@"]);
+}

@@ -7,7 +7,7 @@
 
 use crate::{
     call_view::{
-        CallView, OptionView, PosShape, PositionalView, effective_placeholder, is_sequence_shape,
+        CallView, OptionView, PosShape, PositionalView, is_sequence_shape,
         list_words, shape_and_completion,
     },
     earley::{
@@ -1058,35 +1058,24 @@ impl Router<'_> {
                 }
             }
             let produced = &sections[before_len..];
-            if !typed.is_empty() {
-                let mut exact_only = !produced.is_empty();
-                for (offset, sec) in produced.iter().enumerate() {
-                    let is_exact_only = !sec.offers.is_empty()
-                        && sec.offers.iter().all(|o| o.value == typed)
-                        && matches!(sec.verdict, Verdict::Offered);
-                    if is_exact_only {
-                        hole_typed_ranges.push((before_len + offset, typed.to_owned()));
-                    } else {
-                        exact_only = false;
-                    }
-                }
-                if !exact_only {
-                    still_in_hole = true;
-                }
-            } else {
-                for sec in produced {
-                    if !sec.offers.is_empty()
-                        || matches!(
-                            sec.verdict,
-                            Verdict::Deferred(
-                                Deferred::Paths { .. }
-                                    | Deferred::CommandLine { .. }
-                                    | Deferred::Custom(_)
-                            )
+            for (offset, sec) in produced.iter().enumerate() {
+                let is_exact_only = !typed.is_empty()
+                    && !sec.offers.is_empty()
+                    && sec.offers.iter().all(|o| o.value == typed)
+                    && matches!(sec.verdict, Verdict::Offered);
+                if is_exact_only {
+                    hole_typed_ranges.push((before_len + offset, typed.to_owned()));
+                } else if !sec.offers.is_empty()
+                    || matches!(
+                        sec.verdict,
+                        Verdict::Deferred(
+                            Deferred::Paths { .. }
+                                | Deferred::CommandLine { .. }
+                                | Deferred::Custom(_)
                         )
-                    {
-                        still_in_hole = true;
-                    }
+                    )
+                {
+                    still_in_hole = true;
                 }
             }
         }
@@ -1269,54 +1258,17 @@ impl Router<'_> {
                         } else {
                             sections.extend(inner);
                         }
-                        if let Some(ph) = effective_placeholder(&until, placeholder.as_deref())
-                            && (cx.fits)(typed, &ph)
-                        {
-                            let mut ph_sec = Section {
-                                owner: Owner {
-                                    key: owner_key.to_vec(),
-                                    part: Part::Value,
-                                },
-                                replace: Some(sub_range(atom, range.clone())),
-                                witness: None,
-                                notes: Vec::new(),
-                                offers: Vec::new(),
-                                verdict: Verdict::Offered,
-                            };
-                            let desc = (ph == "{}").then(|| "matched path placeholder".to_owned());
-                            push_offer(&mut ph_sec, atom, &range, &ph, desc, Part::Value);
-                            sections.push(ph_sec);
-                        }
-                        if !until.is_empty() {
-                            let terms = crate::call_view::parse_terminators(&until);
-                            let body_words = &cx.words[command_from..cx.hole];
-                            let mut tsec = Section {
-                                owner: Owner {
-                                    key: owner_key.to_vec(),
-                                    part: Part::Terminator,
-                                },
-                                replace: Some(sub_range(atom, range.clone())),
-                                witness: None,
-                                notes: Vec::new(),
-                                offers: Vec::new(),
-                                verdict: Verdict::Offered,
-                            };
-                            for term in &terms {
-                                if term.may_follow(body_words) && (cx.fits)(typed, &term.word) {
-                                    push_offer(
-                                        &mut tsec,
-                                        atom,
-                                        &range,
-                                        &term.word,
-                                        None,
-                                        Part::Terminator,
-                                    );
-                                }
-                            }
-                            if !tsec.offers.is_empty() {
-                                sections.push(tsec);
-                            }
-                        }
+                        crate::router::push_body_terminators(
+                            owner_key.to_vec(),
+                            &until,
+                            placeholder.as_deref(),
+                            &cx.words[command_from..cx.hole],
+                            atom,
+                            range,
+                            typed,
+                            cx.fits,
+                            sections,
+                        );
                         return;
                     }
                     let byte_start = match command_from == cx.hole {
