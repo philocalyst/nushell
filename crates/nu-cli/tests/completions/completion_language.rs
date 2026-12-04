@@ -828,3 +828,30 @@ fn argv_of_words_rest_completes_across_words() {
     assert_eq!(offered(source, "bar wrap --own --"), ["--oneline"]);
     assert_eq!(offered(source, "bar wrap --oneline "), ["dev", "main"]);
 }
+
+/// An alternation between flags and positionals (`(-a | (file: path)+)` or `(-a | ...files: path)`)
+/// splits into separate readings so choosing `-a` rules out the positional branch and vice versa.
+#[test]
+fn alternation_between_flag_and_positionals_rules_out_the_other_branch() {
+    let source = "
+        extern mi [prog: path (-a | (file: path)+) -o -q]
+        extern mi2 [prog: path (-a | ...files: path) -o -q]
+    ";
+    let owners = |line: &str| {
+        run(
+            source,
+            &format!("completion inspect '{line}' | get sections.owner | str join ','"),
+        )
+    };
+
+    for (cmd, slot) in [("mi", "file"), ("mi2", "files")] {
+        assert_eq!(owners(&format!("{cmd} x ")), format!("{cmd} {slot}"));
+        assert_eq!(offered(source, &format!("{cmd} x -")), ["-a", "-o", "-q"]);
+        assert_eq!(owners(&format!("{cmd} x -a ")), "");
+        assert_eq!(owners(&format!("{cmd} x -o -a ")), "");
+        assert_eq!(offered(source, &format!("{cmd} x -a -")), ["-o", "-q"]);
+        assert_eq!(owners(&format!("{cmd} x f1 ")), format!("{cmd} {slot}"));
+        assert_eq!(owners(&format!("{cmd} x f1 f2 ")), format!("{cmd} {slot}"));
+        assert_eq!(offered(source, &format!("{cmd} x f1 -")), ["-o", "-q"]);
+    }
+}

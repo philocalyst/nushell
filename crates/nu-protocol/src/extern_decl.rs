@@ -600,16 +600,16 @@ fn collect_body_rules(
 /// Whether `group` alternates flags with positionals/literals under `Once` or `Optional`
 /// cardinality (`(--from-file(-f): path | filter: jq-expr)`), which splits into separate readings.
 pub fn is_mixed_group(group: &Group) -> bool {
-    let branches = &group.body.branches;
-    let holds = |pred: fn(&ElementKind) -> bool| {
-        branches
-            .iter()
-            .any(|branch| branch.elements.iter().any(|e| pred(&e.kind)))
-    };
-    matches!(group.repeat, Repeat::Once | Repeat::Optional)
-        && branches.len() > 1
-        && holds(|kind| matches!(kind, ElementKind::Hole(_) | ElementKind::Literal(_)))
-        && holds(|kind| matches!(kind, ElementKind::Flag(_)))
+    if !matches!(group.repeat, Repeat::Once | Repeat::Optional) || group.body.branches.len() <= 1 {
+        return false;
+    }
+    let (mut has_flag, mut has_positional) = (false, false);
+    group.body.visit(&mut |element| match &element.kind {
+        ElementKind::Flag(_) => has_flag = true,
+        ElementKind::Hole(_) | ElementKind::Literal(_) => has_positional = true,
+        _ => {}
+    });
+    has_flag && has_positional
 }
 
 fn push_cardinality_rules(

@@ -434,11 +434,13 @@ impl CallView {
                 ElementKind::Flag(flag) => {
                     self.push_flag(catalog, flag, desc, repeated);
                 }
-                ElementKind::Hole(hole) if hole.rest => {
+                ElementKind::Hole(hole) if hole.rest || repeated => {
+                    let mut rest = hole.clone();
+                    rest.rest = true;
                     if *after_terminator {
-                        rests_after.push((hole.clone(), desc.to_owned()));
+                        rests_after.push((rest, desc.to_owned()));
                     } else {
-                        rests_before.push((hole.clone(), desc.to_owned()));
+                        rests_before.push((rest, desc.to_owned()));
                     }
                 }
                 ElementKind::Hole(hole) => {
