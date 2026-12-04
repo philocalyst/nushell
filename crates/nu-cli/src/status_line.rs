@@ -2757,10 +2757,7 @@ mod tests {
         let drawn = reedline::StatusLine::status(&mut status_line, line, in_each, 120, false);
         assert_eq!(
             drawn,
-            format!(
-                "{}record<name, type, size, modified>",
-                format!("{}$in: ", " ".repeat(14))
-            )
+            format!("{}$in: record<name, type, size, modified>", " ".repeat(14))
         );
 
         // At end of line (after outer closing `}`), closed closure does not leak `$in:` or `<closure>`.

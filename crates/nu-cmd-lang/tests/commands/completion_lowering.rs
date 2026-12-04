@@ -1153,13 +1153,13 @@ fn char_level_named_type_rest_keeps_outer_flags() {
 #[test]
 fn bare_dash_offers_word_rest_flags_with_descriptions() {
     let shelf = Shelf::of(
-        r#"
+        "
         type expr = [
             -name: glob # Match file name
             | -type: string@[f d] # Match file type
         ]
         extern myfind [...start: path, ...expr: expr]
-        "#,
+        ",
     );
     let (ans, _) = shelf.answer("myfind . -⌶");
     let offers: Vec<(&str, Option<&str>)> = ans
@@ -1197,10 +1197,10 @@ fn multi_level_alias_reaches_nested_children() {
 #[test]
 fn requires_rule_reports_missing_obligation() {
     let shelf = Shelf::of(
-        r#"
+        "
         @requires [--a] [--b]
         extern tool [--a, --b, --c]
-        "#,
+        ",
     );
     let why = shelf.why("tool --a --⌶");
     assert!(
@@ -1245,10 +1245,10 @@ fn child_routes_not_offered_at_parent_flag_value() {
 #[test]
 fn glued_option_offers_values_at_bare_leader() {
     let shelf = Shelf::of(
-        r#"
+        "
         def toolchains [] { [] }
         extern cargo [+<toolchain>: string@toolchains, --verbose(-v)]
-        "#,
+        ",
     )
     .table("toolchains", &["value"], &[&["stable"], &["nightly"]]);
     assert_eq!(shelf.offered("cargo +⌶"), ["nightly", "stable"]);
@@ -1259,10 +1259,10 @@ fn glued_option_offers_values_at_bare_leader() {
 #[test]
 fn switch_short_letter_does_not_bind_string_provider_param() {
     let shelf = Shelf::of(
-        r#"
+        "
         def list-items [--host(-H): string] { [] }
         extern cli [--human(-H), item: string@list-items.item]
-        "#,
+        ",
     )
     .table("list-items", &["item"], &[&["local-item"]])
     .table("list-items host=true", &["item"], &[&["wrong-item"]]);
