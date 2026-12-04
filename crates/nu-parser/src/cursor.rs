@@ -1295,18 +1295,54 @@ pub fn native_words<'a>(
     base: usize,
 ) -> Vec<Atom<'a>> {
     let mut atoms = Vec::with_capacity(call.arguments.len() + 3);
-    let head_raw = std::str::from_utf8(working_set.get_span_contents(call.head)).ok();
+    let head_written = std::str::from_utf8(working_set.get_span_contents(call.head)).ok();
     let head_start = call.head.start.saturating_sub(base);
     let head_end = call.head.end.saturating_sub(base);
+    // When an alias wraps an extern (`export alias makers = cargo make`), `call.head` holds the
+    // alias span (`makers`) while `call.decl_id` points to the aliased command (`cargo make` or
+    // `cargo`). Prefer the resolved declaration name so completion routes through the target
+    // family (Gap I).
+    let decl_name = working_set
+        .find_decl_name(call.decl_id)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .or_else(|| {
+            let name = working_set.get_decl(call.decl_id).name();
+            (name != "main").then_some(name)
+        });
+    let resolved_via_alias = matches!(
+        (head_written, decl_name),
+        (Some(written), Some(resolved))
+            if written != resolved
+                && !working_set.has_extern_family(
+                    written.split_whitespace().next().unwrap_or(written).as_bytes()
+                )
+    );
+    let head_raw = if resolved_via_alias {
+        decl_name
+    } else {
+        head_written.or(decl_name)
+    };
     // Split multi-word command names (`git checkout`) into separate route atoms.
     if let Some(h) = head_raw {
-        let mut off = 0usize;
-        for part in h.split_whitespace() {
-            let pos = h[off..].find(part).unwrap_or(0) + off;
-            let s = head_start + pos;
-            let e = s + part.len();
-            atoms.push(Atom::bare(part, s..e));
-            off = pos + part.len();
+        if resolved_via_alias {
+            let parts: Vec<&str> = h.split_whitespace().collect();
+            for (i, part) in parts.iter().enumerate() {
+                let span = if i + 1 == parts.len() {
+                    head_start..head_end
+                } else {
+                    head_start..head_start
+                };
+                atoms.push(Atom::bare(part, span));
+            }
+        } else {
+            let mut off = 0usize;
+            for part in h.split_whitespace() {
+                let pos = h[off..].find(part).unwrap_or(0) + off;
+                let s = head_start + pos;
+                let e = s + part.len();
+                atoms.push(Atom::bare(part, s..e));
+                off = pos + part.len();
+            }
         }
     } else {
         atoms.push(Atom {
@@ -1330,14 +1366,19 @@ pub fn native_words<'a>(
                 // Dedupe clustered short flags (`-la`) that share one source span.
                 if last_flag_span != Some(flag_span) {
                     last_flag_span = Some(flag_span);
+                    let in_line = flag_span.start >= base;
                     let fs = flag_span.start.saturating_sub(base);
-                    let fe = flag_span.end.saturating_sub(base);
+                    let fe = if in_line {
+                        flag_span.end.saturating_sub(base)
+                    } else {
+                        0
+                    };
                     let text = std::str::from_utf8(working_set.get_span_contents(flag_span)).ok();
                     atoms.push(Atom {
                         text,
                         spread: false,
-                        span: fs..fe,
-                        inner: text.map(|_| fs..fe),
+                        span: if in_line { fs..fe } else { 0..0 },
+                        inner: if in_line { text.map(|_| fs..fe) } else { None },
                         quoting: Quoting::Bare,
                     });
                 }
@@ -1379,7 +1420,12 @@ fn expr_to_atom<'a>(
     base: usize,
 ) -> Atom<'a> {
     let raw_bytes = working_set.get_span_contents(expr.span);
-    let span = expr.span.start.saturating_sub(base)..expr.span.end.saturating_sub(base);
+    let in_line = expr.span.start >= base;
+    let span = if in_line {
+        expr.span.start.saturating_sub(base)..expr.span.end.saturating_sub(base)
+    } else {
+        0..0
+    };
     let Ok(raw) = std::str::from_utf8(raw_bytes) else {
         return Atom {
             text: None,
@@ -1418,13 +1464,13 @@ fn expr_to_atom<'a>(
             (
                 Quoting::Single,
                 Some(inner_text),
-                Some((span.start + 1)..(span.end - 1)),
+                in_line.then(|| (span.start + 1)..span.end.saturating_sub(1)),
             )
         } else {
             (
                 Quoting::Single,
                 Some(rest),
-                Some((span.start + 1)..span.end),
+                in_line.then(|| (span.start + 1)..span.end),
             )
         }
     } else if let Some(rest) = raw.strip_prefix('"') {
@@ -1432,23 +1478,31 @@ fn expr_to_atom<'a>(
             (
                 Quoting::Double,
                 Some(inner_text),
-                Some((span.start + 1)..(span.end - 1)),
+                in_line.then(|| (span.start + 1)..span.end.saturating_sub(1)),
             )
         } else {
             (
                 Quoting::Double,
                 Some(rest),
-                Some((span.start + 1)..span.end),
+                in_line.then(|| (span.start + 1)..span.end),
             )
         }
-    } else if let Some(inner_text) = raw.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
-        (
-            Quoting::Bare,
-            Some(inner_text),
-            Some((span.start + 1)..(span.end - 1)),
-        )
+    } else if let Some(rest) = raw.strip_prefix('`') {
+        if let Some(inner_text) = rest.strip_suffix('`') {
+            (
+                Quoting::Bare,
+                Some(inner_text),
+                in_line.then(|| (span.start + 1)..span.end.saturating_sub(1)),
+            )
+        } else {
+            (
+                Quoting::Bare,
+                Some(rest),
+                in_line.then(|| (span.start + 1)..span.end),
+            )
+        }
     } else {
-        (Quoting::Bare, Some(raw), Some(span.clone()))
+        (Quoting::Bare, Some(raw), in_line.then(|| span.clone()))
     };
 
     Atom {

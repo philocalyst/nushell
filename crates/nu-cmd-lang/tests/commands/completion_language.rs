@@ -315,6 +315,7 @@ fn types_hold_flags_and_delegations() {
             until: vec![";".into(), "+".into()],
             repeat: false,
             lazy: false,
+            placeholder: None,
         }))
     );
     assert!(matches!(

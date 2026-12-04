@@ -921,13 +921,16 @@ pub struct FixedColumn {
 /// A value that is itself something else to complete.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Delegation {
-    /// `@command` or `@(command --until [";"] --repeat --lazy)`: the rest is a command line.
-    /// `until` words end it, `repeat` starts another after them, and `lazy` lets the wrapper's
-    /// own options still bind after its fixed positionals.
+    /// `@command` or `@(command --until [";"] --repeat --lazy --placeholder "{}")`: the rest is
+    /// a command line. `until` words end it, `repeat` starts another after them, `lazy` lets the
+    /// wrapper's own options still bind after its fixed positionals, and `placeholder` names a
+    /// word offered inside the command body (such as `find -exec`'s `{}`).
     Command {
         until: Vec<String>,
         repeat: bool,
         lazy: bool,
+        #[serde(default)]
+        placeholder: Option<String>,
     },
     /// `@(argv-of CMD --split ",")`: the word, split, is `CMD`'s command line.
     ArgvOf {

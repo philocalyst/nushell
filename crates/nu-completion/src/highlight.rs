@@ -1,28 +1,34 @@
-//! Highlighting the words of a command line through the externs that declare them.
+//! Highlighting the words of a command line directly through the `nu-protocol` externs that
+//! declare them.
 //!
-//! A call of a command whose family is declared in the completion language is routed as
-//! completion routes it, and each word is cut by what reads it: an option's spelling, the
-//! literals, holes and flags of the sequence its value or the rest of the line is, the brackets a
-//! sequence writes (`#{…}`, find's `( … )`), and the commands a call runs (`sudo find`, `-exec rm
-//! {} +`), which are highlighted the same way in turn.
+//! A call of a command whose family is declared is routed as completion routes it, and each word
+//! is cut by what reads it: an option's spelling, the literals, holes and flags of the sequence
+//! its value or the rest of the line is, the brackets a sequence writes (`#{…}`, find's `( … )`),
+//! and the commands a call runs (`sudo find`, `-exec rm {} +`), which are highlighted the same way
+//! in turn.
 //!
-//! The pass is syntax only: it asks the catalog for nothing but families, so no provider and no
-//! other code of the user's runs, and it gives up at a deadline (see [`BUDGET`]), leaving the
-//! call as it would be without it. Text nothing declares, and words past what parses while a
-//! line is typed, get no highlight.
+//! The pass is syntax only: it asks the catalog only for families, type aliases, and type-scoped
+//! sections, so no provider runs, and it gives up at a deadline ([`BUDGET`]).
 
 use crate::{
+    call_view::{CallView, PosShape, is_sequence_shape, shape_and_completion},
     earley::{
-        Derivation, Granularity, Input, Lexeme, Read, SeqGrammar, SeqId, closing_bracket,
-        opening_bracket,
+        Compiled, CompiledHole, Derivation, Granularity, Input, Lexeme, Read, SubId,
+        closing_bracket, opening_bracket,
     },
-    router::{Atom, Catalog, Inherited, MAX_DEPTH, Route, Routed, route, ruled_out, sub_range},
+    router::{
+        Atom, Catalog, Inherited, MAX_DEPTH, Route, Routed, SyntaxOnlyCatalog, route, ruled_out,
+        sub_range,
+    },
     scan::{Event, Kind},
-    spec::{Domain, Spec},
     values::Call,
 };
+use nu_protocol::{
+    BuiltinCompletion, BuiltinTable, Completion, Delegation, Hole as ProtoHole, SyntaxShape,
+    TableRef,
+};
 use nu_utils::time::Instant;
-use std::{ops::Range, sync::Arc, time::Duration};
+use std::{ops::Range, time::Duration};
 
 /// How long highlighting one call may take before it gives up.
 pub const BUDGET: Duration = Duration::from_millis(5);
@@ -30,25 +36,17 @@ pub const BUDGET: Duration = Duration::from_millis(5);
 /// What a piece of a command line is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
-    /// The name of a command another runs (`find` of `sudo find`, `rm` of `-exec rm`).
     Command,
-    /// A word of a command's route (`switch` of `git switch`).
     Subcommand,
-    /// An option's or a sequence flag's spelling, glued spellings included (`-Wl,`, `-c:`).
     Flag,
-    /// A literal word or keyword of a sequence (`-o`, `if=`).
     Keyword,
-    /// A literal of punctuation (`@`, `:`, `#{`, `,`, `!`), an option's `=`, `--`, and the words
-    /// that end a command (`;`, `+`).
     Operator,
-    /// A value of a hole or an option, by its type.
     Value(Value),
 }
 
 /// The type of a [`Role::Value`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Value {
-    /// A named value, or one offered from a source (`user`, `host`, a tmux variable).
     String,
     Int,
     Bool,
@@ -67,20 +65,18 @@ pub struct Highlight {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Highlights {
     pub spans: Vec<Highlight>,
-    /// The position in the line of each bracket that opens, with the one that closes it.
     pub brackets: Vec<(usize, usize)>,
 }
 
 /// Highlight the call of `atoms` (its head first) by the families `catalog` declares, unless
-/// that takes past `deadline`. The head itself is left to the caller; `None` when the call's
-/// command is not declared or time ran out.
+/// that takes past `deadline`.
 pub fn highlight(
     catalog: &dyn Catalog,
     atoms: &[Atom<'_>],
     deadline: Instant,
 ) -> Option<Highlights> {
     let mut painter = Painter {
-        catalog: Families(catalog),
+        catalog: SyntaxOnlyCatalog(catalog),
         deadline,
         spans: Vec::new(),
         brackets: Vec::new(),
@@ -93,24 +89,11 @@ pub fn highlight(
     Some(painter.finish())
 }
 
-/// A catalog's families and nothing else: what highlighting may ask, so that it never runs a
-/// provider or looks at what one gave.
-#[derive(Clone, Copy)]
-struct Families<'c>(&'c dyn Catalog);
-
-impl Catalog for Families<'_> {
-    fn family(&self, head: &str) -> Vec<Arc<Spec>> {
-        self.0.family(head)
-    }
-}
-
 struct Painter<'c> {
-    catalog: Families<'c>,
+    catalog: SyntaxOnlyCatalog<'c>,
     deadline: Instant,
-    /// In the order painted: of two that overlap, the first painted stays.
     spans: Vec<Highlight>,
     brackets: Vec<(usize, usize)>,
-    /// Time ran out.
     late: bool,
 }
 
@@ -147,8 +130,6 @@ impl Painter<'_> {
         self.late
     }
 
-    /// Paint the call of `atoms`, whose head is a command another runs from `depth` 1 on.
-    /// Whether its command is declared.
     fn call(&mut self, atoms: &[Atom<'_>], depth: usize) -> bool {
         let Some(head) = atoms.first() else {
             return false;
@@ -159,7 +140,6 @@ impl Painter<'_> {
         if depth >= MAX_DEPTH || self.out_of_time() {
             return false;
         }
-        // The call is routed as if a word were being written after its last.
         let end = atoms.last().map_or(0, |a| a.span.end);
         let mut line: Vec<Atom<'_>> = atoms.to_vec();
         line.push(Atom::bare("", end..end));
@@ -169,7 +149,6 @@ impl Painter<'_> {
         let catalog = self.catalog;
         match route(&catalog, &words, &spreads, 0, hole, false) {
             Routed::Unknown => false,
-            // `tmux neww ; splitw`: the calls before the last `;` and the one after it.
             Routed::Again { sub_start, end } => {
                 self.call(&atoms[..end], depth);
                 self.paint(word_span(&atoms[end]), Role::Operator);
@@ -182,7 +161,6 @@ impl Painter<'_> {
                 }
                 true
             }
-            // Only a provider says what an unknown subcommand stands for.
             Routed::Expanded { .. } => true,
             Routed::Call(route) => {
                 self.route(&route, &line, &words, hole, depth);
@@ -202,15 +180,14 @@ impl Painter<'_> {
         for &at in &route.route_words {
             self.paint(word_span(&atoms[at]), Role::Subcommand);
         }
-        for (spec, scan, range) in &route.leading {
+        for (view, scan, range) in &route.leading {
             let events = (scan.events.iter()).filter(|ev| range.contains(&ev.atom));
-            self.events(spec, events.cloned().collect(), atoms, hole, depth);
+            self.events(view, events.cloned().collect(), atoms, hole, depth);
         }
-        // The first reading the line does not rule out, by what is written alone.
         let fits = |_: &str, _: &str| true;
         let alive = route.readings.iter().find(|reading| {
             let call = Call {
-                spec: &reading.spec,
+                view: &reading.view,
                 atoms,
                 words,
                 scan: &reading.scan,
@@ -223,14 +200,13 @@ impl Painter<'_> {
         });
         if let Some(reading) = alive.or(route.readings.first()) {
             let events = reading.scan.events.clone();
-            self.events(&reading.spec, events, atoms, hole, depth);
+            self.events(&reading.view, events, atoms, hole, depth);
         }
     }
 
-    /// Paint what the scan of `spec` says of the words before `hole`.
     fn events(
         &mut self,
-        spec: &Spec,
+        view: &CallView,
         events: Vec<Event>,
         atoms: &[Atom<'_>],
         hole: usize,
@@ -244,7 +220,6 @@ impl Painter<'_> {
             match ev.kind {
                 Kind::Option { .. } => self.paint(sub_range(atom, ev.sub.clone()), Role::Flag),
                 Kind::Attached { slot } => {
-                    // `--name=value`: its `=`.
                     if let Some(text) = atom.text
                         && ev.sub.start > 0
                         && text.get(ev.sub.start - 1..ev.sub.start) == Some("=")
@@ -252,44 +227,79 @@ impl Painter<'_> {
                         let eq = ev.sub.start - 1..ev.sub.start;
                         self.paint(sub_range(atom, eq), Role::Operator);
                     }
-                    match spec.slots()[slot].glued {
-                        Some(rule) => self.chars(spec.sequences(), rule, atom, 0, depth, true),
-                        None => self.value(spec, slot, atom, ev.sub.clone(), depth),
+                    let opt = &view.options[slot];
+                    if opt.is_glued() {
+                        let compiled =
+                            Compiled::for_glued(&self.catalog, &opt.flag, &view.join_keys, true);
+                        self.chars(&compiled, None, atom, 0, depth, true);
+                    } else if let Some(shape) = opt.value_shape() {
+                        self.shape_value(view, shape, None, atom, ev.sub.clone(), depth);
                     }
                 }
-                Kind::Operand { slot }
-                    if let Some(Domain::Sequence {
-                        id,
-                        granularity: Granularity::Words,
-                    }) = spec.domain(slot) =>
-                {
+                Kind::Operand { slot } if let Some(holes) = view.options[slot].word_holes() => {
                     let run = run_of(&events[i..], Kind::Operand { slot });
-                    self.words(spec.sequences(), *id, atoms, &run, depth);
+                    self.words(view, holes, atoms, &run, depth);
                     i += run.len();
                     continue;
                 }
-                Kind::Operand { slot } | Kind::Positional { slot: Some(slot) } => {
+                Kind::Operand { slot } => {
+                    if let Some(shape) = view.options[slot].value_shape() {
+                        let whole = 0..atom.text.map_or(0, str::len);
+                        self.shape_value(view, shape, None, atom, whole, depth);
+                    }
+                }
+                Kind::Positional { slot: Some(slot) } => {
                     let whole = 0..atom.text.map_or(0, str::len);
-                    self.value(spec, slot, atom, whole, depth);
+                    let pos = &view.positionals[slot];
+                    match &pos.shape {
+                        PosShape::Literal(w) => {
+                            self.paint(sub_range(atom, whole), literal_role(w));
+                        }
+                        PosShape::Single(shape) => {
+                            self.shape_value(view, shape, Some(&pos.name), atom, whole, depth);
+                        }
+                        PosShape::Words(holes) => {
+                            self.words(view, holes, atoms, &[ev.atom], depth);
+                        }
+                    }
                 }
                 Kind::Tail { slot } => {
                     let run = run_of(&events[i..], Kind::Tail { slot });
-                    match spec.domain(slot) {
-                        Some(Domain::Command { .. }) => {
-                            let tail: Vec<Atom<'_>> =
-                                run.iter().map(|&a| atoms[a].clone()).collect();
-                            self.call(&tail, depth + 1);
+                    let pos = &view.positionals[slot];
+                    match &pos.shape {
+                        PosShape::Words(holes) => {
+                            self.words(view, holes, atoms, &run, depth);
                         }
-                        Some(Domain::Sequence { id, .. }) => {
-                            self.words(spec.sequences(), *id, atoms, &run, depth);
+                        PosShape::Single(shape) => {
+                            match shape_and_completion(&self.catalog, shape).1 {
+                                Some(Completion::Delegation(Delegation::Command { .. })) => {
+                                    let tail: Vec<Atom<'_>> =
+                                        run.iter().map(|&a| atoms[a].clone()).collect();
+                                    self.call(&tail, depth + 1);
+                                }
+                                Some(Completion::Delegation(
+                                    Delegation::Script { .. } | Delegation::Remote { .. },
+                                )) => {
+                                    self.paint(word_span(atom), Role::Command);
+                                }
+                                _ => {
+                                    for &a in &run {
+                                        let whole = 0..atoms[a].text.map_or(0, str::len);
+                                        self.shape_value(
+                                            view,
+                                            shape,
+                                            Some(&pos.name),
+                                            &atoms[a],
+                                            whole,
+                                            depth,
+                                        );
+                                    }
+                                }
+                            }
                         }
-                        Some(Domain::Script { .. }) => {
-                            self.paint(word_span(atom), Role::Command);
-                        }
-                        _ => {
+                        PosShape::Literal(w) => {
                             for &a in &run {
-                                let whole = 0..atoms[a].text.map_or(0, str::len);
-                                self.value(spec, slot, &atoms[a], whole, depth);
+                                self.paint(word_span(&atoms[a]), literal_role(w));
                             }
                         }
                     }
@@ -316,34 +326,57 @@ impl Painter<'_> {
         }
     }
 
-    /// Paint `range` of `atom`, a value of `slot`, by the slot's domain.
-    fn value(
+    fn shape_value(
         &mut self,
-        spec: &Spec,
-        slot: usize,
+        view: &CallView,
+        shape: &SyntaxShape,
+        name: Option<&str>,
         atom: &Atom<'_>,
         range: Range<usize>,
         depth: usize,
     ) {
-        let Some(domain) = spec.domain(slot) else {
+        match shape.strip_completion() {
+            SyntaxShape::List(inner)
+                if let SyntaxShape::ExternArgv(command) = inner.strip_completion() =>
+            {
+                self.argv(command, ",", atom, range, depth);
+                return;
+            }
+            SyntaxShape::ExternArgv(command) => {
+                self.argv(command, ",", atom, range, depth);
+                return;
+            }
+            _ => {}
+        }
+        if is_sequence_shape(&self.catalog, shape) {
+            let compiled = Compiled::for_shape(
+                &self.catalog,
+                shape,
+                name,
+                &view.join_keys,
+                true,
+                Granularity::Chars,
+            );
+            self.chars(&compiled, None, atom, range.start, depth, false);
             return;
-        };
-        match domain {
-            Domain::Sequence {
-                id,
-                granularity: Granularity::Chars,
-            } => self.chars(spec.sequences(), *id, atom, range.start, depth, false),
-            Domain::ArgvOf { command, split } => self.argv(command, split, atom, range, depth),
-            Domain::Command { .. } => self.paint(sub_range(atom, range), Role::Command),
+        }
+        let (base, completion) = shape_and_completion(&self.catalog, shape);
+        match completion {
+            Some(Completion::Delegation(Delegation::ArgvOf { command, split })) => {
+                let split = split.as_deref().unwrap_or(",");
+                self.argv(&command.item, split, atom, range, depth);
+            }
+            Some(Completion::Delegation(Delegation::Command { .. })) => {
+                self.paint(sub_range(atom, range), Role::Command);
+            }
             other => {
-                if let Some(value) = value_of(other) {
+                if let Some(value) = value_of_shape(&base, other.as_ref()) {
                     self.paint(sub_range(atom, range), Role::Value(value));
                 }
             }
         }
     }
 
-    /// `-Wl,-rpath,/x`: the word, split at `split`, is a command line of `command`.
     fn argv(
         &mut self,
         command: &str,
@@ -369,12 +402,10 @@ impl Painter<'_> {
         self.call(&line, depth + 1);
     }
 
-    /// Paint the characters of `atom` from `offset` as rule `rule` reads them. A glued spelling
-    /// (`-c:v`) begins with a flag's.
     fn chars(
         &mut self,
-        grammar: &SeqGrammar,
-        rule: SeqId,
+        compiled: &Compiled,
+        sub: Option<SubId>,
         atom: &Atom<'_>,
         offset: usize,
         depth: usize,
@@ -383,7 +414,7 @@ impl Painter<'_> {
         let Some(text) = atom.text.and_then(|t| t.get(offset..)) else {
             return;
         };
-        let Some(derivation) = self.derive(grammar, rule, Input::Chars(text)) else {
+        let Some(derivation) = self.derive(compiled, sub, Input::Chars(text)) else {
             return;
         };
         let at = |r: Range<usize>| sub_range(atom, offset + r.start..offset + r.end);
@@ -397,18 +428,49 @@ impl Painter<'_> {
                 Read::Flag(_) => self.paint(at(span), Role::Flag),
                 Read::BackRef => self.paint(at(span), Role::Operator),
                 Read::Hole(id) => {
-                    let hole = grammar.hole(id);
-                    match &hole.domain {
-                        Some(Domain::ArgvOf { command, split }) => self.argv(
-                            command,
-                            split,
-                            atom,
-                            offset + span.start..offset + span.end,
-                            depth,
-                        ),
-                        Some(Domain::Command { .. }) => self.paint(at(span), Role::Command),
-                        _ => {
-                            if let Some(value) = hole_value(hole) {
+                    let hole = compiled.hole(id);
+                    match hole.shape.strip_completion() {
+                        SyntaxShape::List(inner)
+                            if let SyntaxShape::ExternArgv(command) = inner.strip_completion() =>
+                        {
+                            self.argv(
+                                command,
+                                ",",
+                                atom,
+                                offset + span.start..offset + span.end,
+                                depth,
+                            );
+                            continue;
+                        }
+                        SyntaxShape::ExternArgv(command) => {
+                            self.argv(
+                                command,
+                                ",",
+                                atom,
+                                offset + span.start..offset + span.end,
+                                depth,
+                            );
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    let (base, comp) = shape_and_completion(&self.catalog, &hole.shape);
+                    match comp {
+                        Some(Completion::Delegation(Delegation::ArgvOf { command, split })) => {
+                            let split = split.as_deref().unwrap_or(",");
+                            self.argv(
+                                &command.item,
+                                split,
+                                atom,
+                                offset + span.start..offset + span.end,
+                                depth,
+                            );
+                        }
+                        Some(Completion::Delegation(Delegation::Command { .. })) => {
+                            self.paint(at(span), Role::Command);
+                        }
+                        other => {
+                            if let Some(value) = hole_value(hole, &base, other.as_ref()) {
                                 self.paint(at(span), Role::Value(value));
                             }
                         }
@@ -436,17 +498,17 @@ impl Painter<'_> {
         }
     }
 
-    /// Paint the words `run` (indices into `atoms`) as rule `rule` reads them.
     fn words(
         &mut self,
-        grammar: &SeqGrammar,
-        rule: SeqId,
+        view: &CallView,
+        holes: &[ProtoHole],
         atoms: &[Atom<'_>],
         run: &[usize],
         depth: usize,
     ) {
+        let compiled = Compiled::for_words(&self.catalog, holes, &view.join_keys, true);
         let words: Vec<Option<&str>> = run.iter().map(|&a| atoms[a].text).collect();
-        let Some(derivation) = self.derive(grammar, rule, Input::Words(&words)) else {
+        let Some(derivation) = self.derive(&compiled, None, Input::Words(&words)) else {
             return;
         };
         let mut pieces = derivation.pieces.iter().peekable();
@@ -458,28 +520,30 @@ impl Painter<'_> {
                 Read::Flag(_) => self.paint(word_span(atom), Role::Flag),
                 Read::BackRef => self.paint(word_span(atom), Role::Operator),
                 Read::Hole(id) => {
-                    let hole = grammar.hole(id);
-                    match (&hole.lexeme, &hole.domain) {
-                        // `-exec rm {} +`: the words of the command its holes read.
-                        (_, Some(Domain::Command { .. })) => {
+                    let hole = compiled.hole(id);
+                    if let Lexeme::Seq(sub) = hole.lexeme {
+                        let glued = hole.name.is_none()
+                            && compiled
+                                .sub_leading_literal(sub)
+                                .is_some_and(|lit| lit.starts_with(['-', '+']));
+                        self.chars(&compiled, Some(sub), atom, 0, depth, glued);
+                        continue;
+                    }
+                    let (base, comp) = shape_and_completion(&self.catalog, &hole.shape);
+                    match comp {
+                        Some(Completion::Delegation(Delegation::Command { .. })) => {
                             let mut command = vec![atom.clone()];
                             while let Some(next) = pieces.next_if(|p| p.read == Read::Hole(id)) {
                                 command.push(atoms[run[next.range.start]].clone());
                             }
                             self.call(&command, depth + 1);
                         }
-                        (Lexeme::Seq(inner), _) => {
-                            let glued = hole.name.is_none()
-                                && grammar
-                                    .leading_literal(*inner)
-                                    .is_some_and(|lit| lit.starts_with(['-', '+']));
-                            self.chars(grammar, *inner, atom, 0, depth, glued);
+                        Some(Completion::Delegation(Delegation::ArgvOf { command, split })) => {
+                            let split = split.as_deref().unwrap_or(",");
+                            self.argv(&command.item, split, atom, 0..text.len(), depth);
                         }
-                        (_, Some(Domain::ArgvOf { command, split })) => {
-                            self.argv(command, split, atom, 0..text.len(), depth)
-                        }
-                        _ => {
-                            if let Some(value) = hole_value(hole) {
+                        other => {
+                            if let Some(value) = hole_value(hole, &base, other.as_ref()) {
                                 self.paint(word_span(atom), Role::Value(value));
                             }
                         }
@@ -505,14 +569,18 @@ impl Painter<'_> {
 
     fn derive(
         &mut self,
-        grammar: &SeqGrammar,
-        rule: SeqId,
+        compiled: &Compiled,
+        sub: Option<SubId>,
         input: Input<'_>,
     ) -> Option<Derivation> {
         if self.out_of_time() {
             return None;
         }
-        match grammar.derive(rule, input, Some(self.deadline)) {
+        let result = match sub {
+            Some(sub_id) => compiled.derive_sub(sub_id, input, Some(self.deadline)),
+            None => compiled.derive(input, Some(self.deadline)),
+        };
+        match result {
             Ok(derivation) => Some(derivation),
             Err(_) => {
                 self.late |= Instant::now() >= self.deadline;
@@ -522,7 +590,6 @@ impl Painter<'_> {
     }
 }
 
-/// The atoms of the events from the first of `events` on that are of `kind`.
 fn run_of(events: &[Event], kind: Kind) -> Vec<usize> {
     (events.iter())
         .take_while(|e| e.kind == kind)
@@ -530,12 +597,10 @@ fn run_of(events: &[Event], kind: Kind) -> Vec<usize> {
         .collect()
 }
 
-/// The span of `atom`'s text: inside its quotes, if it is quoted.
 fn word_span(atom: &Atom<'_>) -> Range<usize> {
     atom.inner.clone().unwrap_or_else(|| atom.span.clone())
 }
 
-/// A literal of letters or digits is a keyword (`-o`, `if=`), one of punctuation an operator.
 fn literal_role(text: &str) -> Role {
     match text.chars().any(char::is_alphanumeric) {
         true => Role::Keyword,
@@ -543,8 +608,7 @@ fn literal_role(text: &str) -> Role {
     }
 }
 
-/// The value a hole holds, by how it reads and what it offers; `None` for unnamed free text.
-fn hole_value(hole: &crate::earley::Hole) -> Option<Value> {
+fn hole_value(hole: &CompiledHole, base: &SyntaxShape, comp: Option<&Completion>) -> Option<Value> {
     match &hole.lexeme {
         Lexeme::Int => return Some(Value::Int),
         Lexeme::OneOf(words) if words.iter().all(|w| w == "true" || w == "false") => {
@@ -552,25 +616,35 @@ fn hole_value(hole: &crate::earley::Hole) -> Option<Value> {
         }
         _ => {}
     }
-    match &hole.domain {
-        Some(domain) => value_of(domain),
-        None => hole.name.as_ref().map(|_| Value::String),
-    }
+    value_of_shape(base, comp).or_else(|| hole.name.as_ref().map(|_| Value::String))
 }
 
-/// The value a domain offers, if it offers a kind of value.
-fn value_of(domain: &Domain) -> Option<Value> {
-    match domain {
-        Domain::Path => Some(Value::Path),
-        Domain::Dir => Some(Value::Directory),
-        Domain::Words(_) | Domain::System(_) | Domain::Table(_) | Domain::Ledger { .. } => {
-            Some(Value::String)
-        }
-        Domain::Text
-        | Domain::Fallback
-        | Domain::Command { .. }
-        | Domain::Script { .. }
-        | Domain::Sequence { .. }
-        | Domain::ArgvOf { .. } => None,
+fn value_of_shape(base: &SyntaxShape, comp: Option<&Completion>) -> Option<Value> {
+    if let Some(comp) = comp {
+        return match comp {
+            Completion::List(_) | Completion::Command(_) | Completion::Ledger(_) => {
+                Some(Value::String)
+            }
+            Completion::Table(source) => match &source.table {
+                TableRef::Builtin(BuiltinTable::Cwd) => Some(Value::Directory),
+                TableRef::Builtin(BuiltinTable::None) => None,
+                _ => Some(Value::String),
+            },
+            Completion::Builtin(BuiltinCompletion::Path { dirs: true, .. }) => {
+                Some(Value::Directory)
+            }
+            Completion::Builtin(BuiltinCompletion::Path { dirs: false, .. }) => Some(Value::Path),
+            Completion::Builtin(BuiltinCompletion::EnvVar | BuiltinCompletion::Process) => {
+                Some(Value::String)
+            }
+            Completion::Builtin(_) | Completion::Delegation(_) => None,
+        };
+    }
+    match base {
+        SyntaxShape::Filepath | SyntaxShape::GlobPattern => Some(Value::Path),
+        SyntaxShape::Directory => Some(Value::Directory),
+        SyntaxShape::Int => Some(Value::Int),
+        SyntaxShape::Boolean => Some(Value::Bool),
+        _ => None,
     }
 }

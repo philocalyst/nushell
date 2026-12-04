@@ -1,6 +1,7 @@
 //! Tables that completion sources answer with (`@source.column`): named columns of words, one
 //! row per candidate. A `const` table is one; so is what a provider's pipeline ends in.
 
+use nu_protocol::Value;
 use std::fmt;
 
 /// The most rows a table may hold.
@@ -74,6 +75,48 @@ impl Table {
     /// The cell of `row` in column `name`.
     pub fn cell<'t>(&'t self, row: &'t [String], name: &str) -> Option<&'t str> {
         row.get(self.column(name)?).map(String::as_str)
+    }
+
+    /// Build a table from a Nushell `Value::List` of records or scalar values.
+    ///
+    /// Records contribute their columns in order; non-record values contribute a `value` column.
+    /// Returns `None` if `value` is not a list or exceeds [`MAX_ROWS`].
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let Value::List { vals, .. } = value else {
+            return None;
+        };
+        let mut columns: Vec<String> = Vec::new();
+        for val in vals {
+            match val {
+                Value::Record { val, .. } => {
+                    for column in val.columns() {
+                        if !columns.contains(column) {
+                            columns.push(column.clone());
+                        }
+                    }
+                }
+                _ if !columns.iter().any(|c| c == "value") => columns.push("value".into()),
+                _ => {}
+            }
+        }
+        let cell = |val: Option<&Value>| {
+            val.and_then(|v| v.coerce_str().ok())
+                .map(|s| s.into_owned())
+                .unwrap_or_default()
+        };
+        let rows: Vec<Vec<String>> = vals
+            .iter()
+            .map(|val| match val {
+                Value::Record { val, .. } => columns.iter().map(|c| cell(val.get(c))).collect(),
+                other => (columns.iter())
+                    .map(|c| match c.as_str() {
+                        "value" => cell(Some(other)),
+                        _ => String::new(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        Self::new(columns, rows).ok()
     }
 }
 

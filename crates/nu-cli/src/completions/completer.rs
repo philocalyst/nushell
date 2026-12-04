@@ -2143,12 +2143,7 @@ impl<'engine> CompletionEngine<'engine> {
         } else {
             nu_completion::World::Local
         };
-        let fits = |typed: &str, cand: &str| {
-            typed.is_empty()
-                || cand
-                    .to_ascii_lowercase()
-                    .starts_with(&typed.to_ascii_lowercase())
-        };
+        let fits = declared::fits_for(context.options);
         let mut shipped_answer = None;
         if let Some((answer, is_user)) = declared::answer_atoms_in_world(
             self.engine_state,
@@ -2293,6 +2288,7 @@ impl<'engine> CompletionEngine<'engine> {
             } else {
                 nu_completion::World::Local
             };
+            let fits = declared::fits_for(context.options);
             if let Some((answer, _)) = declared::answer_atoms_in_world(
                 self.engine_state,
                 context.working_set,
@@ -2302,12 +2298,7 @@ impl<'engine> CompletionEngine<'engine> {
                 &atoms,
                 hole,
                 typed_in_hole,
-                &|typed, cand| {
-                    typed.is_empty()
-                        || cand
-                            .to_ascii_lowercase()
-                            .starts_with(&typed.to_ascii_lowercase())
-                },
+                &fits,
             ) && declared::has_delegation(&answer)
                 && let Some(wrapped) =
                     declared::suggestions_from_answer(&answer, context, declaration.name(), hole)
@@ -2316,9 +2307,11 @@ impl<'engine> CompletionEngine<'engine> {
             }
         }
 
-        // An extern written in the completion language is answered by its lowered spec first;
-        // its own completers answer only what the spec leaves.
-        if declaration.is_known_external() {
+        // Every `KnownExternal` routes through the unified completion router (unless the active
+        // slot uses an `@interactive` completer, which runs through the interactive pipeline).
+        // Owned slots never fall back to files when empty (Gap D); only explicit `Fallback`
+        // (bare `extern foo []` or `@complete`) falls through.
+        if declaration.is_known_external() && !self.site_is_interactive(site, context.working_set) {
             let (mut atoms, hole, typed_in_hole) = nu_parser::cursor::native_atoms(
                 context.working_set,
                 call,
@@ -2331,6 +2324,7 @@ impl<'engine> CompletionEngine<'engine> {
             } else {
                 nu_completion::World::Local
             };
+            let fits = declared::fits_for(context.options);
             if let Some((answer, true)) = declared::answer_atoms_in_world(
                 self.engine_state,
                 context.working_set,
@@ -2340,16 +2334,25 @@ impl<'engine> CompletionEngine<'engine> {
                 &atoms,
                 hole,
                 typed_in_hole,
-                &|typed, cand| {
-                    typed.is_empty()
-                        || cand
-                            .to_ascii_lowercase()
-                            .starts_with(&typed.to_ascii_lowercase())
-                },
-            ) && let Some(declared_found) =
+                &fits,
+            ) && let Some(mut declared_found) =
                 declared::suggestions_from_answer(&answer, context, declaration.name(), hole)
-                    .filter(|found| !found.is_empty())
             {
+                // When an extern declares `@complete` (such as `@complete external`), merge its
+                // non-interactive command-wide flags alongside declared flags at a flag token.
+                if matches!(site.kind, SiteKind::FlagName { .. }) {
+                    let signature = declaration.signature();
+                    if let Some(wide) = self
+                        .command_wide(&signature, context.working_set)
+                        .filter(|wide| !wide.is_interactive())
+                    {
+                        merge_new(
+                            &mut declared_found,
+                            ask([Source::CommandWide(wide)], context),
+                            context,
+                        );
+                    }
+                }
                 return declared_found;
             }
         }

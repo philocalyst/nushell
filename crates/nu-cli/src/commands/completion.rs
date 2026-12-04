@@ -384,17 +384,26 @@ impl Command for CompletionCheck {
             }
         });
         for head in heads {
-            let family = working_set.user_extern_family(head.as_bytes());
-            for spec in nu_parser::extern_spec::lower_family(&working_set, &head, &family) {
-                let summary = format!("slots={}, rules={}", spec.slots().len(), spec.rules().len());
-                rows.push(Value::record(
-                    record! {
-                        "name" => Value::string(spec.route().join(" "), span),
-                        "kind" => Value::string("extern", span),
-                        "summary" => Value::string(summary, span),
-                    },
-                    span,
-                ));
+            for (name, decl_id) in working_set.user_extern_family(head.as_bytes()) {
+                let Some(decl) = working_set.get_decl(decl_id).as_extern() else {
+                    continue;
+                };
+                let display = String::from_utf8_lossy(&name).into_owned();
+                for reading in &decl.readings {
+                    let summary = format!(
+                        "elements={}, rules={}",
+                        reading.elements.len(),
+                        reading.rules.len()
+                    );
+                    rows.push(Value::record(
+                        record! {
+                            "name" => Value::string(display.clone(), span),
+                            "kind" => Value::string("extern", span),
+                            "summary" => Value::string(summary, span),
+                        },
+                        span,
+                    ));
+                }
             }
         }
         // What completion's sources gave, and how fresh it is.
@@ -469,6 +478,7 @@ fn format_verdict(verdict: &Verdict) -> String {
         Verdict::Deferred(Deferred::Paths { dirs: true, .. }) => "deferred(dir)".into(),
         Verdict::Deferred(Deferred::Paths { dirs: false, .. }) => "deferred(path)".into(),
         Verdict::Deferred(Deferred::Fallback) => "deferred(fallback)".into(),
+        Verdict::Deferred(Deferred::Custom(_)) => "deferred(custom)".into(),
         Verdict::Deferred(Deferred::CommandLine { from_atom, .. }) => {
             format!("deferred(command-line@{from_atom})")
         }

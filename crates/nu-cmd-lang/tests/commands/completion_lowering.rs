@@ -2,18 +2,18 @@
 //! answered at the cursor (`⌶`) by the completion router, providers answering from tables.
 
 use nu_completion::{
-    Admission, Answer, Asked, Atom, Catalog, Deferred, Freshness, Provided, Router, RuleKind, Spec,
-    Table, Verdict, World,
+    Admission, Answer, Asked, Atom, CallView, Catalog, Deferred, Freshness, Provided, Router,
+    RuleKind, Table, Verdict, World,
 };
-use nu_parser::{extern_spec::lower_family, parse};
+use nu_parser::parse;
 use nu_protocol::{
-    DeclId, Signature,
+    DeclId, ExternDecl, RoutePart, Signature, SyntaxShape, TypeAliasId,
     engine::{EngineState, StateWorkingSet},
 };
 use std::{collections::HashMap, sync::Arc};
 
-/// The lowered externs of `source`, and the tables their providers answer with, by provider
-/// name and the parameters they are given (`"jq-keys file=data.json"`), or by name alone.
+/// The externs of `source`, and the tables their providers answer with, by provider name and the
+/// parameters they are given (`"jq-keys file=data.json"`), or by name alone.
 struct Shelf {
     engine_state: EngineState,
     signatures: HashMap<DeclId, Arc<Signature>>,
@@ -26,10 +26,26 @@ struct Shelf {
 }
 
 impl Catalog for Shelf {
-    fn family(&self, head: &str) -> Vec<Arc<Spec>> {
+    fn family(&self, head: &str) -> Vec<Arc<ExternDecl>> {
         let working_set = StateWorkingSet::new(&self.engine_state);
-        let entries = working_set.extern_family(head.as_bytes());
-        lower_family(&working_set, head, &entries)
+        working_set
+            .extern_family(head.as_bytes())
+            .into_iter()
+            .filter_map(|(_, decl_id)| working_set.get_decl(decl_id).as_extern_arc())
+            .collect()
+    }
+    fn resolve_type(&self, id: TypeAliasId) -> Option<(String, SyntaxShape)> {
+        let working_set = StateWorkingSet::new(&self.engine_state);
+        let alias = working_set.get_type_alias(id);
+        Some((alias.name.clone(), alias.shape.clone()))
+    }
+    fn type_sections(&self, id: TypeAliasId) -> Vec<Arc<ExternDecl>> {
+        let working_set = StateWorkingSet::new(&self.engine_state);
+        working_set
+            .type_sections(id)
+            .into_iter()
+            .filter_map(|decl_id| working_set.get_decl(decl_id).as_extern_arc())
+            .collect()
     }
     fn world(&self, destination: &str) -> Admission {
         match self.worlds.iter().any(|world| world == destination) {
@@ -59,6 +75,9 @@ impl Catalog for Shelf {
     }
     fn expand(&self, _: DeclId, word: &str) -> Option<Vec<String>> {
         self.expansions.get(word).cloned()
+    }
+    fn expand_names(&self, _: DeclId) -> Vec<(String, Option<String>)> {
+        self.expansions.keys().map(|k| (k.clone(), None)).collect()
     }
     fn kept_table(&self, decl_id: DeclId, cwd: Option<&str>) -> Option<Arc<Table>> {
         let name = self.signatures.get(&decl_id)?.name.clone();
@@ -154,13 +173,41 @@ impl Shelf {
     }
 
     /// The readings declared for `route`.
-    fn readings(&self, route: &str) -> Vec<Arc<Spec>> {
+    fn readings(&self, route: &str) -> Vec<CallView> {
         let Some(head) = route.split_whitespace().next() else {
             return Vec::new();
         };
-        (self.family(head).into_iter())
-            .filter(|spec| spec.route().join(" ") == route && spec.meta().keys.is_empty())
-            .collect()
+        let mut out = Vec::new();
+        for decl in self.family(head) {
+            if decl.is_section() {
+                continue;
+            }
+            let mut words: Vec<String> = decl
+                .route
+                .iter()
+                .filter_map(|p| match p {
+                    RoutePart::Word(w) => Some(w.item.clone()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(first) = words.first_mut() {
+                *first = head.to_owned();
+            }
+            if words.join(" ") != route {
+                continue;
+            }
+            for reading in &decl.readings {
+                out.extend(CallView::variants_of(
+                    self,
+                    &words,
+                    &decl,
+                    reading,
+                    &[],
+                    &[],
+                ));
+            }
+        }
+        out
     }
 }
 
@@ -390,7 +437,7 @@ fn git_refs_rules_and_aliases() {
         "{why:?}"
     );
     let switch = &shelf.readings("git switch")[0];
-    let kinds: Vec<RuleKind> = switch.rules().iter().map(|r| r.kind).collect();
+    let kinds: Vec<RuleKind> = switch.rules.iter().map(|r| r.kind).collect();
     assert_eq!(kinds, [RuleKind::AtMostOne, RuleKind::Overrides]);
     // Two readings of `git checkout`: a branch, or files after `--`.
     assert_eq!(shelf.readings("git checkout").len(), 2);
@@ -589,10 +636,10 @@ fn dd_operands() {
     assert_eq!(shelf.offered("dd ⌶"), ["bs=", "if=", "of=", "status="]);
 }
 
-/// An extern that uses nothing of the language keeps Nushell's own completion; one reading
-/// of the language brings its whole family.
+/// Classic externs and completion-language externs are both represented directly as `ExternDecl`
+/// families without a separate lowering step.
 #[test]
-fn only_families_in_the_language_are_lowered() {
+fn all_extern_families_are_resolved_directly() {
     let shelf = Shelf::of(
         r#"
         extern plain [--verbose(-v), file: path]
@@ -600,11 +647,14 @@ fn only_families_in_the_language_are_lowered() {
         extern "tool sub" [--[no-]color]
         "#,
     );
-    assert!(shelf.family("plain").is_empty());
-    let routes: Vec<String> = (shelf.family("tool").into_iter())
-        .map(|s| s.route().join(" "))
+    let plain_routes: Vec<String> = (shelf.family("plain").into_iter())
+        .map(|d| d.name.clone())
         .collect();
-    assert_eq!(routes, ["tool", "tool sub"]);
+    assert_eq!(plain_routes, ["plain"]);
+    let tool_routes: Vec<String> = (shelf.family("tool").into_iter())
+        .map(|d| d.name.clone())
+        .collect();
+    assert_eq!(tool_routes, ["tool", "tool sub"]);
 }
 
 /// The readings of a module's `export extern main` are those of the command it is used as.
@@ -1030,4 +1080,256 @@ fn word_lists_offer_their_words_as_written() {
     );
     assert_eq!(shelf.offered("foo --a ⌶"), ["false", "null", "true"]);
     assert_eq!(shelf.offered("foo --n ⌶"), ["1", "2.5", "x y"]);
+}
+
+/// Selective `@global [-n --context]` inherits only the named options down the route tree;
+/// a child option of the same spelling shadows the inherited global (Gaps 3 & H).
+#[test]
+fn selective_global_flags_inherit_and_shadow() {
+    let shelf = Shelf::of(
+        r#"
+        @global [-n --context]
+        extern kube [
+            --namespace(-n): string@[default prod]
+            --context: string@[c1 c2]
+            --version
+        ]
+        extern "kube get" [--context: string@[child-ctx], target?: string@[pod svc]]
+        "#,
+    );
+    assert_eq!(shelf.offered("kube get -n ⌶"), ["default", "prod"]);
+    assert_eq!(shelf.offered("kube get --context ⌶"), ["child-ctx"]);
+    let flags = shelf.offered("kube get -⌶");
+    assert!(flags.contains(&"--namespace".to_owned()), "{flags:?}");
+    assert!(flags.contains(&"--context".to_owned()), "{flags:?}");
+    assert!(!flags.contains(&"--version".to_owned()), "{flags:?}");
+}
+
+/// Short-option clusters open flag-keyed sections on pass 1 (`pm -Syu ` opens `pm -S`; Gap 4).
+#[test]
+fn short_cluster_opens_flag_section() {
+    let shelf = Shelf::of(
+        r#"
+        extern pm [-S, -Q]
+        extern "pm -S" [-y, -u, --needed, pkg?: string@[ripgrep fd]]
+        extern "pm -Q" [-i, -l]
+        "#,
+    );
+    let flags = shelf.offered("pm -Syu -⌶");
+    assert!(flags.contains(&"--needed".to_owned()), "{flags:?}");
+    assert!(!flags.contains(&"-i".to_owned()), "{flags:?}");
+    assert_eq!(shelf.offered("pm -Syu ⌶"), ["fd", "ripgrep"]);
+}
+
+/// A `const` table inside a sequence acts as a closed set during Earley matching (Gap 5).
+#[test]
+fn const_table_hole_is_a_closed_set_in_sequence() {
+    let shelf = Shelf::of(
+        r#"
+        const kinds = [[kind]; [pod] [svc]]
+        type ref-id = [kind: string@$kinds.kind "/" name: string@[web api]]
+        extern ctl [item: ref-id]
+        "#,
+    );
+    assert_eq!(shelf.offered("ctl pod/⌶"), ["api", "web"]);
+    assert!(shelf.offered("ctl unknown/⌶").is_empty());
+}
+
+/// A char-level named `type` used as a rest positional scans each word by characters and leaves
+/// outer options active after rest words (Gaps 6 & G).
+#[test]
+fn char_level_named_type_rest_keeps_outer_flags() {
+    let shelf = Shelf::of(
+        r#"
+        type node = [file: path ("::" target: string@[t1 t2])?]
+        extern g [--flag, ...nodes: node]
+        "#,
+    );
+    assert_eq!(shelf.offered("g a.py::⌶"), ["t1", "t2"]);
+    assert_eq!(shelf.offered("g a.py::t1 --f⌶"), ["--flag"]);
+}
+
+/// Bare `-` queries flags inside a word-level rest `type` and preserves descriptions (Gap 7).
+#[test]
+fn bare_dash_offers_word_rest_flags_with_descriptions() {
+    let shelf = Shelf::of(
+        r#"
+        type expr = [
+            -name: glob # Match file name
+            | -type: string@[f d] # Match file type
+        ]
+        extern myfind [...start: path, ...expr: expr]
+        "#,
+    );
+    let (ans, _) = shelf.answer("myfind . -⌶");
+    let offers: Vec<(&str, Option<&str>)> = ans
+        .offers()
+        .map(|(_, o)| (o.value.as_str(), o.description.as_deref()))
+        .collect();
+    assert!(
+        offers.contains(&("-name", Some("Match file name"))),
+        "{offers:?}"
+    );
+    assert!(
+        offers.contains(&("-type", Some("Match file type"))),
+        "{offers:?}"
+    );
+}
+
+/// Multi-level `@alias` resolves intermediate subcommand aliases and reaches nested children
+/// (Gaps 9 & E).
+#[test]
+fn multi_level_alias_reaches_nested_children() {
+    let shelf = Shelf::of(
+        r#"
+        extern j [--verbose]
+        @alias [b]
+        extern "j bookmark" []
+        extern "j bookmark list" [--all]
+        "#,
+    );
+    assert_eq!(shelf.offered("j b ⌶"), ["list"]);
+    assert_eq!(shelf.offered("j b list --⌶"), ["--all"]);
+}
+
+/// `@requires [--a] [--b]` records a `MissingObligation(Requires, ..)` note when `--a` is given
+/// without `--b` (Gap 11).
+#[test]
+fn requires_rule_reports_missing_obligation() {
+    let shelf = Shelf::of(
+        r#"
+        @requires [--a] [--b]
+        extern tool [--a, --b, --c]
+        "#,
+    );
+    let why = shelf.why("tool --a --⌶");
+    assert!(
+        why.iter()
+            .any(|l| l.contains("pending=requires") && l.contains("--b")),
+        "{why:?}"
+    );
+}
+
+/// `@expand` on any reading of a command (not only the first) expands unknown subcommands (Gap C)
+/// and offers expandable alias names at dispatch (Gap 8).
+#[test]
+fn expand_on_later_reading_and_at_dispatch() {
+    let mut shelf = Shelf::of(
+        r#"
+        def aliases [] { [] }
+        extern pod [(--help | --version)]
+        @expand aliases
+        extern pod [--remote]
+        extern "pod run" [--rm]
+        "#,
+    );
+    shelf.expansions.insert("ru".into(), vec!["run".into()]);
+    assert_eq!(shelf.offered("pod ⌶"), ["ru", "run"]);
+    assert_eq!(shelf.offered("pod ru --⌶"), ["--rm"]);
+}
+
+/// Child routes are not offered when a multi-word parent's flag expects its value (Gap F).
+#[test]
+fn child_routes_not_offered_at_parent_flag_value() {
+    let shelf = Shelf::of(
+        r#"
+        extern zz []
+        extern "zz top" [-e: string@[dev prod]]
+        extern "zz top sub" [--only]
+        "#,
+    );
+    assert_eq!(shelf.offered("zz top -e ⌶"), ["dev", "prod"]);
+}
+
+/// Typing the exact leading literal of a glued option (`cargo +`) offers its glued values (Gap J).
+#[test]
+fn glued_option_offers_values_at_bare_leader() {
+    let shelf = Shelf::of(
+        r#"
+        def toolchains [] { [] }
+        extern cargo [+<toolchain>: string@toolchains, --verbose(-v)]
+        "#,
+    )
+    .table("toolchains", &["value"], &[&["stable"], &["nightly"]]);
+    assert_eq!(shelf.offered("cargo +⌶"), ["nightly", "stable"]);
+}
+
+/// A switch flag (`--human(-H)`) never binds a string provider parameter sharing the short letter
+/// (`--host(-H): string`), while a value-taking short flag (`-L: string`) still binds (Gap L).
+#[test]
+fn switch_short_letter_does_not_bind_string_provider_param() {
+    let shelf = Shelf::of(
+        r#"
+        def list-items [--host(-H): string] { [] }
+        extern cli [--human(-H), item: string@list-items.item]
+        "#,
+    )
+    .table("list-items", &["item"], &[&["local-item"]])
+    .table("list-items host=true", &["item"], &[&["wrong-item"]]);
+    assert_eq!(shelf.offered("cli -H ⌶"), ["local-item"]);
+}
+
+/// Lead Req #4: `-exec` command bodies offer their placeholder `{}` (or explicit `--placeholder`)
+/// alongside terminators, and a closing literal (`}`) after an already-complete closed hole value
+/// is offered directly as the single candidate.
+#[test]
+fn placeholder_and_single_candidate_closing_literal_offers() {
+    let shelf = Shelf::of(FIND);
+    let exec_offers = shelf.offered("find . -exec rm ⌶");
+    assert!(exec_offers.contains(&"{}".to_owned()), "{exec_offers:?}");
+    assert!(exec_offers.contains(&";".to_owned()), "{exec_offers:?}");
+    assert!(exec_offers.contains(&"+".to_owned()), "{exec_offers:?}");
+
+    let custom = Shelf::of(
+        r#"
+        extern runner [-x: string@(command --until [";"] --placeholder "@@")]
+        "#,
+    );
+    assert!(
+        custom
+            .offered("runner -x echo ⌶")
+            .contains(&"@@".to_owned())
+    );
+
+    let tmux = Shelf::of(TMUX).table(
+        "tmux-variables",
+        &["value"],
+        &[&["pane_id"], &["pane_current_command"]],
+    );
+    // `pane_id` is complete and no other variable extends it: `}` is offered alone.
+    assert_eq!(tmux.offered("tmux neww -F #{pane_id⌶"), ["}"]);
+    // `pane_c` is still being extended to `pane_current_command`: `}` is not offered yet.
+    assert_eq!(
+        tmux.offered("tmux neww -F #{pane_c⌶"),
+        ["pane_current_command"]
+    );
+}
+
+/// Lead Req #5: union-of-sources type aliases (`string@[...] | string@p1.col | string@p2.col`)
+/// offer values from every branch and narrow provider tables by enclosing call joins.
+#[test]
+fn union_of_sources_narrows_by_enclosing_call_joins() {
+    let shelf = Shelf::of(
+        r#"
+        def rex-windows [] { [] }
+        def rex-blocks [] { [] }
+        type rex-focus-target = string@[left right] | string@rex-windows.label | string@rex-blocks.label
+        extern rex []
+        extern "rex focus" [--session(-s): string, target: rex-focus-target]
+        "#,
+    )
+    .table(
+        "rex-windows",
+        &["session", "label"],
+        &[&["main", "win-main"], &["other", "win-other"]],
+    )
+    .table(
+        "rex-blocks",
+        &["session", "label"],
+        &[&["main", "blk-main"], &["other", "blk-other"]],
+    );
+    assert_eq!(
+        shelf.offered("rex focus --session main ⌶"),
+        ["blk-main", "left", "right", "win-main"]
+    );
 }

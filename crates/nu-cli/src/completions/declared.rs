@@ -7,16 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, atomic::AtomicBool};
 
 use nu_completion::{
-    Admission, Answer, Asked, Atom, Catalog, FileReads, Highlights, Provided, RequestKind, Router,
-    SourceKey, Spec, Table, World,
+    Admission, Answer, Asked, Atom, CallHelp, Catalog, FileReads, Highlights, Provided,
+    RequestKind, Router, SourceKey, Table, World,
 };
 use nu_engine::eval_ir_call;
-use nu_parser::{
-    cursor::{self, Wants},
-    extern_spec::{lower_family, table_of_value},
-};
+use nu_parser::cursor::{self, Wants};
 use nu_protocol::{
-    BuiltinTable, DeclId, PipelineData, Signals, Signature, Span, Value,
+    BuiltinTable, DeclId, ExternDecl, PipelineData, Signals, Signature, Span, SyntaxShape,
+    TypeAliasId, Value,
     ast::{Block, Expr, Expression, Traverse},
     engine::{EngineState, Stack, StateWorkingSet},
     ir,
@@ -70,34 +68,45 @@ pub(crate) fn has_shipped_spec(working_set: &StateWorkingSet, program: &str) -> 
     fallback.extern_families.contains_key(stem.as_bytes())
 }
 
-/// Lower the visible extern family for `head` (checking the name as written, then its stem
-/// `/usr/bin/sudo` / `sudo.exe`).
-fn family_for_head(working_set: &StateWorkingSet, head: &str) -> Vec<Arc<Spec>> {
-    let lower_named = |name: &str| {
-        let user = working_set.user_extern_family(name.as_bytes());
-        if !user.is_empty() {
-            let specs = lower_family(working_set, name, &user);
-            if !specs.is_empty() {
-                return specs;
-            }
-        }
-        let entries = working_set.extern_family(name.as_bytes());
-        if entries.is_empty() {
-            return Vec::new();
-        }
-        lower_family(working_set, name, &entries)
+/// Collect the visible `ExternDecl`s for `head` (checking the name as written, then its stem
+/// `/usr/bin/sudo` / `sudo.exe`). User overlays shadow shipped wrappers.
+fn family_for_head(working_set: &StateWorkingSet, head: &str) -> Vec<Arc<ExternDecl>> {
+    let lookup = |name: &str| -> Vec<Arc<ExternDecl>> {
+        working_set
+            .extern_family(name.as_bytes())
+            .into_iter()
+            .filter_map(|(_, id)| working_set.get_decl(id).as_extern_arc())
+            .collect()
     };
     let bare = head.trim_start_matches('^');
-    let exact = lower_named(bare);
+    let exact = lookup(bare);
     if !exact.is_empty() {
         return exact;
     }
     let stem = head_stem(bare);
     if stem != bare {
-        lower_named(stem)
+        lookup(stem)
     } else {
         Vec::new()
     }
+}
+
+/// Resolve a `TypeAliasId` from `working_set`.
+fn resolve_type_in(
+    working_set: &StateWorkingSet,
+    id: TypeAliasId,
+) -> Option<(String, SyntaxShape)> {
+    let alias = working_set.get_type_alias(id);
+    Some((alias.name.clone(), alias.shape.clone()))
+}
+
+/// Collect visible type-scoped extern sections for `id`.
+fn type_sections_in(working_set: &StateWorkingSet, id: TypeAliasId) -> Vec<Arc<ExternDecl>> {
+    working_set
+        .type_sections(id)
+        .into_iter()
+        .filter_map(|decl_id| working_set.get_decl(decl_id).as_extern_arc())
+        .collect()
 }
 
 /// Cap concurrent dynamic provider evaluations so non-cooperative providers cannot stack threads.
@@ -124,13 +133,42 @@ pub(crate) struct NuCatalog<'a> {
     env: OnceLock<u64>,
 }
 
-/// Extern families only, with no providers: what syntax highlighting asks of a catalog.
-struct HighlightCatalog<'a>(&'a StateWorkingSet<'a>);
+/// Extern families, type aliases, and type sections only — no providers run.
+pub(crate) struct HighlightCatalog<'a>(pub(crate) &'a StateWorkingSet<'a>);
 
 impl Catalog for HighlightCatalog<'_> {
-    fn family(&self, head: &str) -> Vec<Arc<Spec>> {
+    fn family(&self, head: &str) -> Vec<Arc<ExternDecl>> {
         family_for_head(self.0, head)
     }
+
+    fn resolve_type(&self, id: TypeAliasId) -> Option<(String, SyntaxShape)> {
+        resolve_type_in(self.0, id)
+    }
+
+    fn type_sections(&self, id: TypeAliasId) -> Vec<Arc<ExternDecl>> {
+        type_sections_in(self.0, id)
+    }
+}
+
+/// Syntax-only signature help for a declared extern call at `atoms[hole]`, never running
+/// providers or shell hooks (used by the status line).
+#[allow(dead_code)]
+pub(crate) fn describe_atoms(
+    working_set: &StateWorkingSet,
+    atoms: &[Atom<'_>],
+    hole: usize,
+    typed_in_hole: usize,
+) -> Option<CallHelp> {
+    let head = atoms.first().and_then(|a| a.text)?;
+    let catalog = HighlightCatalog(working_set);
+    if catalog.family(head).is_empty() {
+        return None;
+    }
+    Router {
+        catalog: &catalog,
+        world: &World::Local,
+    }
+    .describe_at(atoms, hole, typed_in_hole)
 }
 
 /// The pieces of the calls in `block` whose commands are declared in the completion language
@@ -287,10 +325,14 @@ impl<'a> NuCatalog<'a> {
         }
     }
 
-    /// What a provider that declares `token`, `place` or `buffer` is handed of those, as part
-    /// of what its answer is kept by: only what it declares, so a provider that takes none is
-    /// kept across keystrokes.
-    fn asked_key(&self, decl_id: DeclId, asked: &Asked<'_>) -> Option<(String, Vec<String>)> {
+    /// What a provider that declares `token`, `place`, `buffer`, or a legacy unbound positional
+    /// `(context: string, position?: int)` is handed, as part of its cache key.
+    fn asked_key(
+        &self,
+        decl_id: DeclId,
+        params: &[(String, Vec<String>)],
+        asked: &Asked<'_>,
+    ) -> Option<(String, Vec<String>)> {
         let mut key = Vec::new();
         let span = |key: &mut Vec<String>| {
             key.push(format!("{}..{}", asked.span.start, asked.span.end));
@@ -304,10 +346,35 @@ impl<'a> NuCatalog<'a> {
             key.push(self.buffer.len().to_string());
             span(&mut key);
         }
-        if self.declares(decl_id, "buffer") {
+        if self.declares(decl_id, "buffer") || self.is_legacy_completer(decl_id, params) {
             key.push(self.buffer.to_owned());
         }
         (!key.is_empty()).then(|| ("(asked)".to_owned(), key))
+    }
+
+    /// True when `decl_id` has a legacy positional completer signature (`[context: string, pos?: int]`)
+    /// with no provider-style flags and whose first positional is not bound by `params` or
+    /// `token`/`place`/`buffer`.
+    fn is_legacy_completer(&self, decl_id: DeclId, params: &[(String, Vec<String>)]) -> bool {
+        let sig = self.working_set.get_decl_signature_shared(decl_id);
+        // Providers with flags (`--staged`, `--profile`, ...) bind by name, never legacy context.
+        if sig.named.iter().any(|f| f.long != "help") {
+            return false;
+        }
+        let first = sig.required_positional.first().or_else(|| {
+            sig.optional_positional
+                .first()
+                .filter(|p| matches!(p.name.as_str(), "context" | "spans"))
+        });
+        let Some(p0) = first else { return false };
+        if matches!(p0.name.as_str(), "token" | "place" | "buffer") {
+            return false;
+        }
+        if params.iter().any(|(k, v)| k == &p0.name && !v.is_empty()) {
+            return false;
+        }
+        matches!(p0.shape, SyntaxShape::String | SyntaxShape::Any)
+            && sig.required_positional.len() <= 2
     }
 
     /// Whether the provider `decl_id` declares a parameter (positional or flag) `name`.
@@ -325,16 +392,18 @@ impl<'a> NuCatalog<'a> {
         self
     }
 
-    /// True if any spec (user-exported or shipped) starts with `head`.
+    /// True if any extern (user-declared or shipped wrapper) starts with `head`.
     pub(crate) fn has_command(&self, head: &str) -> bool {
         !family_for_head(self.working_set, head).is_empty()
     }
 
-    /// True if an `extern` written in the completion language owns `head`.
+    /// True if a user-declared `extern` owns `head`.
     pub(crate) fn is_user_command(&self, head: &str) -> bool {
         let has_user = |name: &str| {
-            let entries = self.working_set.user_extern_family(name.as_bytes());
-            !entries.is_empty() && !lower_family(self.working_set, name, &entries).is_empty()
+            !self
+                .working_set
+                .user_extern_family(name.as_bytes())
+                .is_empty()
         };
         let bare = head.trim_start_matches('^');
         let stem = head_stem(bare);
@@ -343,8 +412,16 @@ impl<'a> NuCatalog<'a> {
 }
 
 impl Catalog for NuCatalog<'_> {
-    fn family(&self, head: &str) -> Vec<Arc<Spec>> {
+    fn family(&self, head: &str) -> Vec<Arc<ExternDecl>> {
         family_for_head(self.working_set, head)
+    }
+
+    fn resolve_type(&self, id: TypeAliasId) -> Option<(String, SyntaxShape)> {
+        resolve_type_in(self.working_set, id)
+    }
+
+    fn type_sections(&self, id: TypeAliasId) -> Vec<Arc<ExternDecl>> {
+        type_sections_in(self.working_set, id)
     }
 
     fn world(&self, destination: &str) -> Admission {
@@ -364,16 +441,26 @@ impl Catalog for NuCatalog<'_> {
         params: &[(String, Vec<String>)],
         asked: &Asked<'_>,
     ) -> Option<Provided> {
+        let legacy = self.is_legacy_completer(decl_id, params);
         let mut key = params.to_vec();
-        key.extend(self.asked_key(decl_id, asked));
+        key.extend(self.asked_key(decl_id, params, asked));
         let params = params.to_vec();
         let inputs_asked = asked_inputs(asked, self.buffer);
+        let legacy_buf = legacy.then(|| self.buffer.to_owned());
         let fetched = self.fetch(
             decl_id,
             key,
             self.cwd_for(asked),
             move |call, stack, sig, span| {
-                bind_params(call, stack, sig, &params, &inputs_asked, span)
+                bind_params(
+                    call,
+                    stack,
+                    sig,
+                    &params,
+                    &inputs_asked,
+                    legacy_buf.as_deref(),
+                    span,
+                )
             },
         );
         let table = match fetched.rows {
@@ -388,6 +475,27 @@ impl Catalog for NuCatalog<'_> {
         })
     }
 
+    fn is_custom_envelope(
+        &self,
+        decl_id: DeclId,
+        params: &[(String, Vec<String>)],
+        asked: &Asked<'_>,
+    ) -> bool {
+        let mut key = params.to_vec();
+        key.extend(self.asked_key(decl_id, params, asked));
+        let name = self.working_set.get_decl(decl_id).name();
+        let source_key = SourceKey {
+            source: tables::source_name(self.working_set, decl_id, name),
+            params: key,
+            cwd: self.cwd_for(asked),
+            env: *(self.env).get_or_init(|| tables::env_signature(self.engine_state, self.stack)),
+        };
+        matches!(
+            tables::table_cache(self.engine_state).peek(&source_key),
+            Some(Ok(val)) if matches!(val.as_ref(), Value::Record { .. } | Value::Nothing { .. })
+        )
+    }
+
     /// `@expand PROVIDER`: the provider is handed the word as its parameter `word` if it
     /// declares one, and answers the words it stands for, or a table of `name` and `expansion`
     /// (or a record by name) from which the word's row is taken.
@@ -396,10 +504,34 @@ impl Catalog for NuCatalog<'_> {
         let key = params.clone();
         let cwd = self.cwd_for(&Asked::default());
         let fetched = self.fetch(provider, key, cwd, move |call, stack, signature, span| {
-            bind_params(call, stack, signature, &params, &[], span)
+            bind_params(call, stack, signature, &params, &[], None, span)
         });
         let value = fetched.rows?.ok()?;
         expansion_of(Value::clone(&value), word)
+    }
+
+    /// `@expand`: list all expandable alias names and descriptions for dispatch completion (Gap 8).
+    fn expand_names(&self, provider: DeclId) -> Vec<(String, Option<String>)> {
+        let sig = self.working_set.get_decl_signature_shared(provider);
+        // Only enumerate when the provider can run with no required parameters.
+        if !sig.required_positional.is_empty()
+            || sig.named.iter().any(|f| f.required && f.long != "help")
+        {
+            return Vec::new();
+        }
+        let cwd = self.cwd_for(&Asked::default());
+        let fetched = self.fetch(
+            provider,
+            Vec::new(),
+            cwd,
+            move |call, stack, signature, span| {
+                bind_params(call, stack, signature, &[], &[], None, span)
+            },
+        );
+        let Some(Ok(value)) = fetched.rows else {
+            return Vec::new();
+        };
+        expand_names_of(&value)
     }
 
     /// The rows kept fresh for `decl_id` asked with no parameters in `cwd` (the call's `-C`
@@ -479,13 +611,15 @@ fn asked_inputs(asked: &Asked<'_>, buffer: &str) -> Vec<(&'static str, Value)> {
 
 /// Hand a provider the values the line gives its parameters, by name: a list parameter takes
 /// every value, any other the last; a switch is set by `true`. What it is `asked` goes to the
-/// parameters `token`, `place` and `buffer` it declares.
+/// parameters `token`, `place` and `buffer` it declares. Legacy positional completers
+/// (`[context: string, position?: int]`) receive `(buffer, buffer.len())`.
 fn bind_params(
     call: &mut ir::CallBuilder,
     stack: &mut Stack,
     signature: &nu_protocol::Signature,
     params: &[(String, Vec<String>)],
     asked: &[(&'static str, Value)],
+    legacy_buffer: Option<&str>,
     span: Span,
 ) {
     use nu_protocol::SyntaxShape;
@@ -510,16 +644,34 @@ fn bind_params(
     let positionals: Vec<&nu_protocol::PositionalArg> = (signature.required_positional.iter())
         .chain(&signature.optional_positional)
         .collect();
-    let value_for = |positional: &nu_protocol::PositionalArg| match given(&positional.name) {
-        Some(values) => Some(value_of(&positional.shape, values)),
-        None => (asked.iter())
-            .find(|(key, _)| *key == positional.name)
-            .map(|(_, val)| val.clone()),
-    };
+    let value_for =
+        |idx: usize, positional: &nu_protocol::PositionalArg| match given(&positional.name) {
+            Some(values) => Some(value_of(&positional.shape, values)),
+            None => (asked.iter())
+                .find(|(key, _)| *key == positional.name)
+                .map(|(_, val)| val.clone())
+                .or_else(|| {
+                    let buf = legacy_buffer?;
+                    match idx {
+                        0 => Some(Value::string(buf, span)),
+                        1 if matches!(positional.shape, SyntaxShape::Int | SyntaxShape::Any) => {
+                            Some(Value::int(buf.len() as i64, span))
+                        }
+                        _ => None,
+                    }
+                }),
+        };
     // A missing value before a given one is `null`; none is passed after the last given one.
-    let last = positionals.iter().rposition(|p| value_for(p).is_some());
-    for positional in positionals.iter().take(last.map_or(0, |last| last + 1)) {
-        let val = value_for(positional).unwrap_or_else(|| Value::nothing(span));
+    let last = positionals
+        .iter()
+        .enumerate()
+        .rposition(|(i, p)| value_for(i, p).is_some());
+    for (i, positional) in positionals
+        .iter()
+        .enumerate()
+        .take(last.map_or(0, |last| last + 1))
+    {
+        let val = value_for(i, positional).unwrap_or_else(|| Value::nothing(span));
         call.add_positional(stack, span, val);
     }
     if let Some(rest) = &signature.rest_positional
@@ -557,7 +709,7 @@ fn table_of_answer(value: &Value) -> Option<Table> {
         Value::Record { val, .. } if val.contains("completions") => {
             table_of_answer(val.get("completions")?)
         }
-        value => table_of_value(value),
+        value => Table::from_value(value),
     }
 }
 
@@ -575,7 +727,7 @@ fn expansion_of(value: Value, word: &str) -> Option<Vec<String>> {
                 .collect(),
         ),
         value => {
-            let table = table_of_value(&value)?;
+            let table = Table::from_value(&value)?;
             let (name, expansion) = match table.columns() {
                 [first, second, ..] if table.column("name").is_none() => {
                     (first.clone(), second.clone())
@@ -584,6 +736,56 @@ fn expansion_of(value: Value, word: &str) -> Option<Vec<String>> {
             };
             let row = (table.rows().iter()).find(|row| table.cell(row, &name) == Some(word))?;
             Some(words(table.cell(row, &expansion)?))
+        }
+    }
+}
+
+/// All expandable alias names and descriptions from an `@expand` provider's table or record.
+fn expand_names_of(value: &Value) -> Vec<(String, Option<String>)> {
+    match value {
+        Value::Record { val, .. } => val
+            .iter()
+            .map(|(k, v)| (k.clone(), v.coerce_str().ok().map(|s| s.into_owned())))
+            .collect(),
+        other => {
+            let Some(table) = Table::from_value(other) else {
+                return Vec::new();
+            };
+            let (name_col, exp_col) = match table.columns() {
+                [first, second, ..] if table.column("name").is_none() => {
+                    (first.as_str(), Some(second.as_str()))
+                }
+                _ => ("name", table.column("expansion").map(|_| "expansion")),
+            };
+            if table.column(name_col).is_none() {
+                return Vec::new();
+            }
+            let has_desc = table.column("description").is_some();
+            table
+                .rows()
+                .iter()
+                .filter_map(|row| {
+                    let name = table.cell(row, name_col)?;
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let desc = if has_desc {
+                        table
+                            .cell(row, "description")
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        exp_col
+                            .and_then(|c| table.cell(row, c))
+                            .filter(|s| !s.is_empty())
+                            .map(|e| format!("alias for `{e}`"))
+                    });
+                    Some((name.to_owned(), desc))
+                })
+                .collect()
         }
     }
 }
@@ -723,6 +925,21 @@ impl Admissions {
     }
 }
 
+/// Candidate matcher closure for `Router::answer` aligned with `options` (supporting prefix,
+/// fuzzy, quote-stripping, and 1-edit typo matching so `NuCompleter`'s ranker sees every match).
+pub(crate) fn fits_for(
+    options: &crate::completions::CompletionOptions,
+) -> impl Fn(&str, &str) -> bool + '_ {
+    move |typed, cand| {
+        if typed.is_empty() {
+            return true;
+        }
+        crate::completions::completion_options::NuMatcher::<()>::new(typed, options, false)
+            .check_match(cand)
+            .is_some()
+    }
+}
+
 /// Convert a [`nu_completion::Answer`] into [`crate::completions::SemanticSuggestion`]s,
 /// returning `None` when the answer defers to fallback/legacy completion.
 pub(crate) fn suggestions_from_answer(
@@ -732,18 +949,38 @@ pub(crate) fn suggestions_from_answer(
     hole: usize,
 ) -> Option<Vec<crate::completions::SemanticSuggestion>> {
     use crate::completions::{
-        Context, HelpAt, HelpFor, SemanticSuggestion, Slot, Source, System, ask, delegation,
+        Candidates, Context, HelpAt, HelpFor, SemanticSuggestion, Slot, Source, System, ask,
+        custom_completions::UserCompletion, delegation, to_reedline_span,
     };
     use nu_completion::{Deferred, Part, Verdict};
-    use nu_protocol::{SuggestionKind, engine::CommandType};
+    use nu_protocol::{SuggestionKind, Type, engine::CommandType};
     use reedline::Suggestion;
-    use std::borrow::Cow;
+    use std::{borrow::Cow, collections::BTreeMap};
 
-    if answer.sections.is_empty() {
+    if answer.sections.is_empty()
+        || answer
+            .sections
+            .iter()
+            .all(|s| matches!(s.verdict, Verdict::Deferred(Deferred::Fallback)))
+    {
         return None;
     }
+
+    let token_span = to_reedline_span(context.span, context.offset);
+    let raw_typed = context.prefix_str();
+    let cursor_rel = token_span.start + context.prefix.len();
+    let short_typed =
+        raw_typed.len() > 1 && raw_typed.starts_with('-') && !raw_typed.starts_with("--");
+
     let mut out = Vec::new();
-    let mut deferred_paths: Option<(bool, std::ops::Range<usize>, Option<String>)> = None;
+    let mut deferred_paths: Vec<(bool, std::ops::Range<usize>, Option<String>)> = Vec::new();
+    let mut deferred_custom: Vec<DeclId> = Vec::new();
+    let mut pre_filtered_items: Vec<SemanticSuggestion> = Vec::new();
+    let mut grouped_ranked: BTreeMap<(usize, usize), Vec<(String, SemanticSuggestion)>> =
+        BTreeMap::new();
+    let mut seen_keys: std::collections::HashSet<(String, usize, usize)> =
+        std::collections::HashSet::new();
+
     for sec in &answer.sections {
         match &sec.verdict {
             Verdict::Deferred(Deferred::CommandLine {
@@ -761,28 +998,54 @@ pub(crate) fn suggestions_from_answer(
                 }
             }
             Verdict::Deferred(Deferred::Paths { dirs, replace, cwd }) => {
-                deferred_paths = Some((*dirs, replace.clone(), cwd.clone()));
+                let entry = (*dirs, replace.clone(), cwd.clone());
+                if !deferred_paths.contains(&entry) {
+                    deferred_paths.push(entry);
+                }
             }
-            Verdict::Deferred(Deferred::Fallback) if answer.sections.len() == 1 => {
-                return None;
+            Verdict::Deferred(Deferred::Custom(decl_id)) => {
+                if !deferred_custom.contains(decl_id) {
+                    deferred_custom.push(*decl_id);
+                }
             }
+            Verdict::Deferred(Deferred::Fallback) => {}
             _ => {
                 for offer in &sec.offers {
-                    let span = reedline::Span::new(offer.replace.start, offer.replace.end);
+                    if offer.short_of_long && !short_typed {
+                        continue;
+                    }
+                    let (value, display_override, span, match_text) = if offer.raw_custom {
+                        (offer.value.clone(), None, token_span, offer.value.clone())
+                    } else {
+                        let span = reedline::Span::new(offer.replace.start, offer.replace.end);
+                        let match_text = if span == token_span && offer.value != offer.insert {
+                            offer.insert.clone()
+                        } else {
+                            offer.value.clone()
+                        };
+                        (
+                            offer.insert.clone(),
+                            (offer.value != offer.insert).then(|| offer.value.clone()),
+                            span,
+                            match_text,
+                        )
+                    };
+                    if !seen_keys.insert((value.clone(), span.start, span.end)) {
+                        continue;
+                    }
                     let kind = match offer.kind {
                         Part::OptionName => Some(SuggestionKind::Flag),
                         Part::Dispatch => {
                             Some(SuggestionKind::Command(CommandType::External, None))
                         }
-                        _ => None,
+                        _ => Some(SuggestionKind::Value(Type::String)),
                     };
                     let append_whitespace =
-                        !matches!(offer.kind, Part::Capture(_)) && !offer.insert.ends_with('=');
-                    out.push(SemanticSuggestion {
+                        !matches!(offer.kind, Part::Capture(_)) && !value.ends_with('=');
+                    let item = SemanticSuggestion {
                         suggestion: Suggestion {
-                            value: offer.insert.clone(),
-                            display_override: (offer.value != offer.insert)
-                                .then(|| offer.value.clone()),
+                            value,
+                            display_override,
                             description: offer.description.clone(),
                             span,
                             append_whitespace,
@@ -799,18 +1062,58 @@ pub(crate) fn suggestions_from_answer(
                             },
                         })),
                         ..Default::default()
-                    });
+                    };
+                    if offer.pre_filtered {
+                        pre_filtered_items.push(item);
+                    } else {
+                        grouped_ranked
+                            .entry((span.start, span.end))
+                            .or_default()
+                            .push((match_text, item));
+                    }
                 }
             }
         }
     }
-    if let Some((directories, replace, cwd_override)) = deferred_paths {
-        // Narrow token span when completing an attached path (`--file=pa` -> replace `pa` only).
+
+    if !pre_filtered_items.is_empty() {
+        out.extend(Candidates::kept(pre_filtered_items).suggestions(context));
+    }
+    for ((start, end), items) in grouped_ranked {
+        let mut candidates = Candidates::default();
+        if start != token_span.start || end != token_span.end {
+            let sub_end = cursor_rel.clamp(start, end);
+            let sub_needle = context.buffer.get(start..sub_end).unwrap_or("");
+            candidates.needle = Some(sub_needle.to_owned());
+        }
+        for (match_text, item) in items {
+            candidates.push_as(match_text, item);
+        }
+        out.extend(candidates.suggestions(context));
+    }
+    for decl_id in deferred_custom {
+        if let Some(user) = UserCompletion::parameter(context.working_set, decl_id) {
+            let found = ask([Source::Custom(user)], context);
+            // If a rest completer delegated a command line (`wrap prog --q`), the delegated
+            // command owns the site instead of the wrapper's own flags.
+            if found.iter().any(|item| {
+                item.source
+                    .as_deref()
+                    .is_some_and(|source| source.starts_with("delegated"))
+            }) {
+                return Some(found);
+            }
+            out.extend(found);
+        }
+    }
+    for (directories, replace, cwd_override) in deferred_paths {
+        // Narrow token span when completing an attached or mid-word path (`--file=pa`,
+        // `container:pa`, `./pa:/dest` -> replace the path hole's range only; Gap K).
         let target_span = Span::new(
             context.offset + replace.start,
             (context.offset + replace.end).max(context.offset + replace.start),
         );
-        let narrowed = if target_span.start > context.span.start {
+        let narrowed = if target_span != context.span {
             context.token(target_span)
         } else {
             *context

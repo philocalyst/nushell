@@ -1305,14 +1305,17 @@ pub fn parse_internal_call(
             .get_decl(call.decl_id)
             .as_extern()
             .is_some_and(|decl| {
-                crate::extern_spec::uses_completion_language(working_set, decl)
+                crate::parse_sequence::uses_completion_language(working_set, decl)
                     || decl.name.split_whitespace().next().is_some_and(|head| {
                         working_set
                             .user_extern_family(head.as_bytes())
                             .into_iter()
                             .any(|(_, id)| {
                                 working_set.get_decl(id).as_extern().is_some_and(|ext| {
-                                    crate::extern_spec::uses_completion_language(working_set, ext)
+                                    crate::parse_sequence::uses_completion_language(
+                                        working_set,
+                                        ext,
+                                    )
                                 })
                             })
                     })

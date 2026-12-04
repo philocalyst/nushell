@@ -293,8 +293,7 @@ pub(crate) fn check_declaration(
             })
             .collect();
         let in_language = route.iter().any(|part| !matches!(part, RoutePart::Word(_)))
-            || (elements.iter())
-                .any(|element| crate::extern_spec::element_uses_language(working_set, element));
+            || (elements.iter()).any(|element| element_uses_language(working_set, element));
         if in_language {
             providers.extend(declaration.providers.iter().copied());
         }
@@ -437,5 +436,88 @@ pub(crate) fn check_route_flags(working_set: &mut StateWorkingSet, route: &[Rout
     }
     for error in errors {
         working_set.error(error);
+    }
+}
+
+/// Whether an `extern` uses completion-language features beyond a classic signature.
+pub fn uses_completion_language(
+    working_set: &StateWorkingSet,
+    decl: &nu_protocol::ExternDecl,
+) -> bool {
+    decl.readings.len() > 1
+        || (decl.route.iter()).any(|part| !matches!(part, RoutePart::Word(_)))
+        || !decl.aliases.is_empty()
+        || decl.prefix
+        || decl.no_terminator
+        || decl.global.is_any()
+        || decl.expand.is_some()
+        || decl.bundle
+        || decl.readings.iter().any(|reading| {
+            !reading.rules.is_empty()
+                || !reading.last_wins.is_empty()
+                || reading
+                    .elements
+                    .iter()
+                    .any(|element| element_uses_language(working_set, element))
+        })
+}
+
+pub(crate) fn element_uses_language(working_set: &StateWorkingSet, element: &Element) -> bool {
+    match &element.kind {
+        ElementKind::Hole(hole) => shape_uses_language(working_set, &hole.shape),
+        ElementKind::Flag(flag) => {
+            let text = flag.leading_text();
+            let classic = match text.strip_prefix("--") {
+                Some(long) => !long.is_empty(),
+                None => text.starts_with('-') && text.chars().count() == 2,
+            };
+            !classic
+                || flag.is_glued()
+                || flag.negatable.is_some()
+                || flag.optional_attached.is_some()
+                || flag.repeatable.is_some()
+                || match &flag.value {
+                    FlagValue::Switch => false,
+                    FlagValue::Value(ty) => shape_uses_language(working_set, &ty.item),
+                    FlagValue::Glued { .. } | FlagValue::Variadic(_) | FlagValue::Words(_) => true,
+                }
+        }
+        ElementKind::Literal(_)
+        | ElementKind::Group(_)
+        | ElementKind::BackRef(_)
+        | ElementKind::Terminator => true,
+    }
+}
+
+fn shape_uses_language(working_set: &StateWorkingSet, shape: &SyntaxShape) -> bool {
+    let mut seen = Vec::new();
+    shape_uses_language_inner(working_set, shape, &mut seen)
+}
+
+fn shape_uses_language_inner(
+    working_set: &StateWorkingSet,
+    shape: &SyntaxShape,
+    seen: &mut Vec<TypeAliasId>,
+) -> bool {
+    match shape {
+        SyntaxShape::WithCompletion(inner, completion) => {
+            matches!(
+                completion.item,
+                Completion::Table(_) | Completion::Delegation(_) | Completion::Ledger(_)
+            ) || shape_uses_language_inner(working_set, inner, seen)
+        }
+        SyntaxShape::TypeRef(id) => {
+            if seen.contains(id) {
+                return true;
+            }
+            seen.push(*id);
+            shape_uses_language_inner(working_set, &working_set.get_type_alias(*id).shape, seen)
+        }
+        SyntaxShape::Sequence(_) | SyntaxShape::SequenceBuiltin(_) | SyntaxShape::ExternArgv(_) => {
+            true
+        }
+        SyntaxShape::List(inner) => !matches!(inner.as_ref(), SyntaxShape::Any),
+        SyntaxShape::Record(fields) => !fields.is_empty(),
+        _ => false,
     }
 }

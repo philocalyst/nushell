@@ -2,27 +2,43 @@
 //! line, as `text:role`, and the brackets that pair.
 
 use nu_completion::{
-    Admission, Asked, Atom, Catalog, Provided, Role, Spec, Table, World,
+    Admission, Asked, Atom, Catalog, Provided, Role, Table, World,
     highlight::{BUDGET, Value},
     script::Quoting,
 };
-use nu_parser::{extern_spec::lower_family, parse};
+use nu_parser::parse;
 use nu_protocol::{
-    BuiltinTable, DeclId,
+    BuiltinTable, DeclId, ExternDecl, SyntaxShape, TypeAliasId,
     engine::{EngineState, StateWorkingSet},
 };
 use nu_utils::time::Instant;
 use std::sync::Arc;
 
-/// The lowered externs of some source. Highlighting asks nothing of it but families: anything
-/// else would run a provider, or look at what one gave.
+/// The externs of some source. Highlighting asks nothing of it but families and type aliases:
+/// anything else would run a provider, or look at what one gave.
 struct Shelf(EngineState);
 
 impl Catalog for Shelf {
-    fn family(&self, head: &str) -> Vec<Arc<Spec>> {
+    fn family(&self, head: &str) -> Vec<Arc<ExternDecl>> {
         let working_set = StateWorkingSet::new(&self.0);
-        let entries = working_set.extern_family(head.as_bytes());
-        lower_family(&working_set, head, &entries)
+        working_set
+            .extern_family(head.as_bytes())
+            .into_iter()
+            .filter_map(|(_, decl_id)| working_set.get_decl(decl_id).as_extern_arc())
+            .collect()
+    }
+    fn resolve_type(&self, id: TypeAliasId) -> Option<(String, SyntaxShape)> {
+        let working_set = StateWorkingSet::new(&self.0);
+        let alias = working_set.get_type_alias(id);
+        Some((alias.name.clone(), alias.shape.clone()))
+    }
+    fn type_sections(&self, id: TypeAliasId) -> Vec<Arc<ExternDecl>> {
+        let working_set = StateWorkingSet::new(&self.0);
+        working_set
+            .type_sections(id)
+            .into_iter()
+            .filter_map(|decl_id| working_set.get_decl(decl_id).as_extern_arc())
+            .collect()
     }
     fn world(&self, _: &str) -> Admission {
         panic!("highlighting looked up a world")

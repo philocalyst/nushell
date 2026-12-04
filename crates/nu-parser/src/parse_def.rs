@@ -30,7 +30,7 @@ use nu_protocol::{
     eval_const::eval_constant,
     shell_error::generic::GenericError,
 };
-use std::{any::Any, collections::HashMap};
+use std::{any::Any, collections::HashMap, sync::Arc};
 
 fn rest_param_is_type_annotated(signature_source: &[u8], rest_name: &str) -> bool {
     let mut needle = Vec::with_capacity(rest_name.len() + 3);
@@ -995,7 +995,7 @@ fn parse_extern_inner(
                     }
                 } else if let Some(decl_id) = predecl {
                     let known = KnownExternal {
-                        decl,
+                        decl: Arc::new(decl),
                         attributes: attribute_vals,
                         examples,
                         search_terms: attr_sig.search_terms,
@@ -1008,7 +1008,7 @@ fn parse_extern_inner(
                 } else if let Some(existing_id) = existing_id {
                     let cmd: &mut dyn Command = &mut **working_set.get_decl_mut(existing_id);
                     if let Some(existing) = (cmd as &mut dyn Any).downcast_mut::<KnownExternal>() {
-                        existing.decl.merge_reading(decl);
+                        Arc::make_mut(&mut existing.decl).merge_reading(decl);
                         existing.attributes.extend(attribute_vals);
                         existing.examples.extend(examples);
                         existing.search_terms.extend(attr_sig.search_terms);

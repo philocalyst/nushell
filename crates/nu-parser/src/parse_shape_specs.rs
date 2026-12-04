@@ -1242,6 +1242,7 @@ impl<'a, 'b> Reader<'a, 'b> {
                         until: vec![],
                         repeat: false,
                         lazy: false,
+                        placeholder: None,
                     }));
                 }
                 b"remote" => {
@@ -1390,7 +1391,8 @@ impl<'a, 'b> Reader<'a, 'b> {
         };
         let completion = match head.text.as_str() {
             "command" => {
-                let (mut until, mut repeat, mut lazy) = (vec![], false, false);
+                let (mut until, mut repeat, mut lazy, mut placeholder) =
+                    (vec![], false, false, None);
                 let mut args = args.iter();
                 while let Some(word) = args.next() {
                     match word.text.as_str() {
@@ -1398,6 +1400,10 @@ impl<'a, 'b> Reader<'a, 'b> {
                             Some(word) => {
                                 until = word.list.clone().unwrap_or_else(|| vec![word.text.clone()])
                             }
+                            None => unexpected(self, word),
+                        },
+                        "--placeholder" => match args.next() {
+                            Some(word) => placeholder = Some(word.text.clone()),
                             None => unexpected(self, word),
                         },
                         "--repeat" => repeat = true,
@@ -1409,6 +1415,7 @@ impl<'a, 'b> Reader<'a, 'b> {
                     until,
                     repeat,
                     lazy,
+                    placeholder,
                 })
             }
             "argv-of" => {

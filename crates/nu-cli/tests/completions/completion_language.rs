@@ -241,7 +241,7 @@ fn ffmpeg_codecs_containers_and_scoped_sections() {
     );
     let why = why(FFMPEG, "ffmpeg -i in.mkv -c:v ⌶ out.webm");
     assert!(
-        why.contains("ff-codecs.codec where stream=v, stream=v, ext=webm"),
+        why.contains("ff-codecs.codec where stream=v, ext=webm"),
         "{why}"
     );
 }
@@ -278,7 +278,7 @@ fn git_refs_aliases_and_rules() {
         offered(GIT, "git switch -c x --"),
         ["--no-track", "--track"]
     );
-    assert_eq!(offered(GIT, "git "), ["checkout", "switch"]);
+    assert_eq!(offered(GIT, "git "), ["checkout", "co", "sw", "switch"]);
 }
 
 #[test]
@@ -373,7 +373,7 @@ fn words_right_of_the_cursor_narrow_in_the_line_editor() {
 }
 
 /// A bare `@name` in a declared extern is a provider whose records offer `value`, as a custom
-/// completer's do; an extern that uses nothing of the language keeps its own completer.
+/// completer's do; classic externs now route through the same completion engine.
 #[test]
 fn bare_providers_and_classic_externs() {
     let source = "
@@ -384,7 +384,10 @@ fn bare_providers_and_classic_externs() {
     ";
     assert_eq!(offered(source, "tool --mode "), ["fast", "slow"]);
     assert_eq!(offered(source, "plain --mode "), ["from-completer"]);
-    assert!(why(source, "plain --mode ").contains("no declared completion spec"));
+    let explanation = why(source, "plain --mode ");
+    assert!(explanation.contains("plain --mode"), "{explanation}");
+    assert!(explanation.contains("classic"), "{explanation}");
+    assert!(explanation.contains("offered (1 offers)"), "{explanation}");
 }
 
 /// A provider handed the token matches it itself: its rows are offered as they come, also for a
@@ -471,5 +474,97 @@ fn writing_a_spec_completes_everywhere_a_source_is_written() {
     assert_eq!(
         offered(source, "extern tool [b: string@$modes.name(kind: "),
         ["\"very quick\"", "careful"]
+    );
+}
+
+/// Owned slots whose provider returns nothing never fall back to local directory files (Gap D).
+#[test]
+fn owned_empty_provider_never_falls_back_to_files() {
+    let source = "
+        def empty-list [] { [] }
+        extern tool [x: any@empty-list, --tag: string@empty-list]
+    ";
+    assert!(offered(source, "tool ").is_empty());
+    assert!(offered(source, "tool --tag ").is_empty());
+}
+
+/// An alias wrapping a multi-word extern routes through the aliased extern family (Gap I).
+#[test]
+fn alias_wrapped_extern_routes_to_target_family() {
+    let source = r#"
+        extern cargo [--verbose]
+        extern "cargo make" [--profile(-p): string@[dev release], task?: string@[build test]]
+        export alias makers = cargo make
+    "#;
+    assert_eq!(offered(source, "makers "), ["build", "test"]);
+    assert_eq!(offered(source, "makers -p "), ["dev", "release"]);
+}
+
+/// A path hole inside a sequence offers real files at empty, after an optional prefix, and
+/// mid-word before a following literal (Gap K).
+#[test]
+fn path_hole_inside_sequence_offers_real_files() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(dir.path().join("sample.txt"), "hi").expect("file");
+    let source = r#"
+        type copy-arg = [(container: string@[web db] ":")? path: path]
+        extern mycp [src: copy-arg, dst: copy-arg]
+    "#;
+    let (_, _, mut engine, mut stack) = new_engine();
+    stack.add_env_var(
+        "PWD".into(),
+        nu_protocol::Value::string(dir.path().to_string_lossy(), nu_protocol::Span::unknown()),
+    );
+    assert!(merge_input(source.as_bytes(), &mut engine, &mut stack).is_ok());
+    let mut completer = NuCompleter::new(Arc::new(engine), Arc::new(stack));
+    let mut vals = |line: &str| -> Vec<String> {
+        completer
+            .complete_blocking(line, line.len())
+            .iter()
+            .map(|s| s.value.clone())
+            .collect()
+    };
+    assert!(vals("mycp ").contains(&"sample.txt".to_owned()));
+    assert!(vals("mycp web:").contains(&"sample.txt".to_owned()));
+    assert!(vals("mycp web:sam").contains(&"sample.txt".to_owned()));
+}
+
+/// Lead Req #4 & #5 end-to-end in the line editor: `find . -exec rm ` offers `{}` alongside `;`
+/// and `+`, single-candidate `}` inserts cleanly after a complete variable, and union-of-sources
+/// types (`rex focus --session main `) narrow by enclosing call flags.
+#[test]
+fn placeholder_single_candidate_and_union_sources_in_line_editor() {
+    let exec_offers = offered(FIND, "find . -exec rm ");
+    assert!(
+        exec_offers.iter().any(|v| v == "'{}'" || v == "{}"),
+        "{exec_offers:?}"
+    );
+    assert!(
+        exec_offers.iter().any(|v| v == "';'" || v == ";"),
+        "{exec_offers:?}"
+    );
+    assert!(exec_offers.contains(&"+".to_owned()), "{exec_offers:?}");
+
+    let tmux_single = r##"
+        def tmux-vars [] { [pane_id pane_current_command] }
+        type tfmt = [(text | "#{" var: string@tmux-vars "}")*]
+        extern tm [-F: tfmt]
+    "##;
+    assert_eq!(offered(tmux_single, "tm -F '#{pane_id"), ["}"]);
+
+    let rex = r#"
+        def rex-windows [] {
+            [[session label]; [main win-main] [other win-other]]
+        }
+        def rex-blocks [] {
+            [[session label]; [main blk-main] [other blk-other]]
+        }
+        type rex-focus-target = string@[left right] | string@rex-windows.label | string@rex-blocks.label
+        extern rex []
+        extern "rex focus" [--session(-s): string, target: rex-focus-target]
+    "#;
+    assert_eq!(
+        offered(rex, "rex focus --session main "),
+        ["blk-main", "left", "right", "win-main"]
     );
 }

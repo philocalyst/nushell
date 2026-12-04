@@ -4,7 +4,7 @@ use lsp_textdocument::FullTextDocument;
 use lsp_types::{SemanticToken, SemanticTokenType, SemanticTokens, SemanticTokensParams};
 use nu_cli::highlight_declared_calls;
 use nu_completion::{Role, highlight::Value};
-use nu_parser::{FlatShape, extern_spec::uses_completion_language, flatten_expression};
+use nu_parser::{FlatShape, flatten_expression, uses_completion_language};
 use nu_protocol::{
     Span,
     ast::{Block, Call, Expr, Expression, Traverse},

@@ -131,6 +131,11 @@ pub trait Command: Send + Sync + CommandClone + Any {
         None
     }
 
+    /// Return a shared handle to the [`ExternDecl`] of a `KnownExternal` declaration.
+    fn as_extern_arc(&self) -> Option<std::sync::Arc<ExternDecl>> {
+        None
+    }
+
     /// When this command is a completion provider, the `@refresh` policy declared on it.
     fn refresh_policy(&self) -> Option<&RefreshPolicy> {
         None

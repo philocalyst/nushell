@@ -7,9 +7,11 @@ use nu_protocol::{
     shell_error::eval_block_with_input::EvalBlockWithInputError,
 };
 
+use std::sync::Arc;
+
 #[derive(Clone)]
 pub struct KnownExternal {
-    pub decl: ExternDecl,
+    pub decl: Arc<ExternDecl>,
     pub attributes: Vec<(String, Value)>,
     pub examples: Vec<CustomExample>,
     pub search_terms: Vec<String>,
@@ -62,6 +64,10 @@ impl Command for KnownExternal {
 
     fn as_extern(&self) -> Option<&ExternDecl> {
         Some(&self.decl)
+    }
+
+    fn as_extern_arc(&self) -> Option<Arc<ExternDecl>> {
+        Some(Arc::clone(&self.decl))
     }
 
     fn signature(&self) -> Signature {
