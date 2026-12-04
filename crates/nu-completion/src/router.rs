@@ -6,8 +6,9 @@
 
 use crate::{
     call_view::{
-        CallView, OptionView, PosKind, PosShape, RuleKind, RuleView, effective_placeholder,
-        format_shape_label, is_sequence_shape, list_words, parse_terminators, shape_and_completion,
+        CallView, OptionArity, OptionView, PosKind, PosShape, RuleKind, RuleView,
+        effective_placeholder, format_shape_label, is_sequence_shape, list_words,
+        parse_terminators, shape_and_completion,
     },
     earley::{Compiled, Cursor, Expect, Granularity, Input},
     scan::{Kind, Scan, cluster_mentions_option, is_leader, spelling_of, starts_option},
@@ -1131,6 +1132,60 @@ impl<'a> Router<'a> {
             };
             for idx in glued_at_leader {
                 self.answer_glued(&cx, idx, at, sections);
+            }
+        }
+
+        // Extend a valid multi-letter short switch cluster (`pm -Sy⌶` -> `-Syu`, `-Syy`).
+        if !offered_any
+            && typed.len() > 2
+            && typed.starts_with('-')
+            && !typed.starts_with("--")
+            && !typed.contains('=')
+        {
+            let hole_events: Vec<_> = scan.of_atom(hole).collect();
+            if !hole_events.is_empty()
+                && hole_events.iter().all(|ev| {
+                    matches!(ev.kind, Kind::Option { slot } if view.options[slot].arity == OptionArity::Switch)
+                })
+            {
+                let mut cluster_written = written.clone();
+                for ev in &hole_events {
+                    if let Kind::Option { slot } = ev.kind {
+                        cluster_written.push(slot);
+                    }
+                }
+                for (idx, opt) in view.options.iter().enumerate() {
+                    if opt.arity != OptionArity::Switch {
+                        continue;
+                    }
+                    let Some(letter) = opt
+                        .short_letter()
+                        .or_else(|| opt.leading.strip_prefix('-'))
+                        .filter(|s| s.chars().count() == 1)
+                    else {
+                        continue;
+                    };
+                    let single_use = opt.once
+                        || view.rules.iter().any(|r| {
+                            matches!(r.kind, RuleKind::AtMostOne | RuleKind::ExactlyOne)
+                                && r.group.contains(&idx)
+                        });
+                    if (single_use && cluster_written.contains(&idx))
+                        || view.blocked_by(&cluster_written, idx).is_some()
+                    {
+                        continue;
+                    }
+                    let form = format!("{typed}{letter}");
+                    push_offer(
+                        &mut section,
+                        &atoms[hole],
+                        &(0..name_end),
+                        &form,
+                        opt.description.clone(),
+                        Part::OptionName,
+                    );
+                    offered_any = true;
+                }
             }
         }
 
@@ -2367,7 +2422,16 @@ fn open_sections(
                     RoutePart::Flag { flag, value } => {
                         let given = given_to(&view, words, &scan, &flag.item, hole);
                         match value {
-                            None => !given.is_empty(),
+                            None => {
+                                !given.is_empty()
+                                    || view.option_any(&flag.item).is_some_and(|slot| {
+                                        words.get(hole).copied().flatten().is_some_and(|w| {
+                                            scan.of_atom(hole).any(|ev| {
+                                                matches!(ev.kind, Kind::Name | Kind::Option { .. })
+                                            }) && cluster_mentions_option(&view, w, slot)
+                                        })
+                                    })
+                            }
                             Some(value)
                                 if (reading.last_wins.iter()).any(|w| {
                                     reading

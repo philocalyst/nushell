@@ -1110,15 +1110,29 @@ fn selective_global_flags_inherit_and_shadow() {
 fn short_cluster_opens_flag_section() {
     let shelf = Shelf::of(
         r#"
-        extern pm [-S, -Q]
-        extern "pm -S" [-y, -u, --needed, pkg?: string@[ripgrep fd]]
-        extern "pm -Q" [-i, -l]
+        extern pm [(--sync(-S) | --query(-Q))]
+        extern "pm -S" [--refresh(-y)*, --sysupgrade(-u)*, --needed, pkg?: string@[ripgrep fd]]
+        extern "pm -Q" [--info(-i), --list(-l)]
         "#,
     );
     let flags = shelf.offered("pm -Syu -⌶");
     assert!(flags.contains(&"--needed".to_owned()), "{flags:?}");
-    assert!(!flags.contains(&"-i".to_owned()), "{flags:?}");
+    assert!(flags.contains(&"--refresh".to_owned()), "{flags:?}");
+    assert!(!flags.contains(&"--info".to_owned()), "{flags:?}");
+    assert!(!flags.contains(&"--query".to_owned()), "{flags:?}");
     assert_eq!(shelf.offered("pm -Syu ⌶"), ["fd", "ripgrep"]);
+    // Mid-cluster at cursor (`pm -Sy⌶`) opens `"pm -S"` and offers valid cluster extensions.
+    let cluster = shelf.offered("pm -Sy⌶");
+    assert!(cluster.contains(&"-Syu".to_owned()), "{cluster:?}");
+    assert!(cluster.contains(&"-Syy".to_owned()), "{cluster:?}");
+    assert!(!cluster.contains(&"-SyQ".to_owned()), "{cluster:?}");
+}
+
+/// Unquoted `true`/`false`/`null` literals in `@[...]` parse and offer as words (Gaps 1 & N).
+#[test]
+fn unquoted_booleans_and_null_in_inline_word_list() {
+    let shelf = Shelf::of("extern toggle [--mode: string@[true false null]]");
+    assert_eq!(shelf.offered("toggle --mode ⌶"), ["false", "null", "true"]);
 }
 
 /// A `const` table inside a sequence acts as a closed set during Earley matching (Gap 5).
