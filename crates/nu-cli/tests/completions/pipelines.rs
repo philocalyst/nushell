@@ -650,7 +650,7 @@ proptest! {
             "ls | enumerate",
             "ls | rename a b",
             "ls | rename --column {name: n}",
-            "ls | where size >= 0",
+            "ls | where size >= 0b",
             "ls | skip 1 | take 2",
             "ls | uniq-by type",
             "ls | reverse | compact",

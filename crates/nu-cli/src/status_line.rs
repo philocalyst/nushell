@@ -1293,9 +1293,26 @@ impl NuStatusLine {
             return mark(vec![(error.span(), note)]);
         }
         // The pipeline element at the cursor failing where what is piped into it does not, as
-        // `first 4kb` does on rows: what running the line will say, said before it is run.
+        // `first 4kb` does on rows: what running the line will say, said before it is run. Not
+        // while the word being typed is the start of a column: `where siz` fails only until it
+        // is `size`.
+        let typing = (line[pos..].trim().is_empty())
+            .then(|| before_cursor.rsplit(char::is_whitespace).next())
+            .flatten()
+            .filter(|word| !word.is_empty());
+        let unfinished_column = |input: &str| {
+            typing.is_some_and(|word| {
+                (self
+                    .rows
+                    .get(&self.engine_state, &self.stack, input, rows_of))
+                .is_some_and(|rows| {
+                    (rows.own_columns().iter()).any(|(column, _)| column.starts_with(word))
+                })
+            })
+        };
         if let Some((element, through, input)) =
             element_at(&parsed.block, &working_set, offset + pos)
+            && !unfinished_column(&input)
             && let Some(failed) =
                 self.trials
                     .get(&self.engine_state, &self.stack, &through, failure)
@@ -2141,6 +2158,18 @@ mod tests {
         // While it does not run, what it last let through stays.
         let said = shown(&mut status_line, &format!("{rows} size > 1kb and name =="));
         assert_eq!(said, "1 of 3 rows");
+    }
+
+    #[test]
+    fn a_condition_that_fails_lets_no_rows_through() {
+        let mut status_line = status_line(only("signature"));
+        // Each row fails on the column that isn't there, so none pass, as running it says.
+        let line = "[[size name]; [1kb a] [2kb b] [3kb c]] | where nope";
+        for _ in 0..200 {
+            let said = shown(&mut status_line, line);
+            assert!(!said.contains("of 3 rows"), "{said}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The part of `line` a sign is about and what its note says, once it has settled.

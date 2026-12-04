@@ -38,7 +38,7 @@ use nu_completion::{FileReads, SourceKey};
 use nu_engine::eval_block;
 use nu_path::AbsolutePathBuf;
 use nu_protocol::{
-    DateTime, PipelineData, Signals, Span, SuggestionKind, Type, Value,
+    DateTime, PipelineData, ShellError, Signals, Span, SuggestionKind, Type, Value,
     ast::{Block, Call, Comparison, Expr, PathMember},
     debugger::WithoutDebug,
     engine::{CommandType, EngineState, Stack, StateDelta, StateWorkingSet},
@@ -336,22 +336,29 @@ const GIVES_BYTES: &str = "it gives bytes, not data";
 /// part of it that says what to do (`Filesize is only supported for binary/byte stream input`),
 /// else its message.
 fn give(state: &EngineState, mut stack: Stack, block: &Block) -> Result<Value, String> {
+    let said = |error: ShellError| {
+        use miette::Diagnostic;
+        let label = (error.labels().into_iter().flatten())
+            .find_map(|label| label.label().map(str::to_owned))
+            .filter(|label| !label.trim().is_empty());
+        label.unwrap_or_else(|| error.to_string())
+    };
     let span = Span::unknown();
     let body = eval_block::<WithoutDebug>(state, &mut stack, block, PipelineData::empty())
-        .map_err(|error| {
-            use miette::Diagnostic;
-            let label = (error.labels().into_iter().flatten())
-                .find_map(|label| label.label().map(str::to_owned))
-                .filter(|label| !label.trim().is_empty());
-            label.unwrap_or_else(|| error.to_string())
-        })?
+        .map_err(said)?
         .body;
     match body {
         PipelineData::Empty => Ok(Value::nothing(span)),
         PipelineData::Value(value, _) => Ok(value),
-        PipelineData::ListStream(stream, _) => {
-            Ok(Value::list(stream.into_iter().take(ROWS).collect(), span))
-        }
+        // A stream hands on the error of each row that fails, as `where nope` does of a column
+        // no row has; running the line stops at the first, so that is how it fails.
+        PipelineData::ListStream(stream, _) => (stream.into_iter().take(ROWS))
+            .map(|row| match row {
+                Value::Error { error, .. } => Err(said(*error)),
+                row => Ok(row),
+            })
+            .collect::<Result<_, _>>()
+            .map(|rows| Value::list(rows, span)),
         PipelineData::ByteStream(..) => Err(GIVES_BYTES.into()),
     }
 }
