@@ -184,21 +184,29 @@ impl Painter<'_> {
             let events = (scan.events.iter()).filter(|ev| range.contains(&ev.atom));
             self.events(view, events.cloned().collect(), atoms, hole, depth);
         }
-        let fits = |_: &str, _: &str| true;
-        let alive = route.readings.iter().find(|reading| {
-            let call = Call {
-                view: &reading.view,
-                atoms,
-                words,
-                scan: &reading.scan,
-                hole,
-                fits: &fits,
-                inherited: Inherited::default(),
-                depth,
-            };
-            ruled_out(&call, &self.catalog).is_none()
-        });
-        if let Some(reading) = alive.or(route.readings.first()) {
+        let chosen = if route.readings.len() <= 1 {
+            route.readings.first()
+        } else {
+            let fits = |_: &str, _: &str| true;
+            route
+                .readings
+                .iter()
+                .find(|reading| {
+                    let call = Call {
+                        view: &reading.view,
+                        atoms,
+                        words,
+                        scan: &reading.scan,
+                        hole,
+                        fits: &fits,
+                        inherited: Inherited::default(),
+                        depth,
+                    };
+                    ruled_out(&call, &self.catalog).is_none()
+                })
+                .or(route.readings.first())
+        };
+        if let Some(reading) = chosen {
             let events = reading.scan.events.clone();
             self.events(&reading.view, events, atoms, hole, depth);
         }

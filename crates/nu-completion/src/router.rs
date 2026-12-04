@@ -692,6 +692,7 @@ impl<'a> Router<'a> {
             cwd: route.root_cwd,
             values: &route.ancestors,
         };
+        let check_alive = route.readings.len() > 1;
         let mut answers = Vec::with_capacity(route.readings.len());
         for reading in &route.readings {
             let (view, scan) = (&reading.view, &reading.scan);
@@ -705,7 +706,7 @@ impl<'a> Router<'a> {
                 inherited,
                 depth,
             };
-            let alive = ruled_out(&call, self.catalog).is_none();
+            let alive = !check_alive || ruled_out(&call, self.catalog).is_none();
             let mut own = Vec::new();
             self.answer_site(&call, typed_in_hole, &selector_names, &mut own);
             harvest_section_values(
@@ -2569,6 +2570,7 @@ fn describe_call(
         values: &route.ancestors,
     };
 
+    let check_alive = route.readings.len() > 1;
     let mut evaluated: Vec<(ReadingHelp, bool)> = Vec::new();
     for reading in &route.readings {
         let (view, scan) = (&reading.view, &reading.scan);
@@ -2582,7 +2584,7 @@ fn describe_call(
             inherited,
             depth,
         };
-        let alive = ruled_out(&call, catalog).is_none();
+        let alive = !check_alive || ruled_out(&call, catalog).is_none();
 
         // Check if cursor is inside a delegated command tail (`sudo git ...`) or body (`-exec rm ...`):
         // if so, recurse so the status line describes the inner command!
