@@ -715,9 +715,14 @@ impl NuStatusLine {
             parts.extend(
                 (reading.remaining.iter()).map(|rest| vec![(self.styles.text, slot(rest))]),
             );
+            // A reading's own description is of what it does once its slots are written, which a
+            // subcommand being chosen replaces: the one chosen says what it does.
             let description = description
                 .filter(|description| !description.is_empty())
-                .or_else(|| Some(reading.description.clone()));
+                .or_else(|| {
+                    (!matches!(reading.active, ActiveSlot::Subcommand { .. }))
+                        .then(|| reading.description.clone())
+                });
             let key = plain_parts(&parts);
             // A reading that reads as the start of another says nothing the longer one doesn't.
             let extends = |longer: &str, shorter: &str| {
@@ -2719,7 +2724,7 @@ mod tests {
         "<one: string> <two>   Take one or two"
     )]
     #[case::a_word_reads_as_it_is_written("co ma", "target: <rev>[(~|^)[<int>]]…   The revision")]
-    #[case::a_subcommand_being_chosen_is_the_one_slot("tool b", "<subcommand>   Run a tool")]
+    #[case::a_subcommand_being_chosen_is_the_one_slot("tool b", "<subcommand>")]
     #[case::the_subcommand_slot_not_its_choices("git ", "<subcommand>")]
     #[case::the_command_of_a_body(
         "runner -exec ",
