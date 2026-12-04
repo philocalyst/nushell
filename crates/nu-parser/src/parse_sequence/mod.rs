@@ -20,7 +20,11 @@ pub(super) enum Level {
     /// The top of an `extern` body: a bare word is an untyped positional, as in a signature,
     /// and `name?:`, `...name:` and `--` are allowed.
     Extern,
-    /// Anywhere else: a bare word is a type, so `TYPE` alone is an anonymous hole.
+    /// A `(...)` group inside an `extern` body: `...name:` is allowed, while bare words name
+    /// types as in any nested sequence.
+    ExternGroup,
+    /// A bracketed `[...]` sequence or anything nested inside one: a bare word is a type, so
+    /// `TYPE` alone is an anonymous hole, and `...name:` is rejected.
     Nested,
 }
 

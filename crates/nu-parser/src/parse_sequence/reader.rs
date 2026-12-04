@@ -71,7 +71,7 @@ impl Reader<'_, '_> {
     pub(super) fn parse_element(&mut self, level: Level) -> Option<Element> {
         let start = self.pos;
         let kind = match self.peek()? {
-            b'(' => self.parse_group(),
+            b'(' => self.parse_group(level),
             b'[' => ElementKind::Group(Box::new(Group {
                 body: self.parse_bracketed(),
                 repeat: Repeat::Once,
@@ -163,10 +163,14 @@ impl Reader<'_, '_> {
         }
     }
 
-    fn parse_group(&mut self) -> ElementKind {
+    fn parse_group(&mut self, level: Level) -> ElementKind {
         let open = self.pos;
         self.pos += 1;
-        let body = self.parse_sequence(Some(b')'), Level::Nested);
+        let inner = match level {
+            Level::Extern | Level::ExternGroup => Level::ExternGroup,
+            Level::Nested => Level::Nested,
+        };
+        let body = self.parse_sequence(Some(b')'), inner);
         self.expect_closer(open, b')');
         let repeat = match self.peek() {
             Some(b'?') => Repeat::Optional,
@@ -215,10 +219,10 @@ impl Reader<'_, '_> {
             );
             return None;
         }
-        if level != Level::Extern {
+        if level == Level::Nested {
             self.invalid(
                 "A rest parameter inside a sequence",
-                "only at the top of an extern",
+                "only in an extern body",
                 start,
                 name_end,
                 "a repeated part of a sequence is written `( … )*`",
@@ -312,7 +316,7 @@ impl Reader<'_, '_> {
         let (name_start, name_end) = self.read_name();
         let optional = self.peek() == Some(b'?');
         let typed = self.peek_at(self.pos + usize::from(optional)) == Some(b':');
-        if level == Level::Nested && !typed {
+        if level != Level::Extern && !typed {
             self.pos = start;
             let parsed = self.parse_shape(true);
             return ElementKind::Hole(Hole {
@@ -325,7 +329,7 @@ impl Reader<'_, '_> {
         }
         if optional {
             self.pos += 1;
-            if level == Level::Nested {
+            if level != Level::Extern {
                 self.invalid(
                     "An optional hole inside a sequence",
                     "`?` only makes an extern's positional optional",

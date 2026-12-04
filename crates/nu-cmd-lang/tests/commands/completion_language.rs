@@ -1242,3 +1242,26 @@ fn bare_providers_and_providers_in_types_are_bound() {
         "{providers} extern tmux [--socket(-L): string, -t: target]"
     )));
 }
+
+/// A rest parameter (`...files: path`) is allowed inside a `(...)` group of an `extern` body,
+/// while bracketed `[...]` sequences still reject it.
+#[test]
+fn rest_parameter_is_allowed_inside_extern_group() {
+    let engine_state = parse_ok("extern mi [prog: path (-a | ...files: path)]");
+    let elements = body(&engine_state, "mi");
+    let ElementKind::Group(group) = &elements[1].kind else {
+        panic!("expected a group element");
+    };
+    let rest_hole = hole(&group.body.branches[1].elements[0]);
+    assert!(rest_hole.rest);
+    assert_eq!(rest_hole.name.as_ref().map(|n| n.item.as_str()), Some("files"));
+
+    assert!(has_error(
+        &errors("type seq = [(...files: path)]"),
+        "nu::parser::invalid_sequence"
+    ));
+    assert!(has_error(
+        &errors("extern tool [arg: [...files: path]]"),
+        "nu::parser::invalid_sequence"
+    ));
+}
