@@ -1170,6 +1170,7 @@ const EXTERN_ATTRIBUTES: &[&str] = &[
     "alias",
     "prefix",
     "no-terminator",
+    "global",
     "expand",
     "bundle",
     "at-most-one",
@@ -1223,6 +1224,10 @@ fn apply_extern_attributes(
             }
             "no-terminator" => {
                 meta.no_terminator = true;
+                Ok(())
+            }
+            "global" => {
+                meta.global = true;
                 Ok(())
             }
             "bundle" => {

@@ -197,6 +197,7 @@ pub fn uses_completion_language(working_set: &StateWorkingSet, meta: &ExternMeta
         || !meta.aliases.is_empty()
         || meta.prefix
         || meta.no_terminator
+        || meta.global
         || meta.expand.is_some()
         || meta.bundle
         || !meta.at_most_one.is_empty()
@@ -441,6 +442,7 @@ impl Lowerer<'_> {
                 aliases: meta.aliases.iter().map(|a| a.item.clone()).collect(),
                 prefix_match: meta.prefix,
                 no_terminator: meta.no_terminator,
+                global: meta.global,
                 expand,
                 bundle: meta.bundle,
                 last_wins: meta.last_wins.iter().map(|s| s.item.clone()).collect(),

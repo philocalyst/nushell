@@ -438,6 +438,8 @@ pub struct ExternMeta {
     pub bundle: bool,
     /// Flags whose sections replace each other rather than accumulate (`@last-wins [-m]`).
     pub last_wins: Vec<String>,
+    /// The options may also be written after the words of a subcommand (`@global`).
+    pub global: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -496,42 +498,71 @@ impl Spec {
     pub fn with_sections<'s>(&self, sections: impl IntoIterator<Item = &'s Spec>) -> Self {
         let mut out = self.clone();
         for section in sections {
-            // The section's sequences join the reading's, its ids moved along.
-            let shift = (!Arc::ptr_eq(&out.sequences, &section.sequences))
-                .then(|| Arc::make_mut(&mut out.sequences).absorb(&section.sequences));
-            let mut moved = Vec::with_capacity(section.slots.len());
-            for (i, slot) in section.slots.iter().enumerate() {
-                let mut slot = slot.clone();
-                let mut domain = section.domains[i].clone();
-                if let Some(shift) = shift {
-                    slot.glued = slot.glued.map(|id| shift.rule(id));
-                    domain = domain.map(|d| shift.domain(&d));
-                }
-                let same = (slot.kind == SlotKind::Option)
-                    .then(|| out.option(&slot.name))
-                    .flatten();
-                let at = match same {
-                    Some(at) => {
-                        out.slots[at] = slot;
-                        at
-                    }
-                    None => {
-                        out.slots.push(slot);
-                        out.domains.push(None);
-                        out.slots.len() - 1
-                    }
-                };
-                out.domains[at] = domain;
-                moved.push(at);
+            out.absorb(section, true);
+        }
+        out
+    }
+
+    /// This reading of a subcommand with the options of the routes above it that are `@global`:
+    /// they may be written after the subcommand's words too. The reading's own spelling wins.
+    pub fn with_globals<'s>(&self, parents: impl IntoIterator<Item = &'s Spec>) -> Self {
+        let mut out = self.clone();
+        for parent in parents.into_iter().filter(|parent| parent.meta.global) {
+            out.absorb(parent, false);
+        }
+        out
+    }
+
+    /// Take in `other`'s slots, domains and rules: all of them, an option replacing this spec's
+    /// option of the same name (`replace`), or only its options no spelling of which this spec
+    /// has already. A rule over a slot not taken in is dropped.
+    fn absorb(&mut self, other: &Spec, replace: bool) {
+        // The other's sequences join this spec's, its ids moved along.
+        let shift = (!Arc::ptr_eq(&self.sequences, &other.sequences))
+            .then(|| Arc::make_mut(&mut self.sequences).absorb(&other.sequences));
+        let spelled = |spec: &Spec, slot: &Slot| {
+            spec.option(&slot.name)
+                .or_else(|| slot.short.as_deref().and_then(|short| spec.option(short)))
+        };
+        let mut moved: Vec<Option<usize>> = Vec::with_capacity(other.slots.len());
+        for (i, slot) in other.slots.iter().enumerate() {
+            let is_option = slot.kind == SlotKind::Option;
+            if !replace && (!is_option || spelled(self, slot).is_some()) {
+                moved.push(None);
+                continue;
             }
-            for rule in &section.rules {
-                out.rules.push(Rule {
-                    group: rule.group.iter().map(|&s| moved[s]).collect(),
+            let mut slot = slot.clone();
+            let mut domain = other.domains[i].clone();
+            if let Some(shift) = shift {
+                slot.glued = slot.glued.map(|id| shift.rule(id));
+                domain = domain.map(|d| shift.domain(&d));
+            }
+            let at = match is_option.then(|| self.option(&slot.name)).flatten() {
+                Some(at) => {
+                    self.slots[at] = slot;
+                    at
+                }
+                None => {
+                    self.slots.push(slot);
+                    self.domains.push(None);
+                    self.slots.len() - 1
+                }
+            };
+            self.domains[at] = domain;
+            moved.push(Some(at));
+        }
+        for &at in moved.iter().flatten() {
+            let negated = self.slots[at].negated_of;
+            self.slots[at].negated_of = negated.and_then(|of| moved.get(of).copied().flatten());
+        }
+        for rule in &other.rules {
+            if let Some(group) = rule.group.iter().map(|&s| moved[s]).collect() {
+                self.rules.push(Rule {
+                    group,
                     ..rule.clone()
                 });
             }
         }
-        out
     }
 
     pub fn bind(&mut self, slot: usize, domain: Domain) {

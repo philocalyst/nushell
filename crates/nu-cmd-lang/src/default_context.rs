@@ -30,6 +30,7 @@ pub fn add_default_context(mut engine_state: EngineState) -> EngineState {
             AttrExample,
             AttrExpand,
             AttrInteractive,
+            AttrGlobal,
             AttrLastWins,
             AttrNoTerminator,
             AttrPrefix,

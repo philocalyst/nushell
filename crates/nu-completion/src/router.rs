@@ -1776,6 +1776,7 @@ pub(crate) fn route<'c, 'w>(
     // Values the options of the routes above the call give, for providers' parameters.
     let mut ancestors: Vec<(String, String)> = Vec::new();
     let mut leading = Vec::new();
+    let root = root_spec.as_ref().map(|(root, _)| *root);
     if let Some((root, root_scan)) = root_spec {
         root_cwd = (root.slots().iter().enumerate().rev())
             .find(|(_, sl)| sl.cwd)
@@ -1936,10 +1937,18 @@ pub(crate) fn route<'c, 'w>(
     route.keyed = (family.iter().copied())
         .filter(|s| is_section(s) && s.route() == words_of_route)
         .collect();
+    // The routes above this one whose options may follow its words (`@global`).
+    let parents: Vec<&Spec> = (1..words_of_route.len())
+        .filter_map(|k| match k {
+            1 => root,
+            _ => parent_of(&words_of_route[..k]),
+        })
+        .collect();
     route.readings = (readings.iter())
         .map(|reading| {
+            let reading = reading.with_globals(parents.iter().copied());
             let (spec, opened) =
-                open_sections(reading, &route.keyed, words, spreads, scan_from, hole);
+                open_sections(&reading, &route.keyed, words, spreads, scan_from, hole);
             let scan = Scan::of(&spec, words, spreads, scan_from, hole);
             RouteReading { spec, opened, scan }
         })

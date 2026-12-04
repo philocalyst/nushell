@@ -950,3 +950,32 @@ fn a_glued_spelling_claims_only_what_it_reads() {
     assert_eq!(shelf.offered("nice --adj⌶"), ["--adjustment"]);
     assert_eq!(command_starts(&shelf, "nice -10 gi⌶"), Some(2));
 }
+
+/// `@global`: the parent's options may follow a subcommand's words too, and are offered there;
+/// the subcommand's own spelling wins. Without it they stay before the subcommand.
+#[test]
+fn global_options_follow_subcommands() {
+    let shelf = Shelf::of(
+        r#"
+        @global
+        extern k [--namespace(-n): string@[default kube-system], --verbose(-v)]
+        extern "k get" [--watch(-w), --verbose: int, resource?: string@[pod svc]]
+        extern git [-C: directory, --version]
+        extern "git switch" [--create(-c): string]
+        "#,
+    );
+    assert_eq!(shelf.offered("k get -n ⌶"), ["default", "kube-system"]);
+    assert_eq!(shelf.offered("k get -w -n kube-system ⌶"), ["pod", "svc"]);
+    let flags = shelf.offered("k get -⌶");
+    for flag in ["--namespace", "-n", "--watch", "-w", "--verbose"] {
+        assert!(flags.contains(&flag.to_owned()), "{flag} in {flags:?}");
+    }
+    // `--verbose` is get's own, so the parent's `-v` stays the parent's.
+    assert!(!flags.contains(&"-v".to_owned()), "{flags:?}");
+    // git's options are not global.
+    assert!(
+        !shelf
+            .offered("git switch -⌶")
+            .contains(&"--version".to_owned())
+    );
+}

@@ -331,6 +331,8 @@ pub struct ExternMeta {
     pub prefix: bool,
     /// `@no-terminator`: `--` does not end the options.
     pub no_terminator: bool,
+    /// `@global`: the options may also be written after the words of a subcommand.
+    pub global: bool,
     /// `@expand PROVIDER`: a provider expands the first word (git aliases).
     pub expand: Option<Spanned<DeclId>>,
     /// `@bundle`: the first word bundles letters whose values come from later words (tar, ar).
@@ -353,6 +355,7 @@ impl ExternMeta {
             aliases: vec![],
             prefix: false,
             no_terminator: false,
+            global: false,
             expand: None,
             bundle: false,
             at_most_one: vec![],
