@@ -804,6 +804,28 @@ fn the_terminator_is_not_required_before_what_follows_it() {
     assert_eq!(parts("gl main -- "), "gl paths");
 }
 
+/// A subcommand's other names are shown beside its own, and find it: `c` is `check`.
+#[test]
+fn a_subcommand_is_offered_with_its_other_names() {
+    let source = "
+        extern carg []
+        @alias [c]
+        extern \"carg check\" []
+        extern \"carg clean\" []
+        extern \"carg doc\" []
+    ";
+    let shown = |line: &str| {
+        run(
+            source,
+            &format!(
+                "completion inspect '{line}' | get offers | each {{ $'($in.value)>($in.insert)' }} | sort | str join ','"
+            ),
+        )
+    };
+    assert_eq!(shown("carg c"), "check (c)>check,clean>clean");
+    assert_eq!(offered(source, "carg c"), ["check", "clean"]);
+}
+
 /// Once every positional is written only options can follow, so those are offered, never the
 /// files of a fallback the call does not take; a word that is no option is offered nothing.
 #[test]

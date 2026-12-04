@@ -684,15 +684,26 @@ impl<'a> Router<'a> {
                         Verdict::Offered,
                     );
                     for (sel, desc) in &route.selectors {
-                        if fits(typed, sel) {
-                            section.offers.push(Offer::new(
-                                sel.clone(),
-                                sel.clone(),
-                                replace.clone(),
-                                desc.clone(),
-                                Part::Dispatch,
-                            ));
+                        // A subcommand is offered by its name, with its other names beside it,
+                        // and found by any of them: `cargo c` offers `check (c)`.
+                        let aliases = route
+                            .selector_aliases
+                            .get(sel)
+                            .map_or(&[][..], Vec::as_slice);
+                        if !fits(typed, sel) && !aliases.iter().any(|alias| fits(typed, alias)) {
+                            continue;
                         }
+                        let shown = match aliases {
+                            [] => sel.clone(),
+                            _ => format!("{sel} ({})", aliases.join(", ")),
+                        };
+                        section.offers.push(Offer::new(
+                            shown,
+                            sel.clone(),
+                            replace.clone(),
+                            desc.clone(),
+                            Part::Dispatch,
+                        ));
                     }
                     if !section.offers.is_empty() {
                         sections.push(section);
@@ -1956,6 +1967,8 @@ pub(crate) struct Route<'w> {
     pub(crate) route_key: Vec<String>,
     pub(crate) node_claims_hole: bool,
     pub(crate) selectors: Vec<(String, Option<String>)>,
+    /// The other names of each selector, by `@alias`: `check` is also `c`.
+    pub(crate) selector_aliases: BTreeMap<String, Vec<String>>,
     pub(crate) readings: Vec<RouteReading>,
     pub(crate) keyed: Vec<Arc<ExternDecl>>,
     pub(crate) root_cwd: Option<&'w str>,
@@ -2138,11 +2151,15 @@ pub(crate) fn route<'w>(
 
         // Stopped at `node`: gather child selectors + `@expand` names if cursor is at dispatch.
         let mut selectors: Vec<(String, Option<String>)> = Vec::new();
+        let mut selector_aliases = BTreeMap::new();
         if !node_claims_hole && max_reach == hole {
             let mut seen_sel = BTreeSet::new();
             for child in node.children.values() {
                 if seen_sel.insert(child.word.clone()) {
                     selectors.push((child.word.clone(), child.description()));
+                    if !child.aliases.is_empty() {
+                        selector_aliases.insert(child.word.clone(), child.aliases.clone());
+                    }
                 }
             }
             // Gap 8: offer `@expand` names at dispatch.
@@ -2177,6 +2194,7 @@ pub(crate) fn route<'w>(
             route_key,
             node_claims_hole,
             selectors,
+            selector_aliases,
             readings,
             keyed: node.sections.clone(),
             root_cwd,
