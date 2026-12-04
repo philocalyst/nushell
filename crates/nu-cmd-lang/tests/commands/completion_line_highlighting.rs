@@ -287,15 +287,22 @@ fn unfinished_words_are_highlighted_as_far_as_they_read() {
     assert_eq!(shelf.pieces("find"), Vec::<String>::new());
 }
 
-/// A pathological word gives up at the deadline, leaving the call as it was.
+/// A pathological word gives up at the deadline (the call left as it was) or at the chart's
+/// limit (the word left unpainted), whichever comes first.
 #[test]
 fn a_pathological_word_stays_under_the_budget() {
     let shelf = Shelf::of(TMUX);
     let line = format!("tmux neww -F {}", "#{?".repeat(1000));
+    let word = line.find("#{?").expect("the word");
     let start = Instant::now();
     let highlights = nu_completion::highlight(&shelf, &atoms(&line), start + BUDGET);
     let took = start.elapsed();
-    assert_eq!(highlights, None);
+    if let Some(highlights) = highlights {
+        assert!(
+            highlights.spans.iter().all(|piece| piece.span.end <= word),
+            "{highlights:?}"
+        );
+    }
     assert!(took < BUDGET * 4, "took {took:?}");
 }
 
