@@ -23,6 +23,7 @@ use nu_protocol::{
 use super::{
     cache::{CacheView, PathEntries},
     command_completions::is_executable_command,
+    completer::Notice,
     data, tables,
 };
 
@@ -86,6 +87,8 @@ pub(crate) struct NuCatalog<'a> {
     cache: Option<&'a CacheView>,
     /// The signature of the environment providers run in, worked out once it is needed.
     env: OnceLock<u64>,
+    /// Where what a provider says of the line goes: why it failed, or its envelope's `message`.
+    notice: Option<&'a Notice>,
 }
 
 /// Syntax-only signature help for a declared extern call at `atoms[hole]`, never running
@@ -121,6 +124,7 @@ impl<'a> NuCatalog<'a> {
             buffer: "",
             cache: None,
             env: OnceLock::new(),
+            notice: None,
         }
     }
 
@@ -289,6 +293,11 @@ impl<'a> NuCatalog<'a> {
         self
     }
 
+    pub(crate) fn with_notice(mut self, notice: &'a Notice) -> Self {
+        self.notice = Some(notice);
+        self
+    }
+
     /// True if any extern (user-declared or shipped wrapper) starts with `head`.
     pub(crate) fn has_command(&self, head: &str) -> bool {
         HighlightCatalog(self.working_set).has_family(head)
@@ -366,8 +375,21 @@ impl Catalog for NuCatalog<'_> {
             self.cwd_for(asked),
         );
         let table = match fetched.rows {
-            Some(Ok(value)) => table_of_answer(&value)?,
-            Some(Err(_)) => return None,
+            Some(Ok(value)) => {
+                if let Some(notice) = self.notice
+                    && let Some(message) = envelope_message(&value)
+                {
+                    notice.say(message);
+                }
+                table_of_answer(&value)?
+            }
+            Some(Err(failure)) => {
+                if let Some(notice) = self.notice {
+                    let name = self.working_set.get_decl(decl_id).name();
+                    notice.fail(format!("{name} failed: {failure}"));
+                }
+                return None;
+            }
             // Still running: its rows come with the answer given once it ends.
             None => Table::default(),
         };
@@ -655,6 +677,15 @@ fn bind_params(
 }
 
 /// The table a provider answered: its rows, or a custom completer's `completions`.
+/// What a provider that answers as a custom completer does, `{completions, message}`, says of
+/// the line.
+fn envelope_message(value: &Value) -> Option<String> {
+    let Value::Record { val, .. } = value else {
+        return None;
+    };
+    Some(val.get("message")?.coerce_str().ok()?.into_owned())
+}
+
 fn table_of_answer(value: &Value) -> Option<Table> {
     match value {
         Value::Record { val, .. } if val.contains("completions") => {
@@ -804,7 +835,8 @@ pub(crate) fn answer_atoms_in_world(
     let head_name = atoms.first().and_then(|a| a.text)?;
     let catalog = NuCatalog::new(engine_state, context.working_set, context.stack)
         .with_buffer(context.buffer)
-        .with_cache(context.cache);
+        .with_cache(context.cache)
+        .with_notice(context.notice);
     if !catalog.has_command(head_name) {
         return None;
     }
@@ -917,6 +949,8 @@ pub(crate) fn suggestions_from_answer(
             }
             Verdict::Deferred(Deferred::Fallback) => {}
             _ => {
+                // What the rows answer, for the panel to title them: the provider they are from.
+                let provider = sec.witness.as_ref().map(|witness| witness.relation.clone());
                 for offer in &sec.offers {
                     if offer.short_of_long && !short_typed {
                         continue;
@@ -966,6 +1000,11 @@ pub(crate) fn suggestions_from_answer(
                         },
                         kind,
                         source: Some(Cow::Borrowed("declared")),
+                        section: provider.clone().or_else(|| match offer.kind {
+                            Part::OptionName => Some("options".to_owned()),
+                            Part::Dispatch => Some("subcommands".to_owned()),
+                            _ => None,
+                        }),
                         help_at: (!sec.delegated).then(|| {
                             Arc::new(HelpAt {
                                 command: HelpFor::External(program.to_owned()),
@@ -993,6 +1032,19 @@ pub(crate) fn suggestions_from_answer(
         }
     }
 
+    // A provider that gave nothing says so where its rows would be: `no tmux sessions`. Beside
+    // what another part of the line offers, the panel leaves it out.
+    for sec in &answer.sections {
+        if let (Verdict::Empty(why), Some(witness)) = (&sec.verdict, &sec.witness) {
+            let rows = witness.relation.replace(['-', '_'], " ");
+            context.notice.fail(match *why {
+                "empty" => format!("no {rows}"),
+                "refreshing" => format!("{rows}: still being read"),
+                "join-empty" => format!("no {rows} go with what is written"),
+                _ => format!("no {rows} match"),
+            });
+        }
+    }
     if !pre_filtered_items.is_empty() {
         out.extend(Candidates::kept(pre_filtered_items).suggestions(context));
     }

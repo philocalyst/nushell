@@ -350,6 +350,9 @@ pub(crate) struct Detail {
     pub(crate) fixes: Option<String>,
     /// Whether it is known to be as it is now; see [`Origin`].
     pub(crate) origin: Origin,
+    /// The part of the command line it answers, as the completion language names it; see
+    /// [`SemanticSuggestion::section`].
+    pub(crate) section: Option<String>,
 }
 
 /// Where in a command a suggestion is offered, so that its preview can fold under it what the
@@ -406,6 +409,7 @@ impl Details {
                         usage: None,
                         fixes: suggestion.fixes.clone(),
                         origin: suggestion.origin,
+                        section: suggestion.section.clone(),
                     })
                     .collect(),
             )
@@ -455,6 +459,10 @@ pub struct SemanticSuggestion {
     pub fixes: Option<String>,
     /// How far the suggestion can be trusted to describe things as they are now.
     pub origin: Origin,
+    /// The part of a declared command line it answers, as the completion language names it:
+    /// the provider whose rows it is (`tmux-sessions`), or `options` and `subcommands`. The panel
+    /// titles a list whose suggestions all answer one part with it.
+    pub section: Option<String>,
 }
 
 impl SemanticSuggestion {

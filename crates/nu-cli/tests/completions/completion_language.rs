@@ -935,3 +935,53 @@ fn flags_after_terminator_do_not_break_positionals() {
     assert_eq!(offered(source, "gb-rest main "), ["p1", "p2"]);
     assert_eq!(offered(source, "gb-rest -- "), ["q1", "q2"]);
 }
+
+/// What the provider that a line asks says of it, for the panel: why it has nothing, and the
+/// provider's name over the rows it gives.
+fn asked(source: &str, line: &str) -> (Vec<Option<String>>, Option<String>) {
+    let (engine, stack) = load(source);
+    let sections = nu_cli::CompletionEngine::new(&engine, &stack)
+        .fetch_completions_at(line, line.len())
+        .into_iter()
+        .map(|found| found.section)
+        .collect();
+    let mut completer = NuCompleter::new(Arc::new(engine), Arc::new(stack));
+    let (_, message) = completer.complete_blocking_with_message(line, line.len());
+    (sections, message)
+}
+
+#[test]
+fn a_provider_with_nothing_says_so_and_its_rows_are_titled_with_its_name() {
+    let (sections, message) = asked(
+        "def tmux-sessions [] { [] }\nextern tmux [session: string@tmux-sessions]",
+        "tmux ",
+    );
+    assert!(sections.is_empty(), "{sections:?}");
+    assert_eq!(message.as_deref(), Some("no tmux sessions"));
+
+    let (sections, message) = asked(
+        "def tmux-sessions [] { [work play] }\nextern tmux [session: string@tmux-sessions]",
+        "tmux ",
+    );
+    assert_eq!(
+        sections,
+        [Some("tmux-sessions"); 2].map(|s| s.map(str::to_owned))
+    );
+    assert_eq!(message, None);
+}
+
+#[test]
+fn a_provider_that_fails_or_explains_says_why() {
+    let (_, message) = asked(
+        "def tmux-sessions [] { error make {msg: 'no server running'} }\nextern tmux [session: string@tmux-sessions]",
+        "tmux ",
+    );
+    let message = message.expect("a reason");
+    assert!(message.contains("no server running"), "{message}");
+
+    let (_, message) = asked(
+        "def tmux-sessions [] { {completions: [], message: 'start tmux first'} }\nextern tmux [session: string@tmux-sessions]",
+        "tmux ",
+    );
+    assert_eq!(message.as_deref(), Some("start tmux first"));
+}

@@ -182,10 +182,15 @@ struct Columns {
 impl Columns {
     /// Columns between the edges of the frame: a space around the cells, two between them.
     fn inner(&self) -> usize {
+        self.cells().max(MIN_INNER)
+    }
+
+    /// Columns the cells take with the spaces around and between them, however narrow.
+    fn cells(&self) -> usize {
         let fields: usize = self.fields.iter().map(|(_, cols)| 2 + cols).sum();
         let types = if self.types > 0 { 2 + self.types } else { 0 };
         let marks = if self.marks { MARK_COLUMNS } else { 0 };
-        (2 + self.value + fields + types + marks).max(MIN_INNER)
+        2 + self.value + fields + types + marks
     }
 }
 
@@ -750,6 +755,8 @@ impl Panel for NuPanel {
                 .collect::<Vec<_>>()
         });
         let items = stripped.as_deref().unwrap_or(&view.completions.items);
+        // Else the part of the command line they all answer, as the completion language names it.
+        let title = shared.or_else(|| shared_section(details));
         self.placed = Placed::default();
         if view.rows == 0 || view.width < MIN_WIDTH {
             return Vec::new();
@@ -775,11 +782,11 @@ impl Panel for NuPanel {
         let content_rows = |rows: u16| usize::from(rows.saturating_sub(BORDER_ROWS));
         let (_, sizing) = self.window(view, items, content_rows(view.list_rows));
         let mut columns = self.columns(items, details, sizing, screen - 2);
-        if let Some(directory) = &shared {
-            // The directory in the top edge widens the list, as far as a value may be wide.
+        if let Some(directory) = &title {
+            // The title in the top edge widens the list, as far as a value may be wide.
             let widest = ((screen - 2) * VALUE_SHARE / 100).max(MIN_VALUE) + 2;
             let wanted = (directory.width() + 4).min(widest);
-            columns.value += wanted.saturating_sub(columns.inner());
+            columns.value += wanted.saturating_sub(columns.cells());
         }
         let inner = columns.inner();
         // A value-width floor can be wider than a narrow screen; the panel never is.
@@ -814,8 +821,8 @@ impl Panel for NuPanel {
         let list = Block {
             body,
             inner,
-            title: shared
-                .map(|shared| shared.trim_end().to_owned())
+            title: title
+                .map(|title| title.trim_end().to_owned())
                 .unwrap_or_default(),
             label: if more > 0 {
                 format!("+{more}")
@@ -1188,6 +1195,16 @@ fn shared_command(items: &[Suggestion], details: Option<&Details>) -> Option<Str
         subcommands += 1;
     }
     shared.filter(|_| subcommands >= 2).map(str::to_owned)
+}
+
+/// The part of the command line that every suggestion listed answers, as the completion
+/// language names it (`tmux-sessions`, `options`), when they all answer the same one.
+fn shared_section(details: Option<&Details>) -> Option<String> {
+    let mut sections = details?.0.iter().map(|detail| detail.section.as_deref());
+    let first = sections.next()??;
+    sections
+        .all(|section| section == Some(first))
+        .then(|| first.to_owned())
 }
 
 /// `item` shown without the `directory` it is in, or the command it is a subcommand of, its
@@ -1761,6 +1778,23 @@ mod tests {
             !rows[1..].iter().any(|row| row.contains("cargo")),
             "{rows:#?}"
         );
+    }
+
+    #[test]
+    fn rows_that_answer_one_part_of_the_line_are_titled_with_it() {
+        let titled = |sections: [Option<&str>; 2]| {
+            let mut completions = plain(&[("work", ""), ("play", "")]);
+            let details = sections.map(|section| Detail {
+                section: section.map(str::to_owned),
+                ..Detail::default()
+            });
+            completions = completions.with_data(Details(details.into()));
+            panel().render(&view(&completions, None))[0].clone()
+        };
+        let both = titled([Some("tmux-sessions"); 2]);
+        assert!(both.contains("tmux-sessions"), "{both}");
+        let mixed = titled([Some("tmux-sessions"), Some("options")]);
+        assert!(!mixed.contains("tmux-sessions"), "{mixed}");
     }
 
     /// Renders `completions` as the engine does: from the offset the last render left, which is
