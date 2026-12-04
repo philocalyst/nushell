@@ -539,6 +539,13 @@ pub enum ActiveSlot {
         expected: Vec<String>,
         description: Option<String>,
     },
+    /// Cursor is among the arguments of the command run by a body such as `-exec`, which ends
+    /// at one of `expected` (its terminators, and its placeholder while it may still come).
+    Body {
+        slot_name: String,
+        expected: Vec<String>,
+        description: Option<String>,
+    },
     /// Cursor is at a subcommand dispatch position.
     Subcommand { choices: Vec<String> },
     /// Cursor is typing an option name (`-` or `--...`).
@@ -3199,7 +3206,7 @@ fn describe_delegated_body(
     .map(|(w, _)| w)
     .collect();
     let body_reading = (!body_expected.is_empty()).then(|| {
-        reading_of(ActiveSlot::Sequence {
+        reading_of(ActiveSlot::Body {
             slot_name: body.slot_name,
             expected: body_expected,
             description: body.description,

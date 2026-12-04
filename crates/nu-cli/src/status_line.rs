@@ -648,26 +648,44 @@ impl NuStatusLine {
                     segments.extend(type_parts(&expected.join(" | "), self.styles.types, active));
                     (vec![segments], description.clone())
                 }
-                ActiveSlot::Subcommand { choices } if !choices.is_empty() => {
-                    (vec![vec![(active, choices.join(" | "))]], None)
+                // The status says which slot this is and how it stands; the values to choose
+                // from are the completions' to list.
+                ActiveSlot::Body {
+                    slot_name,
+                    description,
+                    ..
+                } => {
+                    let parts = vec![
+                        vec![(self.styles.text, slot_name.clone())],
+                        typed("...(arguments)".to_owned(), ""),
+                    ];
+                    (parts, description.clone())
                 }
-                // Nothing is left to write in order, so what is left are its options.
+                ActiveSlot::Subcommand { choices } if !choices.is_empty() => {
+                    let count = format!("· {} to choose from", choices.len());
+                    let parts = vec![
+                        typed("<subcommand>".to_owned(), ""),
+                        vec![(self.styles.text, count)],
+                    ];
+                    (parts, None)
+                }
+                // Nothing is left to write in order, only options: say how many, and leave
+                // naming them to the completions.
                 ActiveSlot::None | ActiveSlot::OptionName if reading.remaining.is_empty() => {
-                    let Some(decl) = decl.as_deref() else {
-                        continue;
-                    };
-                    let mut options: Vec<String> = decl
-                        .flags()
+                    let mut options: Vec<String> = (decl.as_deref().into_iter())
+                        .flat_map(|decl| decl.flags())
                         .map(|flag| option_usage(flag, working_set))
                         .collect();
+                    options.sort();
                     options.dedup();
-                    let options: Vec<_> = (options.into_iter())
-                        .map(|usage| vec![(self.styles.text, usage)])
-                        .collect();
                     if options.is_empty() {
                         continue;
                     }
-                    (options, None)
+                    let parts = vec![
+                        vec![(self.styles.text, "[options]".to_owned())],
+                        vec![(self.styles.text, format!("· {}", options.len()))],
+                    ];
+                    (parts, None)
                 }
                 _ => continue,
             };
@@ -2611,6 +2629,9 @@ mod tests {
         extern single [
             item: string  # The item
         ]
+        extern runner [
+            -exec: string@(command --until [";" "+"])  # Run a command; end with `;` or `+`
+        ]
     "#;
 
     #[rstest]
@@ -2620,13 +2641,13 @@ mod tests {
     )]
     #[case::the_one_after("git annotate HEAD~1 ", "<file: path>   The file to annotate")]
     #[case::on_the_head_without_trailing_space("git annotate", "(revision) <file>")]
-    #[case::its_options_when_it_takes_nothing_else(
+    #[case::how_many_options_when_it_takes_nothing_else(
         "tmux attach-session ",
-        "-c <directory> -E -t <target-session>   Attach to a session"
+        "[options] · 3   Attach to a session"
     )]
     #[case::on_flag_only_head_never_falls_back_to_external_arg(
         "tmux attach-session",
-        "-c <directory> -E -t <target-session>"
+        "[options] · 3"
     )]
     #[case::the_value_of_an_option(
         "tmux attach-session -t ",
@@ -2645,11 +2666,20 @@ mod tests {
         "mycp ",
         "<source: path> <dest> │ ...(sources: path)   Source file"
     )]
-    #[case::past_all_positionals_shows_remaining_options(
+    #[case::past_all_positionals_says_options_remain(
         "git annotate HEAD file extra ",
-        "-b   Annotate file lines with commit information"
+        "[options] · 1   Annotate file lines with commit information"
     )]
     #[case::past_all_readings_without_flags_never_falls_back_to_external_arg("single one two ", "")]
+    #[case::the_subcommand_slot_not_its_choices("git ", "<subcommand> · 1 to choose from")]
+    #[case::the_command_of_a_body(
+        "runner -exec ",
+        "-exec: <command>   Run a command; end with `;` or `+`"
+    )]
+    #[case::the_arguments_of_a_body_not_its_terminators(
+        "runner -exec rm ",
+        "-exec ...(arguments)   Run a command; end with `;` or `+`"
+    )]
     fn an_extern_reads_as_its_readings_do(#[case] line: &str, #[case] expected: &str) {
         let mut status_line = status_line_with(ANNOTATE_AND_ATTACH, only("signature"));
         let said = shown(&mut status_line, line);

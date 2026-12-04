@@ -1429,7 +1429,7 @@ mod tests {
         assert!(
             matches!(
                 &rm_body.readings[0].active,
-                ActiveSlot::Sequence { slot_name, expected, description }
+                ActiveSlot::Body { slot_name, expected, description }
                     if slot_name == "-exec"
                         && expected == &["{}", ";", "+"]
                         && description.as_deref() == Some("Run a command on the path")
@@ -1442,7 +1442,7 @@ mod tests {
         assert!(
             matches!(
                 &after_ph.readings[0].active,
-                ActiveSlot::Sequence { slot_name, expected, .. }
+                ActiveSlot::Body { slot_name, expected, .. }
                     if slot_name == "-exec" && expected == &[";", "+", "{}"]
             ),
             "unexpected after-placeholder help: {after_ph:?}"
@@ -1453,7 +1453,7 @@ mod tests {
         assert!(
             matches!(
                 &dash.readings[0].active,
-                ActiveSlot::Sequence { slot_name, expected, .. }
+                ActiveSlot::Body { slot_name, expected, .. }
                     if slot_name == "-exec" && expected == &["{}", ";", "+"]
             ),
             "unexpected dash help: {dash:?}"
@@ -1473,7 +1473,7 @@ mod tests {
         assert!(
             declared_inner.readings.iter().any(|r| matches!(
                 &r.active,
-                ActiveSlot::Sequence { slot_name, expected, .. }
+                ActiveSlot::Body { slot_name, expected, .. }
                     if slot_name == "-exec" && expected == &["{}", ";", "+"]
             )),
             "expected -exec expectations alongside inner readings: {declared_inner:?}"
@@ -1484,7 +1484,7 @@ mod tests {
         assert!(
             matches!(
                 &top_body.readings[0].active,
-                ActiveSlot::Sequence { slot_name, expected, .. }
+                ActiveSlot::Body { slot_name, expected, .. }
                     if slot_name == "-exec" && expected == &["{}", ";", "+"]
             ),
             "unexpected top-level body help: {top_body:?}"
