@@ -1597,13 +1597,19 @@ impl Router<'_> {
         let atom = &cx.atoms[cx.hole];
         let word = &cx.word()[range.clone()];
         let cursor = at.clamp(range.start, range.end) - range.start;
-        let mut atoms = vec![Atom {
-            text: Some(command),
-            spread: false,
-            span: atom.span.start..atom.span.start,
-            inner: None,
-            quoting: atom.quoting,
-        }];
+        let mut atoms: Vec<Atom<'_>> = command
+            .split_whitespace()
+            .map(|word| Atom {
+                text: Some(word),
+                spread: false,
+                span: atom.span.start..atom.span.start,
+                inner: None,
+                quoting: atom.quoting,
+            })
+            .collect();
+        if atoms.is_empty() {
+            return;
+        }
         let (mut start, mut hole, mut typed) = (0, None, 0);
         for piece in word.split(split) {
             let piece_range = range.start + start..range.start + start + piece.len();

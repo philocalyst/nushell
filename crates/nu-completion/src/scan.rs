@@ -211,7 +211,10 @@ impl Scan {
                         }
                         None if typing
                             && (spellings(view).any(|sp| sp.starts_with(opt))
-                                || !positional.is_some_and(|&p| reads_sequence(view, p))) =>
+                                || !positional.is_some_and(|&p| {
+                                    reads_sequence(view, p)
+                                        || argv_of_words_command(view, catalog, p).is_some()
+                                })) =>
                         {
                             push(Kind::Name, whole);
                         }
@@ -596,6 +599,28 @@ fn spelled_bundle(view: &CallView, word: &str) -> Option<Bundled> {
     Some((parts, waiting))
 }
 
+/// Command targeted by a word-level `...rest: string@(argv-of CMD)` (without `--split`).
+pub(crate) fn argv_of_words_command(
+    view: &CallView,
+    catalog: &dyn Catalog,
+    slot: usize,
+) -> Option<String> {
+    let pos = view.positionals.get(slot)?;
+    if pos.kind != PosKind::Rest {
+        return None;
+    }
+    let PosShape::Single(shape) = &pos.shape else {
+        return None;
+    };
+    match shape_and_completion(catalog, shape).1 {
+        Some(Completion::Delegation(Delegation::ArgvOf {
+            command,
+            split: None,
+        })) => Some(command.item),
+        _ => None,
+    }
+}
+
 pub(crate) fn reads_words(view: &CallView, catalog: &dyn Catalog, slot: usize) -> bool {
     let Some(pos) = view.positionals.get(slot) else {
         return false;
@@ -608,7 +633,10 @@ pub(crate) fn reads_words(view: &CallView, catalog: &dyn Catalog, slot: usize) -
         PosShape::Single(shape) => matches!(
             shape_and_completion(catalog, shape).1,
             Some(Completion::Delegation(
-                Delegation::Command { .. } | Delegation::Script { .. } | Delegation::Remote { .. }
+                Delegation::Command { .. }
+                    | Delegation::Script { .. }
+                    | Delegation::Remote { .. }
+                    | Delegation::ArgvOf { split: None, .. }
             ))
         ),
         PosShape::Literal(_) => false,
@@ -622,6 +650,9 @@ pub(crate) fn reads_sequence(view: &CallView, slot: usize) -> bool {
 }
 
 fn starts_argv_tail(view: &CallView, catalog: &dyn Catalog, slot: usize, word: &str) -> bool {
+    if argv_of_words_command(view, catalog, slot).is_some() {
+        return true;
+    }
     let Some(pos) = view.positionals.get(slot) else {
         return false;
     };

@@ -803,3 +803,28 @@ fn the_terminator_is_not_required_before_what_follows_it() {
     assert_eq!(parts("gl main "), "gl paths");
     assert_eq!(parts("gl main -- "), "gl paths");
 }
+
+/// `...rest: string@(argv-of CMD)` forwards the full word tail into `CMD`, whether `CMD` is a
+/// subcommand (`"bar log"`) or a family head (`bar`), including flags at any word position.
+#[test]
+fn argv_of_words_rest_completes_across_words() {
+    let source = r#"
+        export extern "bar log" [--oneline, rev?: string@[main dev]]
+        export extern "bar view" [...log_options: string@(argv-of "bar log")]
+        export extern "bar each" [...git_command: string@(argv-of bar)]
+        export extern "bar wrap" [--own, ...log_options: string@(argv-of "bar log")]
+    "#;
+    assert_eq!(offered(source, "bar view "), ["dev", "main"]);
+    assert_eq!(offered(source, "bar view --"), ["--oneline"]);
+    assert_eq!(offered(source, "bar view -"), ["--oneline"]);
+    assert_eq!(offered(source, "bar view --oneline "), ["dev", "main"]);
+
+    assert_eq!(offered(source, "bar each "), ["each", "log", "view", "wrap"]);
+    assert_eq!(offered(source, "bar each log "), ["dev", "main"]);
+    assert_eq!(offered(source, "bar each log --"), ["--oneline"]);
+    assert_eq!(offered(source, "bar each log --oneline "), ["dev", "main"]);
+
+    assert_eq!(offered(source, "bar wrap --"), ["--oneline", "--own"]);
+    assert_eq!(offered(source, "bar wrap --own --"), ["--oneline"]);
+    assert_eq!(offered(source, "bar wrap --oneline "), ["dev", "main"]);
+}

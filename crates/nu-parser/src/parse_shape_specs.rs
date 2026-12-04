@@ -1474,10 +1474,29 @@ impl<'a, 'b> Reader<'a, 'b> {
                     );
                     return None;
                 };
-                if self
+                let target = command.text.as_bytes();
+                let is_family_member = |name: &[u8]| {
+                    name == target
+                        || name
+                            .strip_prefix(target)
+                            .is_some_and(|rest| rest.starts_with(b" "))
+                };
+                let head = target.split(|&b| b == b' ').next().unwrap_or(target);
+                let has_family = self
                     .working_set
-                    .find_decl(command.text.as_bytes())
-                    .is_none()
+                    .extern_family(head)
+                    .iter()
+                    .any(|(name, _)| is_family_member(name));
+                let has_predeclared_family = self.working_set.delta.scope.iter().any(|frame| {
+                    frame.predecls.keys().any(|k| is_family_member(k))
+                        || frame
+                            .overlays
+                            .iter()
+                            .any(|(_, overlay)| overlay.predecls.keys().any(|k| is_family_member(k)))
+                });
+                if self.working_set.find_decl(target).is_none()
+                    && !has_family
+                    && !has_predeclared_family
                 {
                     self.working_set
                         .error(ParseError::UnknownCommand(command.span));

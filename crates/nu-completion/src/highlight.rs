@@ -285,6 +285,20 @@ impl Painter<'_> {
                                         run.iter().map(|&a| atoms[a].clone()).collect();
                                     self.call(&tail, depth + 1);
                                 }
+                                Some(Completion::Delegation(Delegation::ArgvOf {
+                                    command,
+                                    split: None,
+                                })) => {
+                                    let mut line: Vec<Atom<'_>> = command
+                                        .item
+                                        .split_whitespace()
+                                        .map(|w| Atom::bare(w, 0..0))
+                                        .collect();
+                                    if !line.is_empty() {
+                                        line.extend(run.iter().map(|&a| atoms[a].clone()));
+                                        self.call(&line, depth + 1);
+                                    }
+                                }
                                 Some(Completion::Delegation(
                                     Delegation::Script { .. } | Delegation::Remote { .. },
                                 )) => {
@@ -397,7 +411,13 @@ impl Painter<'_> {
             return;
         };
         let at = |r: Range<usize>| sub_range(atom, range.start + r.start..range.start + r.end);
-        let mut line = vec![Atom::bare(command, 0..0)];
+        let mut line: Vec<Atom<'_>> = command
+            .split_whitespace()
+            .map(|w| Atom::bare(w, 0..0))
+            .collect();
+        if line.is_empty() {
+            return;
+        }
         let mut start = 0;
         for (i, _) in text.match_indices(split).chain([(text.len(), "")]) {
             let span = at(start..i);

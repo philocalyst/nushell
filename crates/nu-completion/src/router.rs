@@ -11,7 +11,10 @@ use crate::{
         parse_terminators, shape_and_completion,
     },
     earley::{Compiled, Cursor, Expect, Granularity, Input},
-    scan::{Kind, Scan, cluster_mentions_option, is_leader, spelling_of, starts_option},
+    scan::{
+        Kind, Scan, argv_of_words_command, cluster_mentions_option, is_leader, spelling_of,
+        starts_option,
+    },
     script::{Quoting, encode_for_quoting, split_simple_command},
     table::Table,
     values::{
@@ -1220,6 +1223,12 @@ impl<'a> Router<'a> {
             return;
         }
 
+        if let Some(command) = argv_of_words_command(view, self.catalog, slot) {
+            let start = scan.tail_start().unwrap_or(hole);
+            self.answer_argv_of_words(cx, &command, start, at, sections);
+            return;
+        }
+
         let rest_started = pos.kind == PosKind::Rest
             && scan
                 .events
@@ -1395,10 +1404,43 @@ impl<'a> Router<'a> {
                         sections,
                     );
                 }
+                Some(Completion::Delegation(Delegation::ArgvOf {
+                    command,
+                    split: None,
+                })) => {
+                    self.answer_argv_of_words(cx, &command.item, start, typed_in_hole, sections);
+                }
                 _ => {}
             },
             PosShape::Literal(_) => {}
         }
+    }
+
+    /// Build synthetic call atoms by prepending `command`'s whitespace-separated words before `rest`.
+    fn answer_argv_of_words(
+        &self,
+        cx: &Call<'_, '_>,
+        command: &str,
+        start: usize,
+        typed_in_hole: usize,
+        sections: &mut Vec<Section>,
+    ) {
+        let Some(offset) = cx.hole.checked_sub(start) else {
+            return;
+        };
+        let (synthetic, prefix) = argv_of_atoms(command, &cx.atoms[start..]);
+        if prefix == 0 {
+            return;
+        }
+        self.route_call(
+            &synthetic,
+            0,
+            prefix + offset,
+            typed_in_hole,
+            cx.fits,
+            cx.depth + 1,
+            sections,
+        );
     }
 
     fn answer_body(
@@ -2703,23 +2745,44 @@ fn describe_call(
                 Kind::Tail { slot } if !is_leader(view, value) => {
                     if let Some(start) = scan.tail_start() {
                         match &view.positionals[slot].shape {
-                            PosShape::Single(shape)
-                                if matches!(
-                                    shape_and_completion(catalog, shape).1,
-                                    Some(Completion::Delegation(Delegation::Command { .. }))
-                                ) && hole > start =>
+                            PosShape::Single(shape) => match shape_and_completion(catalog, shape).1
                             {
-                                if let Some(inner) = describe_call(
-                                    catalog,
-                                    atoms,
-                                    start,
-                                    hole,
-                                    typed_in_hole,
-                                    depth + 1,
-                                ) {
-                                    return Some(inner);
+                                Some(Completion::Delegation(Delegation::Command { .. }))
+                                    if hole > start =>
+                                {
+                                    if let Some(inner) = describe_call(
+                                        catalog,
+                                        atoms,
+                                        start,
+                                        hole,
+                                        typed_in_hole,
+                                        depth + 1,
+                                    ) {
+                                        return Some(inner);
+                                    }
                                 }
-                            }
+                                Some(Completion::Delegation(Delegation::ArgvOf {
+                                    command,
+                                    split: None,
+                                })) => {
+                                    let (synthetic, prefix) =
+                                        argv_of_atoms(&command.item, &atoms[start..]);
+                                    if prefix > 0
+                                        && let Some(offset) = hole.checked_sub(start)
+                                        && let Some(inner) = describe_call(
+                                            catalog,
+                                            &synthetic,
+                                            0,
+                                            prefix + offset,
+                                            typed_in_hole,
+                                            depth + 1,
+                                        )
+                                    {
+                                        return Some(inner);
+                                    }
+                                }
+                                _ => {}
+                            },
                             PosShape::Words(holes) if hole > start => {
                                 if let Some(cmd_start) = delegated_command_start_in_words(
                                     catalog,
@@ -3159,6 +3222,18 @@ fn expected_in_words(
 ) -> Vec<String> {
     let compiled = Compiled::for_words(catalog, holes, scope_keys, true);
     expected_in_parse(catalog, &compiled, Input::Words(tail), cursor_word, offset)
+}
+
+/// Prepend `command`'s whitespace-separated words before `rest`, returning the combined call
+/// atoms and the number of prepended words.
+fn argv_of_atoms<'a>(command: &'a str, rest: &[Atom<'a>]) -> (Vec<Atom<'a>>, usize) {
+    let mut synthetic: Vec<Atom<'a>> = command
+        .split_whitespace()
+        .map(|word| Atom::bare(word, 0..0))
+        .collect();
+    let prefix = synthetic.len();
+    synthetic.extend(rest.iter().cloned());
+    (synthetic, prefix)
 }
 
 fn describe_candidates(
