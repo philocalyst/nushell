@@ -1402,13 +1402,7 @@ impl Router<'_> {
             section.verdict = Verdict::Empty("empty");
             return;
         }
-        let present = |c: &&str| rows.column(c).is_some();
-        let column = match (explicit_column, key) {
-            (Some(column), _) => Some(column),
-            (None, _) if rows.columns().len() == 1 => rows.columns().first().map(String::as_str),
-            (None, key) => key.filter(present).or(Some("value")),
-        };
-        let Some(column) = column.filter(|c| rows.column(c).is_some()) else {
+        let Some(column) = rows.resolve_column(explicit_column, key) else {
             section.verdict = Verdict::Opaque(format!("no-column:{source}"));
             return;
         };

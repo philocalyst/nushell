@@ -77,6 +77,21 @@ impl Table {
         row.get(self.column(name)?).map(String::as_str)
     }
 
+    /// Resolve which column to read: an explicit `.column`, the sole column of a 1-column table,
+    /// the slot's own `key` if present, or `"value"`.
+    pub(crate) fn resolve_column<'a>(
+        &'a self,
+        explicit: Option<&'a str>,
+        key: Option<&'a str>,
+    ) -> Option<&'a str> {
+        let col = match explicit {
+            Some(c) => Some(c),
+            None if self.columns.len() == 1 => self.columns.first().map(String::as_str),
+            None => key.filter(|c| self.column(c).is_some()).or(Some("value")),
+        };
+        col.filter(|c| self.column(c).is_some())
+    }
+
     /// Build a table from a Nushell `Value::List` of records or scalar values.
     ///
     /// Records contribute their columns in order; non-record values contribute a `value` column.
