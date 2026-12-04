@@ -337,6 +337,7 @@ impl CallView {
             catalog,
             body,
             None,
+            "",
             &mut after_terminator,
             &mut rests_before,
             &mut rests_after,
@@ -383,6 +384,7 @@ impl CallView {
             catalog,
             &reading.elements,
             None,
+            "",
             &mut after,
             &mut rb,
             &mut ra,
@@ -424,11 +426,13 @@ impl CallView {
         (kept_opts, kept_rules)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_elements(
         &mut self,
         catalog: &dyn Catalog,
         elements: &[Element],
         group: Option<Repeat>,
+        group_desc: &str,
         after_terminator: &mut bool,
         rests_before: &mut Vec<(Hole, String)>,
         rests_after: &mut Vec<(Hole, String)>,
@@ -436,25 +440,24 @@ impl CallView {
         let optional = matches!(group, Some(Repeat::Optional | Repeat::ZeroOrMore));
         let repeated = matches!(group, Some(Repeat::ZeroOrMore | Repeat::OneOrMore));
         for element in elements {
+            let desc = if element.description.is_empty() {
+                group_desc
+            } else {
+                element.description.as_str()
+            };
             match &element.kind {
                 ElementKind::Flag(flag) => {
-                    self.push_flag(catalog, flag, &element.description, repeated);
+                    self.push_flag(catalog, flag, desc, repeated);
                 }
                 ElementKind::Hole(hole) if hole.rest => {
                     if *after_terminator {
-                        rests_after.push((hole.clone(), element.description.clone()));
+                        rests_after.push((hole.clone(), desc.to_owned()));
                     } else {
-                        rests_before.push((hole.clone(), element.description.clone()));
+                        rests_before.push((hole.clone(), desc.to_owned()));
                     }
                 }
                 ElementKind::Hole(hole) => {
-                    self.push_positional(
-                        catalog,
-                        hole,
-                        &element.description,
-                        optional,
-                        *after_terminator,
-                    );
+                    self.push_positional(catalog, hole, desc, optional, *after_terminator);
                 }
                 ElementKind::Literal(word) => {
                     self.positionals.push(PositionalView {
@@ -465,8 +468,7 @@ impl CallView {
                             PosKind::Required
                         },
                         post_terminator: *after_terminator,
-                        description: (!element.description.is_empty())
-                            .then(|| element.description.clone()),
+                        description: (!desc.is_empty()).then(|| desc.to_owned()),
                         cwd: false,
                         shape: PosShape::Literal(word.clone()),
                     });
@@ -477,6 +479,7 @@ impl CallView {
                             catalog,
                             &branch.elements,
                             Some(inner.repeat),
+                            desc,
                             after_terminator,
                             rests_before,
                             rests_after,

@@ -241,7 +241,7 @@ struct Placed<'t> {
     command_from: usize,
 }
 
-fn command_start(cand: &Candidate, hole: HoleId, cursor: usize) -> usize {
+pub(crate) fn command_start(cand: &Candidate, hole: HoleId, cursor: usize) -> usize {
     let start_in = |reading: &Reading| {
         let bound = |at: usize| (reading.bindings.iter()).any(|b| b.hole == hole && b.atom == at);
         let mut start = cursor;

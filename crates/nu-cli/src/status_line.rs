@@ -7,8 +7,11 @@
 
 use crate::{
     completions::{
-        catch_completion_panic, condition, declared::describe_atoms, evaluate_text, failure_of,
-        host::BgQueue, rank::damerau_levenshtein,
+        catch_completion_panic, condition,
+        declared::{HighlightCatalog, describe_atoms},
+        evaluate_text, failure_of,
+        host::BgQueue,
+        rank::damerau_levenshtein,
     },
     signature_help::{SignatureLabel, find_active_call, in_closure_params},
     syntax_highlight::{LineParseCache, ParsedHighlight, external_is_resolved},
@@ -16,7 +19,7 @@ use crate::{
 };
 use nu_ansi_term::{Color, Style};
 use nu_color_config::StyleComputer;
-use nu_completion::{ActiveSlot, CallHelp, SlotSummary};
+use nu_completion::{ActiveSlot, Atom, CallHelp, Catalog, SlotSummary, call_view};
 use nu_parser::{
     FlatShape, TokenContents,
     cursor::{self, Wants, find_flag, pending_flag_value},
@@ -305,7 +308,13 @@ impl NuStatusLine {
         // The last character typed before the cursor.
         if let Some(search) = typed.checked_sub(1).map(|i| offset + i) {
             if self.config.signature {
-                segments.extend(self.signature(line, &parsed, &working_set, search, cursor));
+                let (sig, sig_anchor) = self.signature(line, &parsed, &working_set, search, cursor);
+                if !sig.is_empty() {
+                    segments.extend(sig);
+                    if let Some(at) = sig_anchor {
+                        anchor = at;
+                    }
+                }
             }
             // What the line gives, once there is nothing more to say about what is being written:
             // a vague type under every word is only more to read past.
@@ -344,19 +353,40 @@ impl NuStatusLine {
                 nu_protocol::EditBindings::Vi => {
                     reedline::PromptEditMode::Vi(reedline::PromptViMode::Insert)
                 }
-                _ => reedline::PromptEditMode::Emacs,
+                nu_protocol::EditBindings::Helix => {
+                    reedline::PromptEditMode::Helix(reedline::PromptHelixMode::Insert)
+                }
+                nu_protocol::EditBindings::Emacs => reedline::PromptEditMode::Emacs,
             };
-            let left = prompt.render_prompt_left();
-            let last_row = left.rsplit('\n').next().unwrap_or_default();
-            format!("{last_row}{}", prompt.render_prompt_indicator(mode))
+            let combined = format!(
+                "{}{}",
+                prompt.render_prompt_left(),
+                prompt.render_prompt_indicator(mode)
+            );
+            combined
+                .rsplit(['\n', '\r'])
+                .next()
+                .unwrap_or_default()
+                .to_owned()
         } else {
-            prompt.render_prompt_multiline_indicator().into_owned()
+            prompt
+                .render_prompt_multiline_indicator()
+                .rsplit(['\n', '\r'])
+                .next()
+                .unwrap_or_default()
+                .to_owned()
         };
-        shown_text(&margin).width() + shown_text(&line[row_start..anchor]).width()
+        let col = shown_text(&margin).width() + shown_text(&line[row_start..anchor]).width();
+        let cols = usize::from(self.columns);
+        if cols > 0 && col >= cols {
+            col % cols
+        } else {
+            col
+        }
     }
 
     /// The signature of the call around `search`, with the parameter at
-    /// `cursor` in the active style.
+    /// `cursor` in the active style, and an optional line-byte anchor override.
     fn signature(
         &self,
         line: &str,
@@ -364,11 +394,12 @@ impl NuStatusLine {
         working_set: &StateWorkingSet,
         search: usize,
         cursor: usize,
-    ) -> Vec<(Style, String)> {
+    ) -> (Vec<(Style, String)>, Option<usize>) {
         let block = &parsed.block;
+        let offset = parsed.global_span_offset;
         // A command declared in the completion language reads as its readings do.
-        if let Some(help) = extern_help(line, parsed, working_set, cursor) {
-            return self.extern_signature(&help, working_set);
+        if let Some((help, anchor)) = extern_help(line, parsed, working_set, cursor) {
+            return (self.extern_signature(&help, working_set, false), anchor);
         }
         let active = find_active_call(block, working_set, search, true);
         // A program that runs is the command being typed where it is the innermost one, and it
@@ -382,23 +413,49 @@ impl NuStatusLine {
                     &self.engine_state,
                     &Stack::new(),
                     line,
-                    parsed.global_span_offset,
+                    offset,
                     external.program,
                 )
         });
         if external.is_some() {
-            return vec![];
+            return (vec![], None);
         }
         // After a `|` what comes next is still to be chosen, and what it will be given says what
         // it can be.
-        let typed = line[..cursor - parsed.global_span_offset].trim_end();
+        let before_cursor = &line[..cursor - offset];
+        let typed = before_cursor.trim_end();
         if typed.ends_with('|') && !typed.ends_with("||") {
-            return self.handed_on(block, working_set, search);
+            let anchor = if before_cursor.ends_with(char::is_whitespace) {
+                None
+            } else {
+                Some(search.saturating_sub(offset))
+            };
+            return (self.handed_on(block, working_set, search), anchor);
         }
         let Some(active) = active else {
-            return vec![];
+            return (vec![], None);
         };
-        let signature = working_set.get_decl(active.call.decl_id).signature();
+        let decl = working_set.get_decl(active.call.decl_id);
+        // An extern never falls back to its lazily projected `Signature`: show its readings on
+        // its head, and nothing once past them.
+        if decl.as_extern().is_some() {
+            if active.in_head && cursor <= active.call.head.end {
+                let (mut atoms, _, _) =
+                    cursor::native_atoms(working_set, active.call, active.call.head.end, offset);
+                let hole = atoms.len();
+                atoms.push(Atom::bare("", cursor..cursor));
+                if let Some(help) = describe_atoms(working_set, &atoms, hole, 0)
+                    .filter(|help| !help.readings.is_empty())
+                {
+                    return (
+                        self.extern_signature(&help, working_set, true),
+                        Some(active.call.head.start.saturating_sub(offset)),
+                    );
+                }
+            }
+            return (vec![], None);
+        }
+        let signature = decl.signature();
         let label = SignatureLabel::new(&signature);
         // A word being typed that starts as a flag does is one, though none is spelt so yet, but
         // not in an argument: the `-` of `each {|f| $f.size -` is a minus.
@@ -419,6 +476,7 @@ impl NuStatusLine {
             });
         let in_flag = active.in_flag(working_set, cursor) || typing_flag;
         let in_head = active.in_head && cursor <= active.call.head.end;
+        let head_anchor = in_head.then(|| active.call.head.start.saturating_sub(offset));
 
         // A flag says what its value takes; the name of it is right above, and one that is still
         // being typed is the completions' to name.
@@ -426,10 +484,10 @@ impl NuStatusLine {
             let Some((_, Some(ty), description)) =
                 flag_at(active.call, working_set, &signature, cursor)
             else {
-                return vec![];
+                return (vec![], None);
             };
             let segments = type_parts(&ty, self.styles.types, self.styles.active);
-            return self.described(segments, description);
+            return (self.described(segments, description), None);
         }
 
         // In a condition, what it lets through so far.
@@ -437,14 +495,14 @@ impl NuStatusLine {
             && (active.positional_at(cursor))
                 .is_some_and(|arg| matches!(arg.expr, Expr::RowCondition(_)))
         {
-            return self.rows_that_pass(block, working_set, cursor);
+            return (self.rows_that_pass(block, working_set, cursor), None);
         }
 
         let index = active.positionals_before(cursor);
         if !in_head {
             match active.positional_at(cursor).map(|arg| &arg.expr) {
                 // A keyword that is written says no more than the line does.
-                Some(Expr::Keyword(_)) => return vec![],
+                Some(Expr::Keyword(_)) => return (vec![], None),
                 // In a closure, what it is given, which its body is written from; once it is
                 // closed, what comes of the call is said instead.
                 Some(Expr::Closure(_) | Expr::Block(_))
@@ -453,19 +511,19 @@ impl NuStatusLine {
                         !closed || cursor < arg.span.end
                     }) =>
                 {
-                    return self.given_to_closure(active.call, block, working_set);
+                    return (self.given_to_closure(active.call, block, working_set), None);
                 }
-                Some(Expr::Closure(_) | Expr::Block(_)) => return vec![],
+                Some(Expr::Closure(_) | Expr::Block(_)) => return (vec![], None),
                 _ => {}
             }
             // Past the first of a list of them, the next is for the same as the last.
             let fixed = signature.required_positional.len() + signature.optional_positional.len();
             if index > fixed {
-                return vec![];
+                return (vec![], None);
             }
         }
         let Some(first) = label.positional_part(if in_head { 0 } else { index }) else {
-            return vec![];
+            return (vec![], None);
         };
         // What the parameter being typed takes and is for, which a preview need not list.
         let parameter = (!in_head)
@@ -513,7 +571,7 @@ impl NuStatusLine {
             budget,
             self.styles.text,
         ));
-        segments
+        (segments, head_anchor)
     }
 
     /// The signature of an `extern` call from what its readings expect at the cursor: the slot
@@ -523,10 +581,24 @@ impl NuStatusLine {
         &self,
         help: &CallHelp,
         working_set: &StateWorkingSet,
+        in_head: bool,
     ) -> Vec<(Style, String)> {
-        let decl = working_set
-            .find_decl(help.route.join(" ").as_bytes())
-            .and_then(|id| working_set.get_decl(id).as_extern());
+        let catalog = HighlightCatalog(working_set);
+        let route_name = help.route.join(" ");
+        let decl = help
+            .route
+            .first()
+            .and_then(|head| {
+                catalog
+                    .family(head)
+                    .into_iter()
+                    .find(|decl| decl.name == route_name)
+            })
+            .or_else(|| {
+                working_set
+                    .find_decl(route_name.as_bytes())
+                    .and_then(|id| working_set.get_decl(id).as_extern_arc())
+            });
         let slot = |slot: &SlotSummary| {
             let name = &slot.name;
             match (slot.rest, slot.optional) {
@@ -537,6 +609,9 @@ impl NuStatusLine {
         };
         // The part being typed, with what it takes inside its brackets: `<revision: string>`.
         let typed = |part: String, shape: &str| {
+            if in_head {
+                return vec![(self.styles.text, part)];
+            }
             let (open, close) = part.split_at(part.len() - 1);
             let mut segments = vec![(self.styles.active, open.to_owned())];
             if !shape.is_empty() && !open.ends_with(shape) {
@@ -546,7 +621,18 @@ impl NuStatusLine {
             segments.push((self.styles.active, close.to_owned()));
             segments
         };
-        let mut said: Vec<(Vec<Segments>, Option<String>)> = Vec::new();
+        let plain_parts = |parts: &[Segments]| -> String {
+            parts
+                .iter()
+                .map(|segs| {
+                    segs.iter()
+                        .map(|(_, text)| text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut said: Vec<(Vec<Segments>, String, Option<String>)> = Vec::new();
         for reading in &help.readings {
             let (mut parts, description) = match &reading.active {
                 ActiveSlot::Positional(active) => (
@@ -576,21 +662,29 @@ impl NuStatusLine {
                     expected,
                     description,
                 } => {
-                    let mut segments = vec![(self.styles.active, format!("{slot_name}: "))];
-                    segments.extend(type_parts(
-                        &expected.join(" | "),
-                        self.styles.types,
-                        self.styles.active,
-                    ));
+                    let style = if in_head {
+                        self.styles.text
+                    } else {
+                        self.styles.active
+                    };
+                    let mut segments = vec![(style, format!("{slot_name}: "))];
+                    segments.extend(type_parts(&expected.join(" | "), self.styles.types, style));
                     (vec![segments], description.clone())
                 }
                 ActiveSlot::Subcommand { choices } if !choices.is_empty() => {
                     let choices = choices.join(" | ");
-                    (vec![vec![(self.styles.active, choices)]], None)
+                    let style = if in_head {
+                        self.styles.text
+                    } else {
+                        self.styles.active
+                    };
+                    (vec![vec![(style, choices)]], None)
                 }
                 // Nothing is left to write in order, so what is left are its options.
                 ActiveSlot::None | ActiveSlot::OptionName if reading.remaining.is_empty() => {
-                    let Some(decl) = decl else { continue };
+                    let Some(decl) = decl.as_deref() else {
+                        continue;
+                    };
                     let mut options: Vec<String> = decl
                         .flags()
                         .map(|flag| option_usage(flag, working_set))
@@ -612,27 +706,39 @@ impl NuStatusLine {
             let description = description
                 .filter(|description| !description.is_empty())
                 .or_else(|| Some(reading.description.clone()));
-            if !said.iter().any(|(earlier, _)| *earlier == parts) {
-                said.push((parts, description));
+            let key = plain_parts(&parts);
+            if !said.iter().any(|(_, earlier, _)| *earlier == key) {
+                said.push((parts, key, description));
             }
         }
-        let Some((parts, description)) = said.first().cloned() else {
+        let Some((mut parts, _, description)) = said.first().cloned() else {
             return vec![];
         };
-        let mut parts = parts;
-        // Other readings at the cursor, after the first: `<file> │ (+1 reading)`.
-        if said.len() > 1 {
-            let others = said.len() - 1;
-            let noun = if others == 1 { "reading" } else { "readings" };
-            parts.push(vec![(self.styles.text, format!("│ +{others} {noun}"))]);
+        // Other readings at the cursor, after the first: `<src> <dst> │ ...(srcs) <dir>`.
+        if let Some((alt_parts, _, _)) = said.get(1) {
+            parts.push(vec![(self.styles.text, "│".to_owned())]);
+            for alt in alt_parts {
+                let plain: String = alt.iter().map(|(_, text)| text.as_str()).collect();
+                parts.push(vec![(self.styles.text, plain)]);
+            }
+            if said.len() > 2 {
+                let more = said.len() - 2;
+                parts.push(vec![(self.styles.text, format!("│ +{more} more"))]);
+            }
         }
-        let description = (!self.noted)
+        let description = (!in_head && !self.noted)
             .then_some(description)
             .flatten()
             .and_then(|description| description.lines().next().map(str::to_owned))
             .filter(|line| !line.is_empty());
         let budget = usize::from(self.columns).saturating_sub(INDENT.len() + 1);
-        fit(parts, Some(0), description, budget, self.styles.text)
+        fit(
+            parts,
+            (!in_head).then_some(0),
+            description,
+            budget,
+            self.styles.text,
+        )
     }
 
     /// What the closure at `cursor`, an argument of `call`, is given: the columns of each row of
@@ -951,10 +1057,16 @@ fn column_name(expr: &Expression) -> Option<String> {
 /// `--color[=<when>]`, `-I<dir>`, `--files <path>...`.
 fn option_usage(flag: &FlagSpec, working_set: &StateWorkingSet) -> String {
     let spelling = flag.text();
-    // A type of its own reads as its name, which says more than what it is made of.
-    let label = |shape: &SyntaxShape| match shape {
-        SyntaxShape::TypeRef(id) => working_set.get_type_alias(*id).name.clone(),
-        shape => shape_label(shape).unwrap_or_else(|| "value".to_owned()),
+    let catalog = HighlightCatalog(working_set);
+    // Use the completion engine's shared shape formatter so TypeRef, WithCompletion, OneOf, and
+    // sequence shapes all render with their real names rather than raw internal representations.
+    let label = |shape: &SyntaxShape| {
+        let formatted = call_view::format_shape_label(&catalog, shape);
+        if formatted.is_empty() || formatted == "any" || formatted == "nothing" {
+            "value".to_owned()
+        } else {
+            formatted
+        }
     };
     let name = |hole: &Hole| {
         (hole.name.as_ref()).map_or_else(|| label(&hole.shape), |name| name.item.clone())
@@ -983,7 +1095,7 @@ fn extern_help(
     parsed: &ParsedHighlight,
     working_set: &StateWorkingSet,
     cursor: usize,
-) -> Option<CallHelp> {
+) -> Option<(CallHelp, Option<usize>)> {
     let base = parsed.global_span_offset;
     let file = Span::new(base, base + line.len());
     let (atoms, hole, typed) = match cursor::analyze(working_set, &parsed.block, file, cursor).wants
@@ -997,7 +1109,13 @@ fn extern_help(
         }
         _ => return None,
     };
-    describe_atoms(working_set, &atoms, hole, typed).filter(|help| !help.readings.is_empty())
+    let anchor = atoms
+        .get(hole)
+        .filter(|atom| !atom.span.is_empty())
+        .map(|atom| atom.span.start.saturating_sub(base));
+    let help = describe_atoms(working_set, &atoms, hole, typed)
+        .filter(|help| !help.readings.is_empty())?;
+    Some((help, anchor))
 }
 
 /// The pipeline element at `cursor` in `block`, when something is piped into it, with the text of
@@ -1980,7 +2098,10 @@ mod tests {
             ..StatusLineConfig::default()
         });
         let said = shown(&mut status_line, "[[a b]; [1 2]] | each { $in.a }");
-        assert!(!said.contains("$in:") && !said.contains("closure"), "{said}");
+        assert!(
+            !said.contains("$in:") && !said.contains("closure"),
+            "{said}"
+        );
     }
 
     /// What `status_line` comes to show for `line`, once what it runs off the paint is done.
@@ -2493,6 +2614,7 @@ mod tests {
 
     const ANNOTATE_AND_ATTACH: &str = r#"
         type target-session = string
+        type ssh-target = [ (user: string "@")? host: string ]
         # Annotate file lines with commit information
         extern "git annotate" [
             -b  # Show blank SHA-1 for boundary commits
@@ -2500,30 +2622,201 @@ mod tests {
             file: path  # The file to annotate
         ]
         # Attach to a session
+        @alias [attach a]
         extern "tmux attach-session" [
             -c: directory  # Working directory of the session
             -E  # Do not apply update-environment
             -t: target-session  # Session to attach to
+        ]
+        # Connect to remote host
+        extern ssh [
+            destination: ssh-target  # Remote destination
+        ]
+        # Copy files
+        extern mycp [
+            source: path  # Source file
+            dest: path  # Destination file
+        ]
+        # Copy multiple files into a directory
+        extern mycp [
+            -t: directory  # Target directory
+            ...sources: path  # Source files
+        ]
+        # Single-argument tool with no flags
+        extern single [
+            item: string  # The item
         ]
     "#;
 
     #[rstest]
     #[case::its_positionals_not_a_generic_rest(
         "git annotate ",
-        "(revision: string) <file>   Annotate file lines with commit information"
+        "(revision: string) <file>   The revision to annotate at"
     )]
     #[case::the_one_after("git annotate HEAD~1 ", "<file: path>   The file to annotate")]
+    #[case::on_the_head_without_trailing_space("git annotate", "(revision) <file>")]
     #[case::its_options_when_it_takes_nothing_else(
         "tmux attach-session ",
         "-c <directory> -E -t <target-session>   Attach to a session"
+    )]
+    #[case::on_flag_only_head_never_falls_back_to_external_arg(
+        "tmux attach-session",
+        "-c <directory> -E -t <target-session>"
     )]
     #[case::the_value_of_an_option(
         "tmux attach-session -t ",
         "-t <target-session>   Session to attach to"
     )]
+    #[case::via_alias("tmux attach -t ", "-t <target-session>   Session to attach to")]
+    #[case::sequence_slot_before_separator(
+        "ssh ",
+        "<destination: ssh-target>   Remote destination"
+    )]
+    #[case::sequence_slot_inside_word(
+        "ssh bob@",
+        "destination: <host: string> | \"@\"   Remote destination"
+    )]
+    #[case::alternative_reading_is_shown(
+        "mycp ",
+        "<source: path> <dest> │ ...(sources: path)   Source file"
+    )]
+    #[case::past_all_positionals_shows_remaining_options(
+        "git annotate HEAD file extra ",
+        "-b   Annotate file lines with commit information"
+    )]
+    #[case::past_all_readings_without_flags_never_falls_back_to_external_arg("single one two ", "")]
     fn an_extern_reads_as_its_readings_do(#[case] line: &str, #[case] expected: &str) {
         let mut status_line = status_line_with(ANNOTATE_AND_ATTACH, only("signature"));
-        assert_eq!(shown(&mut status_line, line), expected);
+        let said = shown(&mut status_line, line);
+        assert_eq!(said, expected, "{line}");
+        assert!(
+            !said.contains("external-argument"),
+            "never fall back to lazily projected Signature: {said}"
+        );
+    }
+
+    #[test]
+    fn wrapped_extern_reads_the_inner_command_readings() {
+        let mut status_line = status_line_with(ANNOTATE_AND_ATTACH, only("signature"));
+        let mut engine_state = (*status_line.engine_state).clone();
+        crate::completions::declared::register_shipped_wrappers(&mut engine_state);
+        status_line.engine_state = Arc::new(engine_state);
+        assert_eq!(
+            shown(&mut status_line, "sudo git annotate HEAD~1 "),
+            "<file: path>   The file to annotate"
+        );
+        assert_eq!(
+            shown(&mut status_line, "sudo FOO=1 git annotate HEAD~1 "),
+            "<file: path>   The file to annotate"
+        );
+        assert_eq!(
+            shown(&mut status_line, "env FOO=1 tmux attach-session -t "),
+            "-t <target-session>   Session to attach to"
+        );
+    }
+
+    #[test]
+    fn nested_pipeline_and_closure_status_aligns_with_the_element_it_describes() {
+        use nu_protocol::engine::PromptContents;
+
+        let mut status_line = status_line(StatusLineConfig {
+            preview: false,
+            ..StatusLineConfig::default()
+        });
+        status_line
+            .engine_state
+            .prompt_state
+            .set_contents(PromptContents {
+                left: Some("\x1b[32m~/work\x1b[0m\n".into()),
+                indicator: Some("❯ ".into()),
+                multiline: Some("::: ".into()),
+                ..Default::default()
+            });
+
+        let line = "ls | each { try { cd $in.name | cargo clean } }";
+
+        // After outer `ls | `, table columns draw at prompt (2) + col 5 = 7.
+        let after_outer_pipe = "ls | ".len();
+        let (segs, anchor) = status_line.segments(line, after_outer_pipe);
+        let text: String = segs.into_iter().map(|(_, t)| t).collect();
+        assert_eq!(text, "table<name, type, size, modified>");
+        assert_eq!(anchor, 5);
+        let drawn =
+            reedline::StatusLine::status(&mut status_line, line, after_outer_pipe, 120, false);
+        assert_eq!(
+            drawn,
+            format!("{}table<name, type, size, modified>", " ".repeat(7))
+        );
+
+        // Inside `each { `, `$in` aligns under the cursor inside the closure (col 12 -> screen col 14).
+        let in_each = "ls | each { ".len();
+        let (segs, anchor) = status_line.segments(line, in_each);
+        let text: String = segs.into_iter().map(|(_, t)| t).collect();
+        assert_eq!(text, "$in: record<name, type, size, modified>");
+        assert_eq!(anchor, in_each);
+        let drawn = reedline::StatusLine::status(&mut status_line, line, in_each, 120, false);
+        assert_eq!(
+            drawn,
+            format!(
+                "{}record<name, type, size, modified>",
+                format!("{}$in: ", " ".repeat(14))
+            )
+        );
+
+        // At end of line (after outer closing `}`), closed closure does not leak `$in:` or `<closure>`.
+        assert_eq!(shown(&mut status_line, line), "");
+
+        // Unclosed inner `cd $in.name | ` must NOT leak outer `ls`'s `table<...>`!
+        let unclosed_cd_pipe = "ls | each { try { cd $in.name | ";
+        assert_eq!(shown(&mut status_line, unclosed_cd_pipe), "");
+
+        // Nested inner `ls | ` inside `try` inside `each` aligns under the inner pipe's cursor,
+        // NOT col 2 and NOT the outer `ls`!
+        let nested_ls = "ls | each { try { ls | cargo clean } }";
+        let after_inner_pipe = "ls | each { try { ls | ".len();
+        let (segs, anchor) = status_line.segments(nested_ls, after_inner_pipe);
+        let text: String = segs.into_iter().map(|(_, t)| t).collect();
+        assert_eq!(text, "table<name, type, size, modified>");
+        assert_eq!(anchor, after_inner_pipe);
+        let drawn =
+            reedline::StatusLine::status(&mut status_line, nested_ls, after_inner_pipe, 120, false);
+        assert_eq!(
+            drawn,
+            format!(
+                "{}table<name, type, size, modified>",
+                " ".repeat(2 + after_inner_pipe)
+            )
+        );
+
+        // Unspaced pipe `ls|` anchors under `|` (col 2 -> screen col 4), not under `ls` (col 0).
+        let unspaced = "ls|";
+        let (_, anchor) = status_line.segments(unspaced, unspaced.len());
+        assert_eq!(anchor, 2);
+
+        // Unspaced call after `{`: `ls | each {try` anchors under `try` (col 11), not `{` (col 10).
+        let unspaced_call = "ls | each {try";
+        let (_, anchor) = status_line.segments(unspaced_call, unspaced_call.len());
+        assert_eq!(anchor, 11);
+
+        // Multiline buffer aligns against multiline indicator (`::: `, width 4).
+        let multiline = "ls |\n  first ";
+        let drawn =
+            reedline::StatusLine::status(&mut status_line, multiline, multiline.len(), 120, false);
+        let leading_spaces = drawn.len() - drawn.trim_start_matches(' ').len();
+        assert_eq!(leading_spaces, 4 + "  first ".len(), "{drawn:?}");
+
+        // Indicator containing a newline resets the margin to column 0 before measuring.
+        status_line
+            .engine_state
+            .prompt_state
+            .set_contents(PromptContents {
+                left: Some("~/long/path".into()),
+                indicator: Some("\n>> ".into()),
+                ..Default::default()
+            });
+        let drawn = reedline::StatusLine::status(&mut status_line, "ls | ", 5, 120, false);
+        let leading_spaces = drawn.len() - drawn.trim_start_matches(' ').len();
+        assert_eq!(leading_spaces, 3 + 5, "{drawn:?}");
     }
 
     #[test]

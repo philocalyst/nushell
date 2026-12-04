@@ -2711,17 +2711,49 @@ fn describe_call(
         if let Some(ev) = scan.at(hole, at) {
             match ev.kind {
                 Kind::Tail { slot } if !is_leader(view, value) => {
-                    if let PosShape::Single(shape) = &view.positionals[slot].shape
-                        && matches!(
-                            shape_and_completion(catalog, shape).1,
-                            Some(Completion::Delegation(Delegation::Command { .. }))
-                        )
-                        && let Some(start) = scan.tail_start()
-                        && hole > start
-                        && let Some(inner) =
-                            describe_call(catalog, atoms, start, hole, typed_in_hole, depth + 1)
-                    {
-                        return Some(inner);
+                    if let Some(start) = scan.tail_start() {
+                        match &view.positionals[slot].shape {
+                            PosShape::Single(shape)
+                                if matches!(
+                                    shape_and_completion(catalog, shape).1,
+                                    Some(Completion::Delegation(Delegation::Command { .. }))
+                                ) && hole > start =>
+                            {
+                                if let Some(inner) = describe_call(
+                                    catalog,
+                                    atoms,
+                                    start,
+                                    hole,
+                                    typed_in_hole,
+                                    depth + 1,
+                                ) {
+                                    return Some(inner);
+                                }
+                            }
+                            PosShape::Words(holes) if hole > start => {
+                                if let Some(cmd_start) = delegated_command_start_in_words(
+                                    catalog,
+                                    holes,
+                                    &view.join_keys,
+                                    &words,
+                                    start,
+                                    hole,
+                                    at,
+                                ) && hole > cmd_start
+                                    && let Some(inner) = describe_call(
+                                        catalog,
+                                        atoms,
+                                        cmd_start,
+                                        hole,
+                                        typed_in_hole,
+                                        depth + 1,
+                                    )
+                                {
+                                    return Some(inner);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Kind::Body { slot } => {
@@ -2762,6 +2794,15 @@ fn describe_call(
         .map(|(h, _)| h)
         .collect();
     readings.dedup();
+    // Prefer readings that actively expect a slot at the cursor over flag-only / exhausted ones
+    // (e.g., `extern tool [(--help | --version)]` alongside `extern tool [file: path]`), while
+    // preserving relative order among readings with active slots.
+    if readings
+        .iter()
+        .any(|r| !matches!(r.active, ActiveSlot::None))
+    {
+        readings.retain(|r| !matches!(r.active, ActiveSlot::None));
+    }
     if readings.is_empty() && !route.selectors.is_empty() {
         readings.push(ReadingHelp {
             active: ActiveSlot::Subcommand {
@@ -2841,8 +2882,8 @@ fn describe_reading(
     let value = words[hole].unwrap_or("");
     let ev = scan.at(hole, at);
 
-    let (active, remaining) = match ev.map(|e| e.kind) {
-        Some(Kind::Operand { slot }) | Some(Kind::Attached { slot }) => {
+    let (active, remaining) = match ev.map(|e| (e.kind, e.sub.clone())) {
+        Some((Kind::Operand { slot }, sub)) | Some((Kind::Attached { slot }, sub)) => {
             let opt = &view.options[slot];
             if opt.is_glued() {
                 let expected = expected_in_glued(catalog, opt, &view.join_keys, value, at);
@@ -2855,32 +2896,65 @@ fn describe_reading(
                     remaining_from(None),
                 )
             } else {
-                let shape = match &opt.flag.value {
-                    nu_protocol::FlagValue::Value(ty) | nu_protocol::FlagValue::Variadic(ty) => {
-                        format_shape_label(catalog, &ty.item)
-                    }
-                    nu_protocol::FlagValue::Words(holes) => holes
-                        .iter()
-                        .map(|h| {
-                            let n = h.name.as_ref().map_or("_", |x| x.item.as_str());
-                            format!("{n}: {}", format_shape_label(catalog, &h.shape))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    _ => String::new(),
+                let is_attached = matches!(ev.map(|e| e.kind), Some(Kind::Attached { .. }));
+                let val_text = if is_attached {
+                    value.get(sub.start..).unwrap_or("")
+                } else {
+                    value
                 };
-                (
-                    ActiveSlot::FlagValue {
-                        spelling: opt.name.clone(),
-                        shape,
-                        description: opt.description.clone(),
-                        optional_attached: opt.flag.optional_attached.is_some(),
-                    },
-                    remaining_from(None),
-                )
+                let val_at = if is_attached {
+                    at.saturating_sub(sub.start)
+                } else {
+                    at
+                };
+                let seq_expected = match &opt.flag.value {
+                    nu_protocol::FlagValue::Value(ty) | nu_protocol::FlagValue::Variadic(ty)
+                        if !val_text.is_empty() && is_sequence_shape(catalog, &ty.item) =>
+                    {
+                        let exp =
+                            expected_in_shape(catalog, &ty.item, &view.join_keys, val_text, val_at);
+                        (!exp.is_empty()).then_some(exp)
+                    }
+                    _ => None,
+                };
+                if let Some(expected) = seq_expected {
+                    (
+                        ActiveSlot::Sequence {
+                            slot_name: opt.name.clone(),
+                            expected,
+                            description: opt.description.clone(),
+                        },
+                        remaining_from(None),
+                    )
+                } else {
+                    let shape = match &opt.flag.value {
+                        nu_protocol::FlagValue::Value(ty)
+                        | nu_protocol::FlagValue::Variadic(ty) => {
+                            format_shape_label(catalog, &ty.item)
+                        }
+                        nu_protocol::FlagValue::Words(holes) => holes
+                            .iter()
+                            .map(|h| {
+                                let n = h.name.as_ref().map_or("_", |x| x.item.as_str());
+                                format!("{n}: {}", format_shape_label(catalog, &h.shape))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        _ => String::new(),
+                    };
+                    (
+                        ActiveSlot::FlagValue {
+                            spelling: opt.name.clone(),
+                            shape,
+                            description: opt.description.clone(),
+                            optional_attached: opt.flag.optional_attached.is_some(),
+                        },
+                        remaining_from(None),
+                    )
+                }
             }
         }
-        Some(Kind::Positional { slot: Some(slot) }) => {
+        Some((Kind::Positional { slot: Some(slot) }, _)) => {
             if is_leader(view, value) && scan.options_allowed_at_hole {
                 (ActiveSlot::OptionName, remaining_from(None))
             } else if !selectors.is_empty() && value.is_empty() && taken_count == 0 {
@@ -2892,15 +2966,31 @@ fn describe_reading(
                 )
             } else {
                 let pos = &view.positionals[slot];
-                let rem = if pos.kind == PosKind::Rest {
-                    Vec::new()
-                } else {
-                    remaining_from(Some(slot))
+                let rem = remaining_from(Some(slot));
+                let seq_expected = match &pos.shape {
+                    PosShape::Single(shape)
+                        if !value.is_empty() && is_sequence_shape(catalog, shape) =>
+                    {
+                        let exp = expected_in_shape(catalog, shape, &view.join_keys, value, at);
+                        (!exp.is_empty()).then_some(exp)
+                    }
+                    _ => None,
                 };
-                (ActiveSlot::Positional(summarize(pos)), rem)
+                if let Some(expected) = seq_expected {
+                    (
+                        ActiveSlot::Sequence {
+                            slot_name: pos.name.clone(),
+                            expected,
+                            description: pos.description.clone(),
+                        },
+                        rem,
+                    )
+                } else {
+                    (ActiveSlot::Positional(summarize(pos)), rem)
+                }
             }
         }
-        Some(Kind::Tail { slot }) => {
+        Some((Kind::Tail { slot }, _)) => {
             let pos = &view.positionals[slot];
             match &pos.shape {
                 PosShape::Words(holes) => {
@@ -2932,21 +3022,48 @@ fn describe_reading(
                         ))
                     ) =>
                 {
-                    (ActiveSlot::Delegated, Vec::new())
+                    if scan.tail_start().is_some_and(|start| hole > start) {
+                        (ActiveSlot::Delegated, Vec::new())
+                    } else {
+                        (ActiveSlot::Positional(summarize(pos)), Vec::new())
+                    }
+                }
+                PosShape::Single(shape)
+                    if !value.is_empty() && is_sequence_shape(catalog, shape) =>
+                {
+                    let expected = expected_in_shape(catalog, shape, &view.join_keys, value, at);
+                    if !expected.is_empty() {
+                        (
+                            ActiveSlot::Sequence {
+                                slot_name: pos.name.clone(),
+                                expected,
+                                description: pos.description.clone(),
+                            },
+                            Vec::new(),
+                        )
+                    } else {
+                        (ActiveSlot::Positional(summarize(pos)), Vec::new())
+                    }
                 }
                 _ => (ActiveSlot::Positional(summarize(pos)), Vec::new()),
             }
         }
-        Some(Kind::Body { .. }) => (ActiveSlot::Delegated, Vec::new()),
-        Some(Kind::Option { .. } | Kind::Name) => (ActiveSlot::OptionName, remaining_from(None)),
+        Some((Kind::Body { .. }, _)) => (ActiveSlot::Delegated, Vec::new()),
+        Some((Kind::Option { .. } | Kind::Name, _)) => {
+            (ActiveSlot::OptionName, remaining_from(None))
+        }
         _ => {
             if !selectors.is_empty() {
-                (
-                    ActiveSlot::Subcommand {
-                        choices: selectors.iter().map(|(s, _)| s.clone()).collect(),
-                    },
-                    remaining_from(None),
-                )
+                let choices: Vec<String> = selectors
+                    .iter()
+                    .filter(|(s, _)| value.is_empty() || s.starts_with(value))
+                    .map(|(s, _)| s.clone())
+                    .collect();
+                if !choices.is_empty() {
+                    (ActiveSlot::Subcommand { choices }, remaining_from(None))
+                } else {
+                    (ActiveSlot::None, Vec::new())
+                }
             } else {
                 (ActiveSlot::None, Vec::new())
             }
@@ -2958,6 +3075,26 @@ fn describe_reading(
         remaining,
         description: view.description.clone(),
     }
+}
+
+fn expected_in_shape(
+    catalog: &SyntaxOnlyCatalog<'_>,
+    shape: &SyntaxShape,
+    scope_keys: &[String],
+    word: &str,
+    at: usize,
+) -> Vec<String> {
+    let compiled = Compiled::for_shape(catalog, shape, None, scope_keys, true, Granularity::Chars);
+    let fits = |typed: &str, cand: &str| cand.starts_with(typed);
+    let cursor = Cursor {
+        at: word.floor_char_boundary(at.min(word.len())),
+        offset: 0,
+        fits: &fits,
+    };
+    let Ok(parse) = compiled.parse(Input::Chars(word), Some(cursor)) else {
+        return Vec::new();
+    };
+    describe_candidates(catalog, &compiled, &parse)
 }
 
 fn expected_in_glued(
@@ -2978,6 +3115,45 @@ fn expected_in_glued(
         return Vec::new();
     };
     describe_candidates(catalog, &compiled, &parse)
+}
+
+fn delegated_command_start_in_words(
+    catalog: &SyntaxOnlyCatalog<'_>,
+    holes: &[nu_protocol::Hole],
+    scope_keys: &[String],
+    words: &[Option<&str>],
+    start: usize,
+    hole: usize,
+    at: usize,
+) -> Option<usize> {
+    let tail = words.get(start..)?;
+    let rel_hole = hole.checked_sub(start)?;
+    let compiled = Compiled::for_words(catalog, holes, scope_keys, true);
+    let fits = |typed: &str, cand: &str| cand.starts_with(typed);
+    let cursor = Cursor {
+        at: rel_hole,
+        offset: at,
+        fits: &fits,
+    };
+    let parse = compiled.parse(Input::Words(tail), Some(cursor)).ok()?;
+    for cand in &parse.candidates {
+        if let Expect::Hole(hid) = cand.expect
+            && let Some(Completion::Delegation(Delegation::Command { until, .. })) =
+                shape_and_completion(catalog, &compiled.hole(hid).shape).1
+        {
+            let mut cmd_start = start + crate::values::command_start(cand, hid, rel_hole);
+            if !until.is_empty() {
+                let terms = parse_terminators(&until);
+                if let Some(ended) = (cmd_start..hole).rev().find(|&i| {
+                    words[i].is_some_and(|w| terms.iter().any(|t| t.ends(w, &words[cmd_start..i])))
+                }) {
+                    cmd_start = ended + 1;
+                }
+            }
+            return Some(cmd_start);
+        }
+    }
+    None
 }
 
 fn expected_in_words(
@@ -3015,7 +3191,10 @@ fn describe_candidates(
                 let h = compiled.hole(*hid);
                 let shape = format_shape_label(catalog, &h.shape);
                 match h.name.as_deref() {
-                    Some(name) => format!("<{name}: {shape}>"),
+                    Some(name) if name != shape && !shape.is_empty() => {
+                        format!("<{name}: {shape}>")
+                    }
+                    Some(name) => format!("<{name}>"),
                     None => format!("<{shape}>"),
                 }
             }
