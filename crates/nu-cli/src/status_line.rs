@@ -445,10 +445,17 @@ impl NuStatusLine {
             match active.positional_at(cursor).map(|arg| &arg.expr) {
                 // A keyword that is written says no more than the line does.
                 Some(Expr::Keyword(_)) => return vec![],
-                // In a closure, what it is given, which its body is written from.
-                Some(Expr::Closure(_) | Expr::Block(_)) => {
+                // In a closure, what it is given, which its body is written from; once it is
+                // closed, what comes of the call is said instead.
+                Some(Expr::Closure(_) | Expr::Block(_))
+                    if active.positional_at(cursor).is_some_and(|arg| {
+                        let closed = working_set.get_span_contents(arg.span).ends_with(b"}");
+                        !closed || cursor < arg.span.end
+                    }) =>
+                {
                     return self.given_to_closure(active.call, block, working_set);
                 }
+                Some(Expr::Closure(_) | Expr::Block(_)) => return vec![],
                 _ => {}
             }
             // Past the first of a list of them, the next is for the same as the last.
@@ -552,10 +559,12 @@ impl NuStatusLine {
                     description,
                     optional_attached,
                 } => {
+                    // The value is named by what it takes: `-t <target-session>`.
+                    let named = if shape.is_empty() { "value" } else { shape };
                     let value = if *optional_attached {
-                        format!("{spelling}[=(value)]")
+                        format!("{spelling}[=({named})]")
                     } else {
-                        format!("{spelling} <value>")
+                        format!("{spelling} <{named}>")
                     };
                     let (flag, value) = value.split_at(spelling.len());
                     let mut segments = vec![(self.styles.text, flag.to_owned())];
@@ -582,7 +591,10 @@ impl NuStatusLine {
                 // Nothing is left to write in order, so what is left are its options.
                 ActiveSlot::None | ActiveSlot::OptionName if reading.remaining.is_empty() => {
                     let Some(decl) = decl else { continue };
-                    let mut options: Vec<String> = decl.flags().map(option_usage).collect();
+                    let mut options: Vec<String> = decl
+                        .flags()
+                        .map(|flag| option_usage(flag, working_set))
+                        .collect();
                     options.dedup();
                     let options: Vec<_> = (options.into_iter())
                         .map(|usage| vec![(self.styles.text, usage)])
@@ -937,15 +949,16 @@ fn column_name(expr: &Expression) -> Option<String> {
 
 /// How an option of an `extern` reads in its usage: `-E`, `-t <target-session>`,
 /// `--color[=<when>]`, `-I<dir>`, `--files <path>...`.
-fn option_usage(flag: &FlagSpec) -> String {
+fn option_usage(flag: &FlagSpec, working_set: &StateWorkingSet) -> String {
     let spelling = flag.text();
-    let name = |hole: &Hole| {
-        (hole.name.as_ref()).map_or_else(
-            || shape_label(&hole.shape).unwrap_or_else(|| "value".to_owned()),
-            |name| name.item.clone(),
-        )
+    // A type of its own reads as its name, which says more than what it is made of.
+    let label = |shape: &SyntaxShape| match shape {
+        SyntaxShape::TypeRef(id) => working_set.get_type_alias(*id).name.clone(),
+        shape => shape_label(shape).unwrap_or_else(|| "value".to_owned()),
     };
-    let label = |shape: &SyntaxShape| shape_label(shape).unwrap_or_else(|| "value".to_owned());
+    let name = |hole: &Hole| {
+        (hole.name.as_ref()).map_or_else(|| label(&hole.shape), |name| name.item.clone())
+    };
     match &flag.value {
         FlagValue::Switch | FlagValue::Glued { .. } => spelling,
         FlagValue::Value(shape) if flag.optional_attached.is_some() => {
@@ -1960,6 +1973,16 @@ mod tests {
         assert_eq!(said, "$in: record<a, b>");
     }
 
+    #[test]
+    fn a_closed_closure_is_done_with() {
+        let mut status_line = status_line(StatusLineConfig {
+            preview: false,
+            ..StatusLineConfig::default()
+        });
+        let said = shown(&mut status_line, "[[a b]; [1 2]] | each { $in.a }");
+        assert!(!said.contains("$in:") && !said.contains("closure"), "{said}");
+    }
+
     /// What `status_line` comes to show for `line`, once what it runs off the paint is done.
     fn settled(status_line: &mut NuStatusLine, line: &str) -> String {
         (0..400)
@@ -2469,6 +2492,7 @@ mod tests {
     }
 
     const ANNOTATE_AND_ATTACH: &str = r#"
+        type target-session = string
         # Annotate file lines with commit information
         extern "git annotate" [
             -b  # Show blank SHA-1 for boundary commits
@@ -2479,7 +2503,7 @@ mod tests {
         extern "tmux attach-session" [
             -c: directory  # Working directory of the session
             -E  # Do not apply update-environment
-            -t: string  # Session to attach to
+            -t: target-session  # Session to attach to
         ]
     "#;
 
@@ -2491,11 +2515,11 @@ mod tests {
     #[case::the_one_after("git annotate HEAD~1 ", "<file: path>   The file to annotate")]
     #[case::its_options_when_it_takes_nothing_else(
         "tmux attach-session ",
-        "-c <directory> -E -t <string>   Attach to a session"
+        "-c <directory> -E -t <target-session>   Attach to a session"
     )]
     #[case::the_value_of_an_option(
         "tmux attach-session -t ",
-        "-t <value: string>   Session to attach to"
+        "-t <target-session>   Session to attach to"
     )]
     fn an_extern_reads_as_its_readings_do(#[case] line: &str, #[case] expected: &str) {
         let mut status_line = status_line_with(ANNOTATE_AND_ATTACH, only("signature"));
