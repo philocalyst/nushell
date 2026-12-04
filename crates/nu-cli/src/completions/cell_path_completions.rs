@@ -16,6 +16,7 @@ use nu_protocol::{
 use reedline::Suggestion;
 
 use super::quote::{Spelling, quote};
+use super::sources;
 
 /// The typed portion of `member` up to the cursor, and the span that portion occupies.
 fn prefix_from_path_member(member: &PathMember, cursor: usize) -> (String, Span) {
@@ -87,21 +88,40 @@ pub(crate) fn cell_path(full_cell_path: &FullCellPath, cursor: usize, ctx: &Cont
 
 /// Gives the members of `$env` after `path_members` that the shell documents, settings such as
 /// `config.completions.quick`, what its documentation says: the first line after their type in
-/// their description, for the hint line, and the rest as their preview.
+/// their description, for the hint line, and the rest as their preview, with the code that sets
+/// it. A record of settings with no documentation of its own, such as `config.history`, is
+/// described by the settings in it, and previews each with the first line of its own.
 fn documented(found: &mut [SemanticSuggestion], path_members: &[PathMember]) {
     let before: Vec<String> = path_members
         .iter()
         .map(|member| member.to_string())
         .collect();
     for member in found {
-        let path = [&before[..], std::slice::from_ref(&member.suggestion.value)]
-            .concat()
-            .join(".");
-        let Some((first, _)) = super::sources::config_doc(&path) else {
+        let name = &member.suggestion.value;
+        let path = [&before[..], std::slice::from_ref(name)].concat().join(".");
+        let span = Span::unknown();
+        if let Some((first, rest)) = sources::config_doc(&path) {
+            let ty = member.suggestion.description.take().unwrap_or_default();
+            member.suggestion.description = Some(format!("{ty} · {first}"));
+            let example = sources::config_example(&path).unwrap_or_default();
+            let doc = [rest.as_str(), example]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            member.preview = (!doc.is_empty()).then(|| Value::string(doc, span));
             continue;
-        };
-        let ty = member.suggestion.description.take().unwrap_or_default();
-        member.suggestion.description = Some(format!("{ty} · {first}"));
+        }
+        let fields = sources::config_fields(&path);
+        if fields.is_empty() {
+            continue;
+        }
+        let names: Vec<&str> = fields.iter().map(|(field, _)| *field).collect();
+        member.suggestion.description = Some(format!("record · {}", names.join(", ")));
+        let record = (fields.into_iter())
+            .map(|(field, first)| (field.to_owned(), Value::string(first, span)))
+            .collect();
+        member.preview = Some(Value::record(record, span));
     }
 }
 

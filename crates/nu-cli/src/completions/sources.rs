@@ -23,38 +23,100 @@ use crate::completions::{
 /// The field of a flag's suggestion that says what it takes, which the panel draws as a type.
 pub(crate) const TAKES: &str = "takes";
 
+/// What `config nu/env --doc` says of one `$env.*` setting or variable.
+struct ConfigDoc {
+    /// The comments above it.
+    text: String,
+    /// The code under them that sets it, which shows how it is written.
+    example: String,
+    /// Where it is in the documentation, to list the settings of a record in that order.
+    order: usize,
+}
+
 /// Documentation for each `$env.*` setting/variable parsed once from `config nu/env --doc`.
-fn config_docs_map() -> &'static HashMap<String, String> {
-    static DOCS: OnceLock<HashMap<String, String>> = OnceLock::new();
+fn config_docs_map() -> &'static HashMap<String, ConfigDoc> {
+    static DOCS: OnceLock<HashMap<String, ConfigDoc>> = OnceLock::new();
     DOCS.get_or_init(|| {
         let mut docs = HashMap::new();
         for kind in [ConfigFileKind::Config, ConfigFileKind::Env] {
             let mut comments: Vec<&str> = Vec::new();
-            for line in kind.doc().lines().map(str::trim) {
-                if let Some(comment) = line.strip_prefix('#') {
+            // The setting being documented and the code that sets it, which runs on until a
+            // blank line or a comment.
+            let mut setting: Option<(&str, String, Vec<&str>)> = None;
+            let mut finish = |setting: Option<(&str, String, Vec<&str>)>| {
+                if let Some((path, text, code)) = setting {
+                    let order = docs.len();
+                    docs.entry(path.to_owned()).or_insert_with(|| ConfigDoc {
+                        text,
+                        example: code.join("\n"),
+                        order,
+                    });
+                }
+            };
+            for line in kind.doc().lines().map(str::trim_end) {
+                let trimmed = line.trim_start();
+                if let Some(comment) = trimmed.strip_prefix('#') {
+                    finish(setting.take());
                     comments.push(comment.strip_prefix(' ').unwrap_or(comment));
                     continue;
                 }
-                let path = line
-                    .strip_prefix("$env.")
-                    .and_then(|rest| rest.split([' ', '=']).next())
-                    .filter(|path| !path.is_empty());
-                if let Some(path) = path
-                    && !comments.is_empty()
-                {
-                    docs.entry(path.to_owned())
-                        .or_insert_with(|| comments.join("\n").trim().to_owned());
+                if trimmed.is_empty() {
+                    finish(setting.take());
+                } else if let Some((_, _, code)) = &mut setting {
+                    code.push(line);
+                    continue;
+                } else if !comments.is_empty() {
+                    let path = trimmed
+                        .strip_prefix("$env.")
+                        .and_then(|rest| rest.split([' ', '=']).next())
+                        .filter(|path| !path.is_empty());
+                    if let Some(path) = path {
+                        setting = Some((path, comments.join("\n").trim().to_owned(), vec![line]));
+                    }
                 }
                 comments.clear();
             }
+            finish(setting);
         }
         docs
     })
 }
 
+/// The code `config nu/env --doc` sets the `$env.<path>` setting with.
+pub(crate) fn config_example(path: &str) -> Option<&'static str> {
+    Some(config_docs_map().get(path)?.example.as_str()).filter(|example| !example.is_empty())
+}
+
+/// The settings documented inside the record `$env.<path>`, in the order the documentation
+/// gives them, each with the first line of what it says.
+pub(crate) fn config_fields(path: &str) -> Vec<(&'static str, String)> {
+    let docs = config_docs_map();
+    let mut fields: Vec<(&str, usize)> = Vec::new();
+    for (documented, doc) in docs {
+        let Some(field) = documented
+            .strip_prefix(path)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .and_then(|rest| rest.split('.').next())
+        else {
+            continue;
+        };
+        match fields.iter_mut().find(|(name, _)| *name == field) {
+            Some((_, order)) => *order = (*order).min(doc.order),
+            None => fields.push((field, doc.order)),
+        }
+    }
+    fields.sort_by_key(|(_, order)| *order);
+    (fields.into_iter())
+        .map(|(field, _)| {
+            let first = config_doc(&format!("{path}.{field}")).map(|(first, _)| first);
+            (field, first.unwrap_or_default())
+        })
+        .collect()
+}
+
 /// First line (summary) and remaining lines (details) for a `$env.<path>` setting or variable.
 pub(crate) fn config_doc(path: &str) -> Option<(String, String)> {
-    let doc = config_docs_map().get(path)?;
+    let doc = &config_docs_map().get(path)?.text;
     let (first, rest) = doc.split_once('\n').unwrap_or((doc, ""));
     let first = match first.split_once("): ") {
         Some((named, said))
@@ -456,5 +518,32 @@ mod tests {
         assert!(rest.contains("Default: true"), "{rest}");
         assert!(config_doc("config.prompt.indicator").is_some());
         assert!(config_doc("config.no_such_setting").is_none());
+    }
+
+    #[test]
+    fn a_setting_is_shown_by_the_code_that_sets_it() {
+        assert_eq!(
+            config_example("config.completions.quick"),
+            Some("$env.config.completions.quick = true")
+        );
+        assert_eq!(
+            config_example("config.history.path"),
+            Some("$env.config.history.path = \"~/custom/my-history.txt\"")
+        );
+        assert_eq!(config_example("config.no_such_setting"), None);
+    }
+
+    #[test]
+    fn a_record_of_settings_lists_the_settings_in_it_in_their_order() {
+        let fields = config_fields("config.display_errors");
+        let names: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["exit_code", "termination_signal"]);
+        assert!(
+            fields.iter().all(|(_, first)| !first.is_empty()),
+            "{fields:?}"
+        );
+        let history = config_fields("config.history");
+        assert_eq!(history.first().map(|(name, _)| *name), Some("file_format"));
+        assert!(config_fields("config.completions.quick").is_empty());
     }
 }

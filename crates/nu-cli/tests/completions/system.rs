@@ -144,3 +144,51 @@ fn the_group_of_an_owner_follows_the_colon() {
     let found = complete(setup, "chown ");
     assert_eq!(values(&found).first(), Some(&user.as_str()));
 }
+
+/// The member of `$env` named `name` that the end of `line` is completed to.
+fn env_member(line: &str, name: &str) -> nu_cli::SemanticSuggestion {
+    let (_root, engine_state, mut stack) = new_program_engine(&[]);
+    // As the config files leave it.
+    let config = nu_protocol::IntoValue::into_value(
+        engine_state.get_config().as_ref().clone(),
+        nu_protocol::Span::unknown(),
+    );
+    stack.add_env_var("config".into(), config);
+    let found =
+        nu_cli::CompletionEngine::new(&engine_state, &stack).fetch_completions_at(line, line.len());
+    (found.into_iter())
+        .find(|found| found.suggestion.value == name)
+        .unwrap_or_else(|| panic!("{name} is offered for {line}"))
+}
+
+#[test]
+fn a_setting_previews_its_documentation_and_the_code_that_sets_it() {
+    let quick = env_member("$env.config.completions.qu", "quick");
+    let description = quick.suggestion.description.unwrap_or_default();
+    assert!(
+        description.contains("Controls auto-selection"),
+        "{description}"
+    );
+    let Some(nu_protocol::Value::String { val: preview, .. }) = quick.preview else {
+        panic!("a preview of text: {:?}", quick.preview);
+    };
+    assert!(preview.contains("Default: true"), "{preview}");
+    assert!(
+        preview.contains("$env.config.completions.quick = true"),
+        "{preview}"
+    );
+}
+
+#[test]
+fn a_record_of_settings_is_described_and_previewed_by_the_settings_in_it() {
+    let errors = env_member("$env.config.display_e", "display_errors");
+    assert_eq!(
+        errors.suggestion.description.as_deref(),
+        Some("record · exit_code, termination_signal")
+    );
+    let Some(nu_protocol::Value::Record { val: fields, .. }) = errors.preview else {
+        panic!("a preview of the settings: {:?}", errors.preview);
+    };
+    let first = fields.get("exit_code").and_then(|line| line.as_str().ok());
+    assert!(first.is_some_and(|line| !line.is_empty()), "{fields:?}");
+}
