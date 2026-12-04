@@ -2118,18 +2118,13 @@ impl<'engine> CompletionEngine<'engine> {
         } else {
             nu_completion::World::Local
         };
-        let fits = declared::fits_for(context.options);
         declared::answer_atoms_in_world(
             self.engine_state,
-            context.working_set,
-            context.stack,
-            context.buffer,
-            context.cache,
+            context,
             &world,
             atoms,
             hole,
             typed_in_hole,
-            &fits,
         )
     }
 

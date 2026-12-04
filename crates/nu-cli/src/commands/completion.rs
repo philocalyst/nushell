@@ -1,11 +1,11 @@
 //! `completion` command family: `inspect`, `why`, `preview`, `admit`,
 //! `check`, and `diff` — first-class CLI tooling for Nushell's declarative completion language.
 
-use nu_completion::{Admission, CacheEntry, Deferred, Note, Section, Verdict};
+use nu_completion::{Admission, CacheEntry, Deferred, Note, Verdict, World};
 use nu_engine::command_prelude::*;
 
 use crate::completions::{
-    declared::{Admissions, answer_line, parse_world},
+    declared::{Admissions, answer_line},
     tables::table_cache,
 };
 
@@ -55,16 +55,7 @@ impl Command for CompletionInspect {
     }
 
     fn signature(&self) -> Signature {
-        Signature::build("completion inspect")
-            .required("line", SyntaxShape::String, "Command line to inspect.")
-            .named(
-                "cursor",
-                SyntaxShape::Int,
-                "Byte offset of cursor (defaults to end of line).",
-                Some('c'),
-            )
-            .input_output_types(vec![(Type::Nothing, Type::record())])
-            .category(Category::Core)
+        line_cursor_signature(self.name(), "Command line to inspect.", Type::record())
     }
 
     fn run(
@@ -74,11 +65,7 @@ impl Command for CompletionInspect {
         call: &Call,
         _input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
-        let line: String = call.req(engine_state, stack, 0)?;
-        let cursor: usize = call
-            .get_flag::<i64>(engine_state, stack, "cursor")?
-            .map(|n| n.max(0) as usize)
-            .unwrap_or(line.len());
+        let (line, cursor) = line_and_cursor(engine_state, stack, call)?;
         let span = call.head;
 
         let Some(ans) = answer_line(engine_state, stack, &line, cursor) else {
@@ -167,16 +154,7 @@ impl Command for CompletionWhy {
     }
 
     fn signature(&self) -> Signature {
-        Signature::build("completion why")
-            .required("line", SyntaxShape::String, "Command line to explain.")
-            .named(
-                "cursor",
-                SyntaxShape::Int,
-                "Byte offset of cursor (defaults to end of line).",
-                Some('c'),
-            )
-            .input_output_types(vec![(Type::Nothing, Type::String)])
-            .category(Category::Core)
+        line_cursor_signature(self.name(), "Command line to explain.", Type::String)
     }
 
     fn run(
@@ -186,11 +164,7 @@ impl Command for CompletionWhy {
         call: &Call,
         _input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
-        let line: String = call.req(engine_state, stack, 0)?;
-        let cursor: usize = call
-            .get_flag::<i64>(engine_state, stack, "cursor")?
-            .map(|n| n.max(0) as usize)
-            .unwrap_or(line.len());
+        let (line, cursor) = line_and_cursor(engine_state, stack, call)?;
 
         let Some(ans) = answer_line(engine_state, stack, &line, cursor) else {
             return Ok(Value::string(
@@ -214,8 +188,8 @@ impl Command for CompletionWhy {
             for note in &sec.notes {
                 let _ = writeln!(out, "  note: {}", format_note(note));
             }
-            if let Some(source) = source_of(sec) {
-                let _ = writeln!(out, "  source: {source}");
+            if let Some(w) = &sec.witness {
+                let _ = writeln!(out, "  source: {} ({})", w.relation, w.status);
             }
         }
         Ok(Value::string(out.trim_end(), call.head).into_pipeline_data())
@@ -235,16 +209,7 @@ impl Command for CompletionPreview {
     }
 
     fn signature(&self) -> Signature {
-        Signature::build("completion preview")
-            .required("line", SyntaxShape::String, "Command line to preview.")
-            .named(
-                "cursor",
-                SyntaxShape::Int,
-                "Byte offset of cursor (defaults to end of line).",
-                Some('c'),
-            )
-            .input_output_types(vec![(Type::Nothing, Type::table())])
-            .category(Category::Core)
+        line_cursor_signature(self.name(), "Command line to preview.", Type::table())
     }
 
     fn run(
@@ -254,11 +219,7 @@ impl Command for CompletionPreview {
         call: &Call,
         _input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
-        let line: String = call.req(engine_state, stack, 0)?;
-        let cursor: usize = call
-            .get_flag::<i64>(engine_state, stack, "cursor")?
-            .map(|n| n.max(0) as usize)
-            .unwrap_or(line.len());
+        let (line, cursor) = line_and_cursor(engine_state, stack, call)?;
         let span = call.head;
 
         let Some(ans) = answer_line(engine_state, stack, &line, cursor) else {
@@ -333,8 +294,14 @@ impl Command for CompletionAdmit {
         let admission = if deny {
             Admission::Denied
         } else {
-            let w: Option<String> = call.opt(engine_state, stack, 1)?;
-            Admission::Known(parse_world(Some(w.unwrap_or_else(|| dest.clone()))))
+            let world = call
+                .opt::<String>(engine_state, stack, 1)?
+                .unwrap_or_else(|| dest.clone());
+            Admission::Known(if world == "local" {
+                World::Local
+            } else {
+                World::Named(world)
+            })
         };
         engine_state
             .completion
@@ -421,10 +388,29 @@ impl Command for CompletionCheck {
     }
 }
 
-/// The source a section's offers came from, and how fresh its rows are.
-fn source_of(section: &Section) -> Option<String> {
-    let witness = section.witness.as_ref()?;
-    Some(format!("{} ({})", witness.relation, witness.status))
+fn line_cursor_signature(name: &str, line_desc: &str, output: Type) -> Signature {
+    Signature::build(name)
+        .required("line", SyntaxShape::String, line_desc)
+        .named(
+            "cursor",
+            SyntaxShape::Int,
+            "Byte offset of cursor (defaults to end of line).",
+            Some('c'),
+        )
+        .input_output_types(vec![(Type::Nothing, output)])
+        .category(Category::Core)
+}
+
+fn line_and_cursor(
+    engine_state: &EngineState,
+    stack: &mut Stack,
+    call: &Call,
+) -> Result<(String, usize), ShellError> {
+    let line: String = call.req(engine_state, stack, 0)?;
+    let cursor = call
+        .get_flag::<i64>(engine_state, stack, "cursor")?
+        .map_or(line.len(), |n| n.max(0) as usize);
+    Ok((line, cursor))
 }
 
 /// How fresh a kept source is, how it refreshes, how old it is and what it watches.

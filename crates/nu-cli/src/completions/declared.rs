@@ -158,31 +158,33 @@ impl<'a> NuCatalog<'a> {
         }
     }
 
-    /// The rows of the provider `decl_id` given `params`, in `cwd`: kept ones, or a run's (see
-    /// [`tables::fetch`]). `bind` hands the run its parameters.
-    fn fetch(
+    /// Run or fetch cached rows for provider `decl_id`, binding `params` (plus optional `asked`
+    /// inputs and legacy `(buffer, pos)` positional args).
+    fn fetch_provider(
         &self,
         decl_id: DeclId,
+        key: Vec<(String, Vec<String>)>,
         params: Vec<(String, Vec<String>)>,
+        asked: Vec<(&'static str, Value)>,
+        legacy_buf: Option<String>,
         cwd: Option<PathBuf>,
-        bind: impl FnOnce(&mut ir::CallBuilder, &mut Stack, &Signature, Span) + Send + 'static,
     ) -> tables::Fetched {
-        let key = self.source_key(decl_id, params, cwd.clone());
+        let source_key = self.source_key(decl_id, key, cwd.clone());
         let refresh = tables::provider_refresh(self.working_set, decl_id, cwd.as_deref());
-        tables::fetch(self.engine_state, self.stack, key, refresh, || {
-            self.provider_run(decl_id, cwd, bind)
+        tables::fetch(self.engine_state, self.stack, source_key, refresh, || {
+            self.provider_run(decl_id, cwd, params, asked, legacy_buf)
         })
     }
 
-    /// A run of the provider `decl_id` in `cwd`, with the parameters `bind` gives it: what its
-    /// pipeline ends in, or why it failed; nothing if it is stopped.
+    /// A run of the provider `decl_id` in `cwd`: what its pipeline ends in, or why it failed;
+    /// nothing if it is stopped.
     fn provider_run(
         &self,
         decl_id: DeclId,
         cwd: Option<PathBuf>,
-        bind: impl FnOnce(&mut ir::CallBuilder, &mut Stack, &nu_protocol::Signature, Span)
-        + Send
-        + 'static,
+        params: Vec<(String, Vec<String>)>,
+        asked: Vec<(&'static str, Value)>,
+        legacy_buf: Option<String>,
     ) -> impl FnOnce(Arc<AtomicBool>, FileReads) -> Option<tables::SourceRows> + Send + 'static
     {
         let signature = self.working_set.get_decl(decl_id).signature();
@@ -220,7 +222,15 @@ impl<'a> NuCatalog<'a> {
             engine.watch_file_reads(Arc::new(move |path, deep| reads.record(path, deep)));
             let span = Span::unknown();
             let mut call = ir::Call::build(decl_id, span);
-            bind(&mut call, &mut stack, &signature, span);
+            bind_params(
+                &mut call,
+                &mut stack,
+                &signature,
+                &params,
+                &asked,
+                legacy_buf.as_deref(),
+                span,
+            );
             let value = eval_ir_call(&engine, &mut stack, call, PipelineData::empty())
                 .and_then(|out| out.into_value(span));
             if cancel.load(Ordering::Relaxed) {
@@ -234,65 +244,43 @@ impl<'a> NuCatalog<'a> {
         }
     }
 
-    /// What a provider that declares `token`, `place`, `buffer`, or a legacy unbound positional
-    /// `(context: string, position?: int)` is handed, as part of its cache key.
-    fn asked_key(
+    /// Cache key parameters for `decl_id` given `params` and `asked`, plus whether `decl_id` is
+    /// a legacy positional completer (`[context: string, position?: int]`).
+    fn provider_key(
         &self,
         decl_id: DeclId,
         params: &[(String, Vec<String>)],
         asked: &Asked<'_>,
-    ) -> Option<(String, Vec<String>)> {
-        let mut key = Vec::new();
-        let span = |key: &mut Vec<String>| {
-            key.push(format!("{}..{}", asked.span.start, asked.span.end));
-        };
-        if self.declares(decl_id, "token") {
-            key.push(asked.typed.to_owned());
-            span(&mut key);
-        }
-        if self.declares(decl_id, "place") {
-            key.extend(asked.words.iter().map(|w| (*w).to_owned()));
-            key.push(self.buffer.len().to_string());
-            span(&mut key);
-        }
-        if self.declares(decl_id, "buffer") || self.is_legacy_completer(decl_id, params) {
-            key.push(self.buffer.to_owned());
-        }
-        (!key.is_empty()).then(|| ("(asked)".to_owned(), key))
-    }
-
-    /// True when `decl_id` has a legacy positional completer signature (`[context: string, pos?: int]`)
-    /// with no provider-style flags and whose first positional is not bound by `params` or
-    /// `token`/`place`/`buffer`.
-    fn is_legacy_completer(&self, decl_id: DeclId, params: &[(String, Vec<String>)]) -> bool {
+    ) -> (Vec<(String, Vec<String>)>, bool) {
         let sig = self.working_set.get_decl_signature_shared(decl_id);
-        // Providers with flags (`--staged`, `--profile`, ...) bind by name, never legacy context.
-        if sig.named.iter().any(|f| f.long != "help") {
-            return false;
+        let legacy = is_legacy_completer(&sig, params);
+        let declares = |name: &str| {
+            (sig.required_positional.iter())
+                .chain(&sig.optional_positional)
+                .any(|p| p.name == name)
+                || sig.named.iter().any(|f| f.long == name)
+        };
+        let mut asked_vals = Vec::new();
+        let push_span = |vals: &mut Vec<String>| {
+            vals.push(format!("{}..{}", asked.span.start, asked.span.end));
+        };
+        if declares("token") {
+            asked_vals.push(asked.typed.to_owned());
+            push_span(&mut asked_vals);
         }
-        let first = sig.required_positional.first().or_else(|| {
-            sig.optional_positional
-                .first()
-                .filter(|p| matches!(p.name.as_str(), "context" | "spans"))
-        });
-        let Some(p0) = first else { return false };
-        if matches!(p0.name.as_str(), "token" | "place" | "buffer") {
-            return false;
+        if declares("place") {
+            asked_vals.extend(asked.words.iter().map(|w| (*w).to_owned()));
+            asked_vals.push(self.buffer.len().to_string());
+            push_span(&mut asked_vals);
         }
-        if params.iter().any(|(k, v)| k == &p0.name && !v.is_empty()) {
-            return false;
+        if declares("buffer") || legacy {
+            asked_vals.push(self.buffer.to_owned());
         }
-        matches!(p0.shape, SyntaxShape::String | SyntaxShape::Any)
-            && sig.required_positional.len() <= 2
-    }
-
-    /// Whether the provider `decl_id` declares a parameter (positional or flag) `name`.
-    fn declares(&self, decl_id: DeclId, name: &str) -> bool {
-        let signature = self.working_set.get_decl_signature_shared(decl_id);
-        (signature.required_positional.iter())
-            .chain(&signature.optional_positional)
-            .any(|p| p.name == name)
-            || signature.named.iter().any(|f| f.long == name)
+        let mut key = params.to_vec();
+        if !asked_vals.is_empty() {
+            key.push(("(asked)".to_owned(), asked_vals));
+        }
+        (key, legacy)
     }
 
     /// The catalog, handing providers that declare `buffer` the commandline up to the cursor.
@@ -318,6 +306,24 @@ impl<'a> NuCatalog<'a> {
         let stem = head_stem(bare);
         has_user(bare) || (stem != bare && has_user(stem))
     }
+}
+
+/// True when `sig` is a legacy positional completer (`[context: string, pos?: int]`) with no
+/// provider-style flags and whose first positional is not bound by `params` or `token`/`place`/`buffer`.
+fn is_legacy_completer(sig: &Signature, params: &[(String, Vec<String>)]) -> bool {
+    if sig.named.iter().any(|f| f.long != "help") {
+        return false;
+    }
+    let first = sig.required_positional.first().or_else(|| {
+        sig.optional_positional
+            .first()
+            .filter(|p| matches!(p.name.as_str(), "context" | "spans"))
+    });
+    let Some(p0) = first else { return false };
+    !matches!(p0.name.as_str(), "token" | "place" | "buffer")
+        && !params.iter().any(|(k, v)| k == &p0.name && !v.is_empty())
+        && matches!(p0.shape, SyntaxShape::String | SyntaxShape::Any)
+        && sig.required_positional.len() <= 2
 }
 
 impl Catalog for NuCatalog<'_> {
@@ -350,27 +356,14 @@ impl Catalog for NuCatalog<'_> {
         params: &[(String, Vec<String>)],
         asked: &Asked<'_>,
     ) -> Option<Provided> {
-        let legacy = self.is_legacy_completer(decl_id, params);
-        let mut key = params.to_vec();
-        key.extend(self.asked_key(decl_id, params, asked));
-        let params = params.to_vec();
-        let inputs_asked = asked_inputs(asked, self.buffer);
-        let legacy_buf = legacy.then(|| self.buffer.to_owned());
-        let fetched = self.fetch(
+        let (key, legacy) = self.provider_key(decl_id, params, asked);
+        let fetched = self.fetch_provider(
             decl_id,
             key,
+            params.to_vec(),
+            asked_inputs(asked, self.buffer),
+            legacy.then(|| self.buffer.to_owned()),
             self.cwd_for(asked),
-            move |call, stack, sig, span| {
-                bind_params(
-                    call,
-                    stack,
-                    sig,
-                    &params,
-                    &inputs_asked,
-                    legacy_buf.as_deref(),
-                    span,
-                )
-            },
         );
         let table = match fetched.rows {
             Some(Ok(value)) => table_of_answer(&value)?,
@@ -390,8 +383,7 @@ impl Catalog for NuCatalog<'_> {
         params: &[(String, Vec<String>)],
         asked: &Asked<'_>,
     ) -> bool {
-        let mut key = params.to_vec();
-        key.extend(self.asked_key(decl_id, params, asked));
+        let (key, _) = self.provider_key(decl_id, params, asked);
         let source_key = self.source_key(decl_id, key, self.cwd_for(asked));
         matches!(
             tables::table_cache(self.engine_state).peek(&source_key),
@@ -404,13 +396,16 @@ impl Catalog for NuCatalog<'_> {
     /// (or a record by name) from which the word's row is taken.
     fn expand(&self, provider: DeclId, word: &str) -> Option<Vec<String>> {
         let params = vec![("word".to_owned(), vec![word.to_owned()])];
-        let key = params.clone();
-        let cwd = self.cwd_for(&Asked::default());
-        let fetched = self.fetch(provider, key, cwd, move |call, stack, signature, span| {
-            bind_params(call, stack, signature, &params, &[], None, span)
-        });
+        let fetched = self.fetch_provider(
+            provider,
+            params.clone(),
+            params,
+            Vec::new(),
+            None,
+            self.cwd_for(&Asked::default()),
+        );
         let value = fetched.rows?.ok()?;
-        expansion_of(Value::clone(&value), word)
+        expansion_of(&value, word)
     }
 
     /// `@expand`: list all expandable alias names and descriptions for dispatch completion (Gap 8).
@@ -422,19 +417,18 @@ impl Catalog for NuCatalog<'_> {
         {
             return Vec::new();
         }
-        let cwd = self.cwd_for(&Asked::default());
-        let fetched = self.fetch(
+        let fetched = self.fetch_provider(
             provider,
             Vec::new(),
-            cwd,
-            move |call, stack, signature, span| {
-                bind_params(call, stack, signature, &[], &[], None, span)
-            },
+            Vec::new(),
+            Vec::new(),
+            None,
+            self.cwd_for(&Asked::default()),
         );
-        let Some(Ok(value)) = fetched.rows else {
-            return Vec::new();
-        };
-        expand_names_of(&value)
+        match fetched.rows {
+            Some(Ok(value)) => expand_names_of(&value),
+            _ => Vec::new(),
+        }
     }
 
     /// The rows kept fresh for `decl_id` asked with no parameters in `cwd` (the call's `-C`
@@ -670,29 +664,34 @@ fn table_of_answer(value: &Value) -> Option<Table> {
     }
 }
 
+fn expand_columns(table: &Table) -> (&str, Option<&str>) {
+    match table.columns() {
+        [first, second, ..] if table.column("name").is_none() => {
+            (first.as_str(), Some(second.as_str()))
+        }
+        _ => ("name", table.column("expansion").map(|_| "expansion")),
+    }
+}
+
 /// The words `word` stands for, by what an expanding provider answered.
-fn expansion_of(value: Value, word: &str) -> Option<Vec<String>> {
-    let words =
-        |text: &str| -> Vec<String> { text.split_whitespace().map(str::to_owned).collect() };
+fn expansion_of(value: &Value, word: &str) -> Option<Vec<String>> {
+    let words = |text: &str| text.split_whitespace().map(str::to_owned).collect();
     match value {
-        Value::String { val, .. } => Some(words(&val)),
+        Value::String { val, .. } => Some(words(val)),
         Value::Record { val, .. } => Some(words(&val.get(word)?.coerce_str().ok()?)),
         Value::List { vals, .. } if vals.iter().all(|v| matches!(v, Value::String { .. })) => Some(
             vals.iter()
-                .filter_map(|v| v.coerce_str().ok())
-                .map(|s| s.into_owned())
+                .filter_map(|v| v.coerce_str().ok().map(|s| s.into_owned()))
                 .collect(),
         ),
         value => {
-            let table = Table::from_value(&value)?;
-            let (name, expansion) = match table.columns() {
-                [first, second, ..] if table.column("name").is_none() => {
-                    (first.clone(), second.clone())
-                }
-                _ => ("name".to_owned(), "expansion".to_owned()),
-            };
-            let row = (table.rows().iter()).find(|row| table.cell(row, &name) == Some(word))?;
-            Some(words(table.cell(row, &expansion)?))
+            let table = Table::from_value(value)?;
+            let (name, exp) = expand_columns(&table);
+            let row = table
+                .rows()
+                .iter()
+                .find(|row| table.cell(row, name) == Some(word))?;
+            Some(words(table.cell(row, exp?)?))
         }
     }
 }
@@ -708,38 +707,25 @@ fn expand_names_of(value: &Value) -> Vec<(String, Option<String>)> {
             let Some(table) = Table::from_value(other) else {
                 return Vec::new();
             };
-            let (name_col, exp_col) = match table.columns() {
-                [first, second, ..] if table.column("name").is_none() => {
-                    (first.as_str(), Some(second.as_str()))
-                }
-                _ => ("name", table.column("expansion").map(|_| "expansion")),
-            };
+            let (name_col, exp_col) = expand_columns(&table);
             if table.column(name_col).is_none() {
                 return Vec::new();
             }
-            let has_desc = table.column("description").is_some();
             table
                 .rows()
                 .iter()
                 .filter_map(|row| {
-                    let name = table.cell(row, name_col)?;
-                    if name.is_empty() {
-                        return None;
-                    }
-                    let desc = if has_desc {
-                        table
-                            .cell(row, "description")
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    } else {
-                        None
-                    }
-                    .or_else(|| {
-                        exp_col
-                            .and_then(|c| table.cell(row, c))
-                            .filter(|s| !s.is_empty())
-                            .map(|e| format!("alias for `{e}`"))
-                    });
+                    let name = table.cell(row, name_col).filter(|s| !s.is_empty())?;
+                    let desc = table
+                        .cell(row, "description")
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            exp_col
+                                .and_then(|c| table.cell(row, c))
+                                .filter(|s| !s.is_empty())
+                                .map(|e| format!("alias for `{e}`"))
+                        });
                     Some((name.to_owned(), desc))
                 })
                 .collect()
@@ -807,32 +793,37 @@ fn answer_line_now(
 }
 
 /// Answer an already-parsed external or wrapper call in `world`, returning `(answer, is_user_spec)`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn answer_atoms_in_world(
     engine_state: &EngineState,
-    working_set: &StateWorkingSet,
-    stack: &Stack,
-    buffer: &str,
-    cache: &CacheView,
+    context: &crate::completions::Context,
     world: &World,
     atoms: &[Atom<'_>],
     hole: usize,
     typed_in_hole: usize,
-    fits: &dyn Fn(&str, &str) -> bool,
 ) -> Option<(Answer, bool)> {
     let head_name = atoms.first().and_then(|a| a.text)?;
-    let catalog = NuCatalog::new(engine_state, working_set, stack)
-        .with_buffer(buffer)
-        .with_cache(cache);
+    let catalog = NuCatalog::new(engine_state, context.working_set, context.stack)
+        .with_buffer(context.buffer)
+        .with_cache(context.cache);
     if !catalog.has_command(head_name) {
         return None;
     }
     let is_user = catalog.is_user_command(head_name);
+    let fits = |typed: &str, cand: &str| {
+        typed.is_empty()
+            || crate::completions::completion_options::NuMatcher::<()>::new(
+                typed,
+                context.options,
+                false,
+            )
+            .check_match(cand)
+            .is_some()
+    };
     let answer = Router {
         catalog: &catalog,
         world,
     }
-    .answer(atoms, hole, typed_in_hole, fits);
+    .answer(atoms, hole, typed_in_hole, &fits);
     Some((answer, is_user))
 }
 
@@ -845,15 +836,6 @@ pub(crate) fn has_delegation(answer: &Answer) -> bool {
                 nu_completion::Verdict::Deferred(nu_completion::Deferred::CommandLine { .. })
             )
     })
-}
-
-/// Helper to parse an optional `--world` flag into a [`World`].
-pub(crate) fn parse_world(name: Option<String>) -> World {
-    match name {
-        None => World::Local,
-        Some(s) if s == "local" => World::Local,
-        Some(s) => World::Named(s),
-    }
 }
 
 /// The worlds remote destinations were admitted as in this session (`completion admit`).
@@ -875,18 +857,9 @@ impl Admissions {
     }
 }
 
-/// Candidate matcher closure for `Router::answer` aligned with `options` (supporting prefix,
-/// fuzzy, quote-stripping, and 1-edit typo matching so `NuCompleter`'s ranker sees every match).
-pub(crate) fn fits_for(
-    options: &crate::completions::CompletionOptions,
-) -> impl Fn(&str, &str) -> bool + '_ {
-    move |typed, cand| {
-        if typed.is_empty() {
-            return true;
-        }
-        crate::completions::completion_options::NuMatcher::<()>::new(typed, options, false)
-            .check_match(cand)
-            .is_some()
+fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
+    if !list.contains(&item) {
+        list.push(item);
     }
 }
 
@@ -923,37 +896,24 @@ pub(crate) fn suggestions_from_answer(
         raw_typed.len() > 1 && raw_typed.starts_with('-') && !raw_typed.starts_with("--");
 
     let mut out = Vec::new();
-    let mut deferred_command_lines: Vec<(usize, usize, bool)> = Vec::new();
-    let mut deferred_paths: Vec<(bool, std::ops::Range<usize>, Option<String>)> = Vec::new();
-    let mut deferred_custom: Vec<DeclId> = Vec::new();
-    let mut pre_filtered_items: Vec<SemanticSuggestion> = Vec::new();
+    let mut deferred_command_lines = Vec::new();
+    let mut deferred_paths = Vec::new();
+    let mut deferred_custom = Vec::new();
+    let mut pre_filtered_items = Vec::new();
     let mut grouped_ranked: BTreeMap<(usize, usize), Vec<(String, SemanticSuggestion)>> =
         BTreeMap::new();
-    let mut seen_keys: std::collections::HashSet<(String, usize, usize)> =
-        std::collections::HashSet::new();
+    let mut seen_keys = std::collections::HashSet::new();
 
     for sec in &answer.sections {
         match &sec.verdict {
-            Verdict::Deferred(Deferred::CommandLine {
-                from_atom,
-                byte_start,
-            }) => {
-                let is_env = sec.owner.key.first().map(String::as_str) == Some("env");
-                let entry = (*from_atom, *byte_start, is_env);
-                if !deferred_command_lines.contains(&entry) {
-                    deferred_command_lines.push(entry);
-                }
+            Verdict::Deferred(Deferred::CommandLine { byte_start, .. }) => {
+                push_unique(&mut deferred_command_lines, *byte_start);
             }
             Verdict::Deferred(Deferred::Paths { dirs, replace, cwd }) => {
-                let entry = (*dirs, replace.clone(), cwd.clone());
-                if !deferred_paths.contains(&entry) {
-                    deferred_paths.push(entry);
-                }
+                push_unique(&mut deferred_paths, (*dirs, replace.clone(), cwd.clone()));
             }
             Verdict::Deferred(Deferred::Custom(decl_id)) => {
-                if !deferred_custom.contains(decl_id) {
-                    deferred_custom.push(*decl_id);
-                }
+                push_unique(&mut deferred_custom, *decl_id);
             }
             Verdict::Deferred(Deferred::Fallback) => {}
             _ => {
@@ -961,16 +921,17 @@ pub(crate) fn suggestions_from_answer(
                     if offer.short_of_long && !short_typed {
                         continue;
                     }
+                    let offer_span = reedline::Span::new(offer.replace.start, offer.replace.end);
                     let (value, display_override, span, match_text) = if offer.raw_custom {
                         let span = if offer.replace.start <= token_span.start + 1 {
                             token_span
                         } else {
-                            reedline::Span::new(offer.replace.start, offer.replace.end)
+                            offer_span
                         };
                         (offer.value.clone(), None, span, offer.value.clone())
                     } else {
-                        let span = reedline::Span::new(offer.replace.start, offer.replace.end);
-                        let match_text = if span == token_span && offer.value != offer.insert {
+                        let match_text = if offer_span == token_span && offer.value != offer.insert
+                        {
                             offer.insert.clone()
                         } else {
                             offer.value.clone()
@@ -978,7 +939,7 @@ pub(crate) fn suggestions_from_answer(
                         (
                             offer.insert.clone(),
                             (offer.value != offer.insert).then(|| offer.value.clone()),
-                            span,
+                            offer_span,
                             match_text,
                         )
                     };
@@ -1039,30 +1000,25 @@ pub(crate) fn suggestions_from_answer(
         let mut candidates = Candidates::default();
         if start != token_span.start || end != token_span.end {
             let sub_end = cursor_rel.clamp(start, end);
-            let sub_needle = context.buffer.get(start..sub_end).unwrap_or("");
-            candidates.needle = Some(sub_needle.to_owned());
+            candidates.needle = Some(context.buffer.get(start..sub_end).unwrap_or("").to_owned());
         }
         for (match_text, item) in items {
             candidates.push_as(match_text, item);
         }
         out.extend(candidates.suggestions(context));
     }
-    let mut offered_env_assignments = false;
-    for sec in &answer.sections {
-        if !offered_env_assignments
-            && sec.delegated
-            && sec.owner.key.first().map(String::as_str) == Some("env")
-        {
-            offered_env_assignments = true;
-            out.extend(ask([Source::System(System::EnvAssignments)], context));
-        }
+    // `env` takes `NAME=value` assignments right where the wrapped command may start.
+    if answer.sections.iter().any(|sec| {
+        sec.owner.key.first().map(String::as_str) == Some("env")
+            && (sec.delegated
+                || matches!(
+                    sec.verdict,
+                    Verdict::Deferred(Deferred::CommandLine { from_atom, .. }) if from_atom == hole
+                ))
+    }) {
+        out.extend(ask([Source::System(System::EnvAssignments)], context));
     }
-    for (from_atom, byte_start, is_env) in deferred_command_lines {
-        // `env` takes `NAME=value` assignments right where the wrapped command may start.
-        if !offered_env_assignments && is_env && from_atom == hole {
-            offered_env_assignments = true;
-            out.extend(ask([Source::System(System::EnvAssignments)], context));
-        }
+    for byte_start in deferred_command_lines {
         if let Some(delegated) =
             delegation::complete(context, byte_start, delegation::Sources::default())
         {
@@ -1086,36 +1042,32 @@ pub(crate) fn suggestions_from_answer(
     }
     for (directories, replace, cwd_override) in deferred_paths {
         // Narrow token span when completing an attached or mid-word path (`--file=pa`,
-        // `container:pa`, `./pa:/dest` -> replace the path hole's range only; Gap K).
+        // `container:pa`, `./pa:/dest` -> replace the path hole's range only).
         let target_span = Span::new(
             context.offset + replace.start,
             (context.offset + replace.end).max(context.offset + replace.start),
         );
-        let narrowed = if target_span != context.span {
+        let mut target = if target_span != context.span {
             context.token(target_span)
         } else {
             *context
         };
+        let mut rebased_stack;
         if let Some(dir) = cwd_override
-            && let Ok(base) = narrowed
-                .working_set
-                .permanent_state
-                .cwd(Some(narrowed.stack))
+            && let Ok(base) = target.working_set.permanent_state.cwd(Some(target.stack))
         {
-            let target = nu_path::expand_path_with(dir, base, true);
-            let mut stack = narrowed.stack.clone();
-            stack.add_env_var(
+            let expanded = nu_path::expand_path_with(dir, base, true);
+            rebased_stack = target.stack.clone();
+            rebased_stack.add_env_var(
                 "PWD".to_owned(),
-                Value::string(target.to_string_lossy().into_owned(), Span::unknown()),
+                Value::string(expanded.to_string_lossy().into_owned(), Span::unknown()),
             );
-            let rebased = Context {
-                stack: &stack,
-                ..narrowed
+            target = Context {
+                stack: &rebased_stack,
+                ..target
             };
-            out.extend(ask([Source::Paths { directories }], &rebased));
-        } else {
-            out.extend(ask([Source::Paths { directories }], &narrowed));
         }
+        out.extend(ask([Source::Paths { directories }], &target));
     }
     Some(out)
 }
