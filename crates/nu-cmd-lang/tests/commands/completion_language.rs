@@ -734,27 +734,24 @@ fn joined_columns_agree_with_their_holes() {
     assert!(errors(source).is_empty());
 }
 
+/// A provider's required parameters must be bound by the declarations that use it; optional
+/// ones (flags, `name?`, rests) may stay unbound.
 #[test]
-fn provider_parameters_must_be_bound() {
-    let provider = "def clusters [--profile: string, --region: string] { [] }\n";
+fn required_provider_parameters_must_be_bound() {
+    let provider =
+        "def clusters [workspace: string, file?: path, --profile: string, ...more] { [] }\n";
     let errors_of = |body: &str| errors(&format!("{provider}{body}"));
     let reported = errors_of(
         "extern databricks [--profile(-p): string]
         extern \"databricks clusters start\" [id: string@clusters.id]",
     );
-    assert!(has_error(
-        &reported,
-        "nu::parser::unbound_provider_parameter"
-    ));
     assert!(
-        reported
-            .iter()
-            .all(|error| !error.to_string().contains("`profile`")),
-        "--profile is bound by the parent: {reported:#?}"
+        matches!(reported.as_slice(), [ParseError::UnboundProviderParameter { param, .. }] if param == "workspace"),
+        "{reported:#?}"
     );
     assert!(
         errors_of(
-            "extern databricks [--profile(-p): string, --region: string]
+            "extern databricks [--workspace(-w): string]
         extern \"databricks clusters start\" [id: string@clusters.id]",
         )
         .is_empty()
@@ -1004,12 +1001,12 @@ fn no_false_diagnostics_for_bound_parameters_and_routes() {
     assert!(matches!(&meta(&foo).route[0], RoutePart::Word(word) if word.item == "/usr/bin/foo"));
 
     let reported = errors(
-        "def tmux-panes [-L: string] { [] }
+        "def tmux-panes [socket: string] { [] }
         extern tmux []
         extern \"tmux select-pane\" [-t: string@tmux-panes.pane]",
     );
     assert!(
-        matches!(reported.as_slice(), [ParseError::UnboundProviderParameter { param, .. }] if param == "L"),
+        matches!(reported.as_slice(), [ParseError::UnboundProviderParameter { param, .. }] if param == "socket"),
         "{reported:#?}"
     );
 }
@@ -1127,7 +1124,7 @@ fn unclosed_brackets_are_read_to_the_end() {
 }
 
 /// A bare `@provider` in an extern written in the completion language, and a provider inside a
-/// type the extern names, must have every parameter bound; a classic extern's `@completer` is
+/// type the extern names, must have every required parameter bound; a classic extern's `@completer` is
 /// handed the line instead.
 #[test]
 fn bare_providers_and_providers_in_types_are_bound() {
@@ -1135,7 +1132,7 @@ fn bare_providers_and_providers_in_types_are_bound() {
         |source: &str| has_error(&errors(source), "nu::parser::unbound_provider_parameter");
     let providers = "
         def comp [context: string] { [] }
-        def panes [--socket: string] { [] }
+        def panes [socket: string] { [] }
         type target = [session: string@panes.session]
     ";
     assert!(unbound(&format!(

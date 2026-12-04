@@ -341,18 +341,13 @@ pub(crate) fn check_declaration(
         for (decl_id, span) in providers {
             let decl = working_set.get_decl(decl_id);
             let signature = decl.signature();
-            // Each parameter with the names it may be bound by.
-            let parameters = signature
-                .required_positional
-                .iter()
-                .chain(&signature.optional_positional)
-                .chain(&signature.rest_positional)
+            // Each parameter the provider requires, with the names it may be bound by; an
+            // optional one (`file?`, a flag, a rest) may stay unbound.
+            let parameters = (signature.required_positional.iter())
                 .map(|positional| (positional.name.clone(), vec![positional.name.clone()]))
                 .chain(
-                    signature
-                        .named
-                        .iter()
-                        .filter(|flag| flag.long != "help")
+                    (signature.named.iter())
+                        .filter(|flag| flag.required)
                         .map(|flag| (flag_name(flag), flag_names(flag).collect())),
                 );
             for (param, names) in parameters {
