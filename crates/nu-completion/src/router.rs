@@ -6,9 +6,9 @@
 
 use crate::{
     call_view::{
-        CallView, OptionArity, OptionView, PosKind, PosShape, RuleKind, RuleView,
+        CallView, FormPart, OptionArity, OptionView, PosKind, PosShape, RuleKind, RuleView,
         effective_placeholder, format_shape_label, is_sequence_shape, list_words,
-        parse_terminators, shape_and_completion,
+        parse_terminators, shape_and_completion, word_form,
     },
     earley::{Compiled, Cursor, Expect, Granularity, Input},
     scan::{
@@ -537,6 +537,8 @@ pub enum ActiveSlot {
     Sequence {
         slot_name: String,
         expected: Vec<String>,
+        /// How the whole word is written, when its shape is a sequence of its own.
+        form: Vec<FormPart>,
         description: Option<String>,
     },
     /// Cursor is among the arguments of the command run by a body such as `-exec`, which ends
@@ -2964,37 +2966,43 @@ fn describe_reading(
             description: p.description.clone(),
         }
     };
-    let seq_slot = |slot_name: &str, expected: Vec<String>, description: &Option<String>| {
+    let seq_slot = |slot_name: &str,
+                    expected: Vec<String>,
+                    form: Vec<FormPart>,
+                    description: &Option<String>| {
         ActiveSlot::Sequence {
             slot_name: slot_name.to_owned(),
             expected,
+            form,
             description: description.clone(),
         }
     };
-    let seq_for_shape = |shape: &SyntaxShape, word: &str, cursor: usize| -> Option<Vec<String>> {
-        if word.is_empty() || !is_sequence_shape(catalog, shape) {
-            return None;
-        }
-        let compiled = Compiled::for_shape(
-            catalog,
-            shape,
-            None,
-            &view.join_keys,
-            true,
-            Granularity::Chars,
-        );
-        let exp = expected_in_parse(
-            catalog,
-            &compiled,
-            Input::Chars(word),
-            typed_prefix(word, cursor).len(),
-            0,
-        );
-        (!exp.is_empty()).then_some(exp)
-    };
+    let seq_for_shape =
+        |shape: &SyntaxShape, word: &str, cursor: usize| -> Option<(Vec<String>, Vec<FormPart>)> {
+            if word.is_empty() || !is_sequence_shape(catalog, shape) {
+                return None;
+            }
+            let compiled = Compiled::for_shape(
+                catalog,
+                shape,
+                None,
+                &view.join_keys,
+                true,
+                Granularity::Chars,
+            );
+            let exp = expected_in_parse(
+                catalog,
+                &compiled,
+                Input::Chars(word),
+                typed_prefix(word, cursor).len(),
+                0,
+            );
+            let form = word_form(catalog, shape).unwrap_or_default();
+            (!exp.is_empty()).then_some((exp, form))
+        };
     let describe_pos = |pos: &crate::call_view::PositionalView, value: &str| match &pos.shape {
-        PosShape::Single(shape) if let Some(exp) = seq_for_shape(shape, value, at) => {
-            seq_slot(&pos.name, exp, &pos.description)
+        PosShape::Single(shape) if let Some((exp, form)) = seq_for_shape(shape, value, at) => {
+            seq_slot(&pos.name, exp, form, &pos.description)
         }
         _ => ActiveSlot::Positional(summarize(pos)),
     };
@@ -3035,12 +3043,12 @@ fn describe_reading(
                     typed_prefix(value, at).len(),
                     0,
                 );
-                seq_slot(&opt.name, exp, &opt.description)
-            } else if let Some(exp) = opt
+                seq_slot(&opt.name, exp, Vec::new(), &opt.description)
+            } else if let Some((exp, form)) = opt
                 .value_shape()
                 .and_then(|s| seq_for_shape(s, val_text, val_at))
             {
-                seq_slot(&opt.name, exp, &opt.description)
+                seq_slot(&opt.name, exp, form, &opt.description)
             } else {
                 let shape = match &opt.flag.value {
                     nu_protocol::FlagValue::Value(ty) | nu_protocol::FlagValue::Variadic(ty) => {
@@ -3068,12 +3076,17 @@ fn describe_reading(
         Some((Kind::Positional { slot: Some(slot) }, _)) => {
             if is_leader(view, value) && scan.options_allowed_at_hole {
                 (ActiveSlot::OptionName, remaining_from(None))
-            } else if !selectors.is_empty() && value.is_empty() && taken_count == 0 {
+            } else if taken_count == 0
+                // A word on its way to a subcommand is choosing one, as an empty word is.
+                && selectors.iter().any(|(selector, _)| selector.starts_with(value))
+            {
+                // What follows is the subcommand's to say, not the slots of this reading, which
+                // a subcommand replaces.
                 (
                     ActiveSlot::Subcommand {
                         choices: selectors.iter().map(|(s, _)| s.clone()).collect(),
                     },
-                    remaining_from(Some(slot)),
+                    Vec::new(),
                 )
             } else {
                 (
@@ -3095,7 +3108,7 @@ fn describe_reading(
                         hole - start,
                         at,
                     );
-                    seq_slot(&pos.name, exp, &pos.description)
+                    seq_slot(&pos.name, exp, Vec::new(), &pos.description)
                 }
                 PosShape::Single(shape)
                     if matches!(
@@ -3261,6 +3274,7 @@ fn describe_delegated_body(
             readings: vec![reading_of(ActiveSlot::Sequence {
                 slot_name: body.slot_name,
                 expected: vec!["<command>".to_owned()],
+                form: Vec::new(),
                 description: body.description,
             })],
         };

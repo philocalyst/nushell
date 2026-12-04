@@ -1004,6 +1004,82 @@ pub fn shape_join_keys(shape: &SyntaxShape) -> Vec<String> {
     keys
 }
 
+/// One piece of how a word with a grammar is written: text written as is, or a hole, by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormPart {
+    pub text: String,
+    /// The hole this piece names, when it names one.
+    pub hole: Option<String>,
+}
+
+/// How a word with a grammar is written, its holes named and what is optional bracketed:
+/// `[<user>@]<host>[:<port>]`. The `@` and `:` are part of the word, not choices beside its
+/// holes. None for a shape that is not a sequence of its own.
+pub fn word_form(catalog: &dyn Catalog, shape: &SyntaxShape) -> Option<Vec<FormPart>> {
+    match shape.strip_completion() {
+        SyntaxShape::Sequence(sequence) => {
+            let mut form = Vec::new();
+            sequence_form(catalog, sequence, &mut form);
+            Some(form)
+        }
+        SyntaxShape::TypeRef(id) => {
+            let (_, resolved) = catalog.resolve_type(*id)?;
+            // An alias of an alias is not followed further, so a cycle ends.
+            matches!(resolved.strip_completion(), SyntaxShape::Sequence(_))
+                .then(|| word_form(catalog, &resolved))
+                .flatten()
+        }
+        _ => None,
+    }
+}
+
+fn sequence_form(
+    catalog: &dyn Catalog,
+    sequence: &nu_protocol::Sequence,
+    form: &mut Vec<FormPart>,
+) {
+    let text = |text: &str| FormPart {
+        text: text.to_owned(),
+        hole: None,
+    };
+    for (at, branch) in sequence.branches.iter().enumerate() {
+        if at > 0 {
+            form.push(text("|"));
+        }
+        for element in &branch.elements {
+            match &element.kind {
+                ElementKind::Literal(literal) => form.push(text(literal)),
+                ElementKind::Hole(hole) => {
+                    let name = (hole.name.as_ref()).map_or_else(
+                        || format_shape_label(catalog, &hole.shape),
+                        |name| name.item.clone(),
+                    );
+                    form.push(FormPart {
+                        text: format!("<{name}>"),
+                        hole: Some(name),
+                    });
+                }
+                ElementKind::Group(group) => {
+                    let (open, close) = match group.repeat {
+                        Repeat::Once if group.body.branches.len() > 1 => ("(", ")"),
+                        Repeat::Once => ("", ""),
+                        Repeat::Optional => ("[", "]"),
+                        Repeat::ZeroOrMore => ("[", "]…"),
+                        Repeat::OneOrMore => ("(", ")…"),
+                    };
+                    form.push(text(open));
+                    sequence_form(catalog, &group.body, form);
+                    form.push(text(close));
+                }
+                ElementKind::BackRef(name) => form.push(text(&format!("${}", name.item))),
+                ElementKind::Flag(flag) => form.push(text(&flag.leading_text())),
+                ElementKind::Terminator => form.push(text("--")),
+            }
+        }
+    }
+    form.retain(|part| !part.text.is_empty());
+}
+
 /// Human-readable short type label for a [`SyntaxShape`] (used by status-line signature help).
 pub fn format_shape_label(catalog: &dyn Catalog, shape: &SyntaxShape) -> String {
     match shape {

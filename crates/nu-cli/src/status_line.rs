@@ -8,7 +8,7 @@
 use crate::{
     completions::{
         catch_completion_panic, condition,
-        declared::{HighlightCatalog, answer_line, describe_atoms},
+        declared::{HighlightCatalog, describe_atoms},
         evaluate_text, failure_of,
         host::BgQueue,
         rank::damerau_levenshtein,
@@ -19,15 +19,14 @@ use crate::{
 };
 use nu_ansi_term::{Color, Style};
 use nu_color_config::StyleComputer;
-use nu_completion::{ActiveSlot, Atom, CallHelp, Catalog, Part, SlotSummary, Verdict, call_view};
+use nu_completion::{ActiveSlot, Atom, CallHelp, Catalog, SlotSummary};
 use nu_parser::{
     FlatShape, TokenContents,
     cursor::{self, Wants, find_flag, pending_flag_value},
     lex, math_result_type,
 };
 use nu_protocol::{
-    Config, FlagSpec, FlagValue, Hole, ParseError, PipelineData, Signals, Span, StatusLineConfig,
-    SyntaxShape, Type, Value,
+    Config, ParseError, PipelineData, Signals, Span, StatusLineConfig, SyntaxShape, Type, Value,
     ast::{Argument, Block, Call, Expr, Expression, Operator, PipelineElement, Traverse, path_at},
     engine::{EngineState, Stack, StateDelta, StateWorkingSet},
     eval_const::eval_const_subexpression,
@@ -82,8 +81,6 @@ pub(crate) struct NuStatusLine {
     trials: OffThePaint<String>,
     /// How many rows a pipeline gives, for what a condition lets through.
     counts: OffThePaint<usize>,
-    /// How the slot a line ends at stands: how many values it has to choose from, or none.
-    choices: OffThePaint<String>,
     /// What the last condition to run let through, for the pipeline before it: `(input, passed,
     /// of)`. It stays, dimmed, while the condition is being written and does not run.
     passed: Mutex<Option<(String, usize, usize)>>,
@@ -168,27 +165,6 @@ fn count_of(engine_state: &EngineState, stack: &Stack, text: &str) -> Option<usi
         Value::List { vals, .. } => vals.len(),
         _ => 1,
     })
-}
-
-/// How the slot `text` ends at stands, once its sources have answered: how many values it has to
-/// choose from, or that it has none. Nothing for a slot that takes what is written, or options.
-fn choices_at(engine_state: &EngineState, stack: &Stack, text: &str) -> Option<String> {
-    let answer = answer_line(engine_state, stack, text, text.len())?;
-    let values: Vec<_> = (answer.sections.iter())
-        .filter(|section| {
-            matches!(
-                section.owner.part,
-                Part::Positional | Part::Value | Part::Capture(_)
-            )
-        })
-        .collect();
-    let offered: usize = values.iter().map(|section| section.offers.len()).sum();
-    if offered > 0 {
-        return Some(format!("· {offered} to choose from"));
-    }
-    (!values.is_empty()
-        && (values.iter()).all(|section| matches!(section.verdict, Verdict::Empty(_))))
-    .then(|| "· none to choose from".to_owned())
 }
 
 /// Why the pipeline `text` fails.
@@ -282,7 +258,6 @@ impl NuStatusLine {
             rows: OffThePaint::default(),
             trials: OffThePaint::default(),
             counts: OffThePaint::default(),
-            choices: OffThePaint::default(),
             passed: Mutex::default(),
             programs: Programs::default(),
             noted: false,
@@ -294,7 +269,6 @@ impl NuStatusLine {
     pub(crate) fn with_repaint(mut self, repaint: RepaintSignal) -> Self {
         self.rows.repaint = Some(repaint.clone());
         self.counts.repaint = Some(repaint.clone());
-        self.choices.repaint = Some(repaint.clone());
         self.trials.repaint = Some(repaint);
         self
     }
@@ -409,11 +383,7 @@ impl NuStatusLine {
         let offset = parsed.global_span_offset;
         // A command declared in the completion language reads as its readings do.
         if let Some(help) = extern_help(line, parsed, working_set, cursor) {
-            // The line up to the word being typed, so its sources run once for the slot and not
-            // again for each letter of it.
-            let slot = line[..cursor - offset].trim_end_matches(|c: char| !c.is_whitespace());
-            let choices = (self.choices).get(&self.engine_state, &self.stack, slot, choices_at);
-            return self.extern_signature(&help, working_set, false, choices);
+            return self.extern_signature(&help, working_set, false);
         }
         let active = find_active_call(block, working_set, search, true);
         // A program that runs is the command being typed where it is the innermost one, and it
@@ -456,7 +426,7 @@ impl NuStatusLine {
                 if let Some(help) = describe_atoms(working_set, &atoms, hole, 0)
                     .filter(|help| !help.readings.is_empty())
                 {
-                    return self.extern_signature(&help, working_set, true, None);
+                    return self.extern_signature(&help, working_set, true);
                 }
             }
             return vec![];
@@ -587,7 +557,6 @@ impl NuStatusLine {
         help: &CallHelp,
         working_set: &StateWorkingSet,
         in_head: bool,
-        choices: Option<String>,
     ) -> Vec<(Style, String)> {
         let catalog = HighlightCatalog(working_set);
         let route_name = help.route.join(" ");
@@ -654,18 +623,20 @@ impl NuStatusLine {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
+        // While a subcommand is being chosen, that is the one slot there is: what else the word
+        // could be, such as a program the command runs, is the completions' to offer.
+        let choosing = (help.readings.iter())
+            .any(|reading| matches!(reading.active, ActiveSlot::Subcommand { .. }));
         let mut said: Vec<(Vec<Segments>, String, Option<String>)> = Vec::new();
         for reading in &help.readings {
-            // How the slot stands, said after its shape: how many there are to choose from.
-            let mut state = None;
+            if choosing && !matches!(reading.active, ActiveSlot::Subcommand { .. }) {
+                continue;
+            }
             let (mut parts, description) = match &reading.active {
-                ActiveSlot::Positional(active) => {
-                    state = choices.clone();
-                    (
-                        vec![typed(slot(active), &active.shape)],
-                        active.description.clone(),
-                    )
-                }
+                ActiveSlot::Positional(active) => (
+                    vec![typed(slot(active), &active.shape)],
+                    active.description.clone(),
+                ),
                 ActiveSlot::FlagValue {
                     spelling,
                     shape,
@@ -680,15 +651,35 @@ impl NuStatusLine {
                         format!("{spelling} <{named}>")
                     };
                     let (flag, value) = value.split_at(spelling.len());
-                    state = choices.clone();
                     let mut segments = vec![(self.styles.text, flag.to_owned())];
                     segments.extend(typed(value.to_owned(), shape));
+                    (vec![segments], description.clone())
+                }
+                // A word with a grammar reads as it is written, `[<user>@]<host>[:<port>]`, with
+                // the holes that can come next in the active style: its literals are part of
+                // it, not choices beside its holes.
+                ActiveSlot::Sequence {
+                    slot_name,
+                    form,
+                    expected,
+                    description,
+                } if !form.is_empty() => {
+                    let next = |hole: &str| {
+                        let named = format!("<{hole}");
+                        (expected.iter()).any(|expected| expected.starts_with(&named))
+                    };
+                    let mut segments = vec![(self.styles.text, format!("{slot_name}: "))];
+                    segments.extend(form.iter().map(|part| match &part.hole {
+                        Some(hole) if next(hole) => (self.styles.active, part.text.clone()),
+                        _ => (self.styles.text, part.text.clone()),
+                    }));
                     (vec![segments], description.clone())
                 }
                 ActiveSlot::Sequence {
                     slot_name,
                     expected,
                     description,
+                    ..
                 } => {
                     let mut segments = vec![(active, format!("{slot_name}: "))];
                     segments.extend(type_parts(&expected.join(" | "), self.styles.types, active));
@@ -708,22 +699,15 @@ impl NuStatusLine {
                     (parts, description.clone())
                 }
                 ActiveSlot::Subcommand { choices } if !choices.is_empty() => {
-                    state = Some(format!("· {} to choose from", choices.len()));
                     (vec![typed("<subcommand>".to_owned(), "")], None)
                 }
-                // Nothing is left to write in order, only options: say how many, and leave
-                // naming them to the completions.
-                ActiveSlot::None | ActiveSlot::OptionName if reading.remaining.is_empty() => {
-                    let mut options: Vec<String> = (decl.as_deref().into_iter())
-                        .flat_map(|decl| decl.flags())
-                        .map(|flag| option_usage(flag, working_set))
-                        .collect();
-                    options.sort();
-                    options.dedup();
-                    if options.is_empty() {
-                        continue;
-                    }
-                    state = Some(format!("· {}", options.len()));
+                // Nothing is left to write in order, only options, which the completions name.
+                ActiveSlot::None | ActiveSlot::OptionName
+                    if reading.remaining.is_empty()
+                        && decl
+                            .as_deref()
+                            .is_some_and(|decl| decl.flags().next().is_some()) =>
+                {
                     (vec![vec![(self.styles.text, "[options]".to_owned())]], None)
                 }
                 _ => continue,
@@ -735,7 +719,6 @@ impl NuStatusLine {
                 .filter(|description| !description.is_empty())
                 .or_else(|| Some(reading.description.clone()));
             let key = plain_parts(&parts);
-            parts.extend(state.map(|state| vec![(self.styles.text, state)]));
             // A reading that reads as the start of another says nothing the longer one doesn't.
             let extends = |longer: &str, shorter: &str| {
                 longer == shorter || longer.starts_with(&format!("{shorter} "))
@@ -1085,41 +1068,6 @@ fn column_name(expr: &Expression) -> Option<String> {
                 .join("."),
         ),
         _ => None,
-    }
-}
-
-/// How an option of an `extern` reads in its usage: `-E`, `-t <target-session>`,
-/// `--color[=<when>]`, `-I<dir>`, `--files <path>...`.
-fn option_usage(flag: &FlagSpec, working_set: &StateWorkingSet) -> String {
-    let spelling = flag.text();
-    let catalog = HighlightCatalog(working_set);
-    // Use the completion engine's shared shape formatter so TypeRef, WithCompletion, OneOf, and
-    // sequence shapes all render with their real names rather than raw internal representations.
-    let label = |shape: &SyntaxShape| {
-        let formatted = call_view::format_shape_label(&catalog, shape);
-        if formatted.is_empty() || formatted == "any" || formatted == "nothing" {
-            "value".to_owned()
-        } else {
-            formatted
-        }
-    };
-    let name = |hole: &Hole| {
-        (hole.name.as_ref()).map_or_else(|| label(&hole.shape), |name| name.item.clone())
-    };
-    match &flag.value {
-        FlagValue::Switch | FlagValue::Glued { .. } => spelling,
-        FlagValue::Value(shape) if flag.optional_attached.is_some() => {
-            format!("{spelling}[=<{}>]", label(&shape.item))
-        }
-        FlagValue::Value(shape) => format!("{spelling} <{}>", label(&shape.item)),
-        FlagValue::Variadic(shape) => format!("{spelling} <{}>...", label(&shape.item)),
-        FlagValue::Words(holes) => {
-            let words: Vec<String> = holes
-                .iter()
-                .map(|hole| format!("<{}>", name(hole)))
-                .collect();
-            format!("{spelling} {}", words.join(" "))
-        }
     }
 }
 
@@ -2707,6 +2655,15 @@ mod tests {
         # Check out a branch
         extern pick [branch: string@[main dev]  # The branch
         ]
+        type rev = [rev: string (("~" | "^") (int)?)*]
+        # Check out a revision
+        extern co [target: rev  # The revision
+        ]
+        # Run a tool
+        extern tool [command: string  # A program the tool runs
+            ...args: string]
+        # Build it
+        extern "tool build" []
         # Take one or two
         extern pair [one: string]
         extern pair [one: string two: string]
@@ -2724,12 +2681,9 @@ mod tests {
     #[case::on_the_head_without_trailing_space("git annotate", "(revision) <file>")]
     #[case::how_many_options_when_it_takes_nothing_else(
         "tmux attach-session ",
-        "[options] · 3   Attach to a session"
+        "[options]   Attach to a session"
     )]
-    #[case::on_flag_only_head_never_falls_back_to_external_arg(
-        "tmux attach-session",
-        "[options] · 3"
-    )]
+    #[case::on_flag_only_head_never_falls_back_to_external_arg("tmux attach-session", "[options]")]
     #[case::the_value_of_an_option(
         "tmux attach-session -t ",
         "-t <target-session>   Session to attach to"
@@ -2741,7 +2695,7 @@ mod tests {
     )]
     #[case::sequence_slot_inside_word(
         "ssh bob@",
-        "destination: <host: string> | \"@\"   Remote destination"
+        "destination: [<user>@]<host>   Remote destination"
     )]
     #[case::alternative_reading_is_shown(
         "mycp ",
@@ -2749,7 +2703,7 @@ mod tests {
     )]
     #[case::past_all_positionals_says_options_remain(
         "git annotate HEAD file ",
-        "[options] · 1   Annotate file lines with commit information"
+        "[options]   Annotate file lines with commit information"
     )]
     #[case::a_word_too_many(
         "git annotate HEAD file extra ",
@@ -2764,7 +2718,9 @@ mod tests {
         "pair ",
         "<one: string> <two>   Take one or two"
     )]
-    #[case::the_subcommand_slot_not_its_choices("git ", "<subcommand> · 1 to choose from")]
+    #[case::a_word_reads_as_it_is_written("co ma", "target: <rev>[(~|^)[<int>]]…   The revision")]
+    #[case::a_subcommand_being_chosen_is_the_one_slot("tool b", "<subcommand>   Run a tool")]
+    #[case::the_subcommand_slot_not_its_choices("git ", "<subcommand>")]
     #[case::the_command_of_a_body(
         "runner -exec ",
         "-exec: <command>   Run a command; end with `;` or `+`"
@@ -2780,44 +2736,6 @@ mod tests {
         assert!(
             !said.contains("external-argument"),
             "never fall back to lazily projected Signature: {said}"
-        );
-    }
-
-    #[test]
-    fn a_slot_says_how_many_it_has_to_choose_from() {
-        let source = format!(
-            "{ANNOTATE_AND_ATTACH}
-            def sessions [] {{ [[session]; [work] [play] [rest]] }}
-            def no-sessions []: nothing -> table<session: string> {{ [] }}
-            type session = [session: string@sessions.session]
-            type no-session = [session: string@no-sessions.session]
-            extern hold [-t: session  # The session
-                -n: no-session  # No session
-            ]"
-        );
-        let mut status_line = status_line_with(&source, only("signature"));
-        // The first paint asks its sources; one after they answer says how many they gave.
-        let mut settled = |line: &str| {
-            (0..400)
-                .map(|_| {
-                    std::thread::sleep(Duration::from_millis(5));
-                    shown(&mut status_line, line)
-                })
-                .find(|said| said.contains("to choose"))
-                .unwrap_or_default()
-        };
-        // A short closed list is the slot's type, and reads as one.
-        assert_eq!(
-            settled("pick m"),
-            "<branch: main|dev> · 2 to choose from   The branch"
-        );
-        assert_eq!(
-            settled("hold -t "),
-            "-t <session> · 3 to choose from   The session"
-        );
-        assert_eq!(
-            settled("hold -n "),
-            "-n <no-session> · none to choose from   No session"
         );
     }
 

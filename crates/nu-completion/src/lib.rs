@@ -18,8 +18,8 @@ pub mod table;
 mod values;
 
 pub use call_view::{
-    CallView, OptionArity, OptionView, PosKind, PosShape, PositionalView, RuleKind, RuleView,
-    Terminator,
+    CallView, FormPart, OptionArity, OptionView, PosKind, PosShape, PositionalView, RuleKind,
+    RuleView, Terminator, word_form,
 };
 pub use earley::{
     Binding, Candidate, Compiled, CompiledFlag, CompiledHole, Cursor, Derivation, Expect, FlagId,
