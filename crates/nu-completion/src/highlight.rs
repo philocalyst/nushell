@@ -31,7 +31,13 @@ use nu_utils::time::Instant;
 use std::{ops::Range, time::Duration};
 
 /// How long highlighting one call may take before it gives up.
+///
+/// Debug builds get a wider wall-clock allowance so unoptimized Earley derivations under parallel
+/// test contention are not falsely truncated by a single OS scheduler quantum.
+#[cfg(not(debug_assertions))]
 pub const BUDGET: Duration = Duration::from_millis(5);
+#[cfg(debug_assertions)]
+pub const BUDGET: Duration = Duration::from_millis(50);
 
 /// What a piece of a command line is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
