@@ -804,6 +804,22 @@ fn the_terminator_is_not_required_before_what_follows_it() {
     assert_eq!(parts("gl main -- "), "gl paths");
 }
 
+/// Once every positional is written only options can follow, so those are offered, never the
+/// files of a fallback the call does not take; a word that is no option is offered nothing.
+#[test]
+fn a_written_call_offers_its_options() {
+    let source = "
+        extern ga [-b --root (revision: string@[main dev])? file: path]
+        extern ta [-d -t: string@[one two]]
+    ";
+    assert_eq!(offered(source, "ga main README.md "), ["--root", "-b"]);
+    assert_eq!(offered(source, "ta "), ["-d", "-t"]);
+    assert_eq!(
+        offered(source, "ga main README.md extra"),
+        Vec::<String>::new()
+    );
+}
+
 /// `...rest: string@(argv-of CMD)` forwards the full word tail into `CMD`, whether `CMD` is a
 /// subcommand (`"bar log"`) or a family head (`bar`), including flags at any word position.
 #[test]
@@ -850,8 +866,9 @@ fn alternation_between_flag_and_positionals_rules_out_the_other_branch() {
     for (cmd, slot) in [("mi", "file"), ("mi2", "files")] {
         assert_eq!(owners(&format!("{cmd} x ")), format!("{cmd} {slot}"));
         assert_eq!(offered(source, &format!("{cmd} x -")), ["-a", "-o", "-q"]);
-        assert_eq!(owners(&format!("{cmd} x -a ")), "");
-        assert_eq!(owners(&format!("{cmd} x -o -a ")), "");
+        // Choosing `-a` rules the files out, so only the options that are left follow it.
+        assert_eq!(offered(source, &format!("{cmd} x -a ")), ["-o", "-q"]);
+        assert_eq!(offered(source, &format!("{cmd} x -o -a ")), ["-q"]);
         assert_eq!(offered(source, &format!("{cmd} x -a -")), ["-o", "-q"]);
         assert_eq!(owners(&format!("{cmd} x f1 ")), format!("{cmd} {slot}"));
         assert_eq!(owners(&format!("{cmd} x f1 f2 ")), format!("{cmd} {slot}"));

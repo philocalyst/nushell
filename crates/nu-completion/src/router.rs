@@ -699,6 +699,7 @@ impl<'a> Router<'a> {
                     values: &route.ancestors,
                 };
                 let check_alive = route.readings.len() > 1;
+                let mut written = None;
                 let answers = route
                     .readings
                     .iter()
@@ -732,10 +733,26 @@ impl<'a> Router<'a> {
                                 reading.opened.iter().map(|s| Note::Opened(route_label(s))),
                             );
                         }
+                        if alive
+                            && own.is_empty()
+                            && written.is_none()
+                            && is_written(&call, typed_in_hole)
+                        {
+                            written = Some(call);
+                        }
                         (own, alive)
                     })
                     .collect();
                 merge_readings(answers, sections);
+                // When nothing else is offered and a reading has every slot written, only an
+                // option can come next: offer those rather than nothing, which would fall back
+                // to files the call never takes.
+                if sections.is_empty()
+                    && let Some(call) = written
+                {
+                    let value = words[hole].unwrap_or("");
+                    self.answer_options(&call, typed_in_hole.min(value.len()), sections);
+                }
             },
         );
     }
@@ -2233,6 +2250,20 @@ pub fn open_sections(
         view = reading.with_sections(catalog, &opened);
     }
     (view, opened)
+}
+
+/// Whether the word at the cursor comes after every slot of a reading that owns its call, where
+/// only an option may be written.
+fn is_written(call: &Call<'_, '_>, typed_in_hole: usize) -> bool {
+    let (view, scan, hole) = (call.view, call.scan, call.hole);
+    let at = typed_in_hole.min(call.words[hole].unwrap_or("").len());
+    scan.options_allowed_at_hole
+        && !view.is_bare_empty()
+        && !view.has_command_wide
+        && matches!(
+            scan.at(hole, at).map(|event| event.kind),
+            Some(Kind::Positional { slot: None })
+        )
 }
 
 /// Why the line rules a reading out, if it does (the word at the cursor aside).
