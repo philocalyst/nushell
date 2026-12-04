@@ -629,6 +629,17 @@ impl Compiled {
         Ok(chart.derivation())
     }
 
+    /// Finalize a character-level sub-table (`leading_literal`, stops) and push it to `self.subs`.
+    fn finish_sub(&mut self, mut sub: TableProds, rhs: Vec<Sym>) -> SubId {
+        let start = sub.start;
+        sub.prod(start, rhs, None);
+        sub.leading_literal = self.compute_leading_literal(&sub);
+        self.compute_stops(&mut sub);
+        let id = SubId(self.subs.len() as u32);
+        self.subs.push(sub);
+        id
+    }
+
     /// Build a nested character-level [`SubId`] from a `SyntaxShape` (used in `Words` mode).
     fn compile_sub_shape(
         &mut self,
@@ -650,13 +661,7 @@ impl Compiled {
         let mut sub = TableProds::new(Granularity::Chars, effective_inline);
         sub.start = sub.nt();
         let rhs = self.lower_shape(catalog, &mut sub, name, shape, scope_keys, inline);
-        let start = sub.start;
-        sub.prod(start, rhs, None);
-        sub.leading_literal = self.compute_leading_literal(&sub);
-        self.compute_stops(&mut sub);
-        let id = SubId(self.subs.len() as u32);
-        self.subs.push(sub);
-        id
+        self.finish_sub(sub, rhs)
     }
 
     /// Build a nested character-level [`SubId`] from a glued `FlagSpec` spelling (in `Words` mode).
@@ -670,13 +675,17 @@ impl Compiled {
         let mut sub = TableProds::new(Granularity::Chars, inline);
         sub.start = sub.nt();
         let rhs = self.lower_spelling(catalog, &mut sub, flag, scope_keys, inline);
-        let start = sub.start;
-        sub.prod(start, rhs, None);
-        sub.leading_literal = self.compute_leading_literal(&sub);
-        self.compute_stops(&mut sub);
-        let id = SubId(self.subs.len() as u32);
-        self.subs.push(sub);
-        id
+        self.finish_sub(sub, rhs)
+    }
+
+    /// Create a Kleene-star non-terminal `nt -> ε | nt item...`.
+    fn make_star(t: &mut TableProds, item: Vec<Sym>) -> u32 {
+        let nt = t.nt();
+        t.prod(nt, Vec::new(), None);
+        let mut rhs = vec![Sym::Nt(nt)];
+        rhs.extend(item);
+        t.prod(nt, rhs, None);
+        nt
     }
 
     // --- Lowering nu-protocol AST directly to Earley productions ---
@@ -718,44 +727,25 @@ impl Compiled {
         out: &mut Vec<Sym>,
     ) {
         let name = hole.name.as_ref().map(|n| n.item.as_str());
-        let inner = hole.shape.strip_completion();
-        let item_syms = match inner {
-            SyntaxShape::TypeRef(id) if is_sequence_shape(catalog, &hole.shape) => {
-                if is_word_level_shape(catalog, &hole.shape) {
-                    vec![Sym::Nt(
-                        self.lower_type_alias(catalog, t, *id, scope_keys, inline),
-                    )]
-                } else {
-                    let mut syms = Vec::new();
-                    self.lower_word_hole(
-                        catalog,
-                        t,
-                        name,
-                        &hole.shape,
-                        scope_keys,
-                        inline,
-                        &mut syms,
-                    );
-                    syms
-                }
+        let item_syms = match hole.shape.strip_completion() {
+            SyntaxShape::TypeRef(id)
+                if is_sequence_shape(catalog, &hole.shape)
+                    && is_word_level_shape(catalog, &hole.shape) =>
+            {
+                vec![Sym::Nt(
+                    self.lower_type_alias(catalog, t, *id, scope_keys, inline),
+                )]
             }
-            SyntaxShape::Sequence(seq) if !is_word_level_shape(catalog, &hole.shape) => {
-                let mut syms = Vec::new();
-                self.lower_word_hole(catalog, t, name, &hole.shape, scope_keys, inline, &mut syms);
-                syms
+            SyntaxShape::Sequence(seq) if is_word_level_shape(catalog, &hole.shape) => {
+                self.lower_sequence(catalog, t, seq, scope_keys, inline)
             }
-            SyntaxShape::Sequence(seq) => self.lower_sequence(catalog, t, seq, scope_keys, inline),
             _ => {
                 let mut syms = Vec::new();
                 self.lower_word_hole(catalog, t, name, &hole.shape, scope_keys, inline, &mut syms);
                 syms
             }
         };
-        let nt = t.nt();
-        t.prod(nt, Vec::new(), None);
-        let mut rhs = vec![Sym::Nt(nt)];
-        rhs.extend(item_syms);
-        t.prod(nt, rhs, None);
+        let nt = Self::make_star(t, item_syms);
         out.push(Sym::Nt(nt));
     }
 
@@ -900,16 +890,7 @@ impl Compiled {
                         Sym::T(Term::Lit(sid))
                     }
                     None => {
-                        let h = self.make_compiled_hole(
-                            catalog,
-                            None,
-                            Lexeme::Free,
-                            &SyntaxShape::String,
-                            scope_keys,
-                            false,
-                            false,
-                        );
-                        Sym::T(Term::Hole(self.add_hole(h)))
+                        self.free_hole_sym(catalog, None, &SyntaxShape::String, scope_keys, false)
                     }
                 };
                 for reading in &section.readings {
@@ -931,9 +912,7 @@ impl Compiled {
                         self.lower_element(catalog, t, el, &sec_scope, false, &mut el_rhs);
                         t.prod(alt_nt, el_rhs, None);
                     }
-                    let star_nt = t.nt();
-                    t.prod(star_nt, Vec::new(), None);
-                    t.prod(star_nt, vec![Sym::Nt(star_nt), Sym::Nt(alt_nt)], None);
+                    let star_nt = Self::make_star(t, vec![Sym::Nt(alt_nt)]);
 
                     let mut variant = before_rhs.clone();
                     variant.push(Sym::Nt(base_star));
@@ -960,10 +939,7 @@ impl Compiled {
             let rhs = self.lower_elements(catalog, t, &branch.elements, scope_keys, inline);
             t.prod(item_nt, rhs, None);
         }
-        let star_nt = t.nt();
-        t.prod(star_nt, Vec::new(), None);
-        t.prod(star_nt, vec![Sym::Nt(star_nt), Sym::Nt(item_nt)], None);
-        star_nt
+        Self::make_star(t, vec![Sym::Nt(item_nt)])
     }
 
     fn lower_sequence(
@@ -1020,9 +996,7 @@ impl Compiled {
                     vec![Sym::T(Term::Text), Sym::T(Term::Lit(dot_id))],
                     None,
                 );
-                let star_nt = t.nt();
-                t.prod(star_nt, Vec::new(), None);
-                t.prod(star_nt, vec![Sym::Nt(star_nt), Sym::Nt(stem_nt)], None);
+                let star_nt = Self::make_star(t, vec![Sym::Nt(stem_nt)]);
                 out.push(Sym::Nt(stem_nt));
                 out.push(Sym::Nt(star_nt));
                 i += 2;
@@ -1092,21 +1066,11 @@ impl Compiled {
                         out.push(Sym::Nt(nt));
                     }
                     Repeat::ZeroOrMore => {
-                        let nt = t.nt();
-                        t.prod(nt, Vec::new(), None);
-                        let mut rhs = vec![Sym::Nt(nt)];
-                        rhs.extend(inner);
-                        t.prod(nt, rhs, None);
-                        out.push(Sym::Nt(nt));
+                        out.push(Sym::Nt(Self::make_star(t, inner)));
                     }
                     Repeat::OneOrMore => {
                         out.extend(inner.iter().copied());
-                        let nt = t.nt();
-                        t.prod(nt, Vec::new(), None);
-                        let mut rhs = vec![Sym::Nt(nt)];
-                        rhs.extend(inner);
-                        t.prod(nt, rhs, None);
-                        out.push(Sym::Nt(nt));
+                        out.push(Sym::Nt(Self::make_star(t, inner)));
                     }
                 }
             }
@@ -1155,13 +1119,7 @@ impl Compiled {
                 let hid = self.add_hole(h);
                 // One or more command words.
                 after.push(Sym::T(Term::Hole(hid)));
-                let more_nt = t.nt();
-                t.prod(more_nt, Vec::new(), None);
-                t.prod(
-                    more_nt,
-                    vec![Sym::Nt(more_nt), Sym::T(Term::Hole(hid))],
-                    None,
-                );
+                let more_nt = Self::make_star(t, vec![Sym::T(Term::Hole(hid))]);
                 after.push(Sym::Nt(more_nt));
 
                 // Terminators (single word or whitespace-separated words like `"{} +"`).
@@ -1205,12 +1163,7 @@ impl Compiled {
                     inline,
                     &mut item,
                 );
-                let star_nt = t.nt();
-                t.prod(star_nt, Vec::new(), None);
-                let mut rhs = vec![Sym::Nt(star_nt)];
-                rhs.extend(item);
-                t.prod(star_nt, rhs, None);
-                after.push(Sym::Nt(star_nt));
+                after.push(Sym::Nt(Self::make_star(t, item)));
             }
             FlagValue::Words(holes) => {
                 for hole in holes {
@@ -1346,18 +1299,7 @@ impl Compiled {
                     false,
                     vec![Sym::T(Term::Quoted)],
                 ),
-                (Some(_), _) => {
-                    let h = self.make_compiled_hole(
-                        catalog,
-                        name,
-                        Lexeme::Free,
-                        shape,
-                        scope_keys,
-                        inline,
-                        false,
-                    );
-                    vec![Sym::T(Term::Hole(self.add_hole(h)))]
-                }
+                (Some(_), _) => vec![self.free_hole_sym(catalog, name, shape, scope_keys, inline)],
             },
             SyntaxShape::TypeRef(id) if is_sequence_shape(catalog, shape) => {
                 let target_nt = self.lower_type_alias(catalog, t, *id, scope_keys, inline);
@@ -1376,31 +1318,13 @@ impl Compiled {
                 let inner = self.lower_sequence(catalog, t, seq, scope_keys, inline);
                 self.wrap_capture(catalog, t, name, shape, scope_keys, inline, false, inner)
             }
+            SyntaxShape::ExternArgv(_) => {
+                vec![self.free_hole_sym(catalog, name, shape, scope_keys, inline)]
+            }
             SyntaxShape::List(inner)
                 if matches!(inner.strip_completion(), SyntaxShape::ExternArgv(_)) =>
             {
-                let h = self.make_compiled_hole(
-                    catalog,
-                    name,
-                    Lexeme::Free,
-                    shape,
-                    scope_keys,
-                    inline,
-                    false,
-                );
-                vec![Sym::T(Term::Hole(self.add_hole(h)))]
-            }
-            SyntaxShape::ExternArgv(_) => {
-                let h = self.make_compiled_hole(
-                    catalog,
-                    name,
-                    Lexeme::Free,
-                    shape,
-                    scope_keys,
-                    inline,
-                    false,
-                );
-                vec![Sym::T(Term::Hole(self.add_hole(h)))]
+                vec![self.free_hole_sym(catalog, name, shape, scope_keys, inline)]
             }
             // `a,b,c`: each item binds by the list's name, or its source's column; a sequence
             // item is marked `instance = true` so its holes join only within that item.
@@ -1480,6 +1404,26 @@ impl Compiled {
                 vec![Sym::T(Term::Hole(self.add_hole(h)))]
             }
         }
+    }
+
+    fn free_hole_sym(
+        &mut self,
+        catalog: &dyn Catalog,
+        name: Option<&str>,
+        shape: &SyntaxShape,
+        scope_keys: &[String],
+        inline: bool,
+    ) -> Sym {
+        let h = self.make_compiled_hole(
+            catalog,
+            name,
+            Lexeme::Free,
+            shape,
+            scope_keys,
+            inline,
+            false,
+        );
+        Sym::T(Term::Hole(self.add_hole(h)))
     }
 
     #[allow(clippy::too_many_arguments)]
